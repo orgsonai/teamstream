@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -30,7 +31,7 @@ MAX_INBOX = 12
 NOTES_PER_TURN = 4
 NOTES_PER_BATCH = 2
 CLAUDE_HOOKS = ("PostToolUse", "PostToolUseFailure")
-COLORS = {"codex": 1, "claude": 2, "agy": 3, "acp": 5}
+COLORS = {"codex": 1, "claude": 2, "agy": 3, "acp": 4}
 ADAPTERS = {"codex": (Codex, ["codex", "app-server"]), "claude": (Claude, ["claude"]),
             "agy": (Agy, ["agy", "acp"])}
 WORK_FRAMES = "|/-\\"
@@ -50,12 +51,13 @@ HELP = """Teamstream 共有メモ
   /share on | off                  AI間のメモ共有を切り替える
   /view all | notes | 名前         全体、メモ、指定AIの作業ログを表示する
   /status                          作業中のAIと保留を表示する
-  /allow 番号 | /deny 番号          操作を一度だけ許可、または拒否する
+  /approvals                       承認待ちの操作内容を表示する
+  /allow [番号] | /deny [番号]      操作を一度だけ許可、または拒否する
   /quit                            終了する"""
 
 
-def show(text, author=None, kind="system", color=0):
-    OUTPUT.write(text, author, kind, color)
+def show(text, author=None, kind="system", color=0, model=None):
+    OUTPUT.write(text, author, kind, color, model)
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,15 @@ class Note:
 
     def row(self):
         return {"投稿者": self.author, "区分": self.kind, "本文": self.text}
+
+
+@dataclass(frozen=True)
+class Approval:
+    member: "Member"
+    description: str
+    respond: Callable[[bool], None]
+    protocol_id: str | int | None
+    tool: str
 
 
 def context(notes):
@@ -176,7 +187,10 @@ class Member:
         parts = [prompt, context(self.take())]
         if self.turn == 1:
             names = "、".join(name for name in self.team.members if name != self.name)
-            parts.insert(0, f"{RULES}\nあなたの名前は {self.name}。他の参加者は {names}。")
+            guidance = f"{RULES}\nあなたの名前は {self.name}。他の参加者は {names}。"
+            if self.agent.provider == "claude":
+                guidance += "\nプロジェクト内のファイルを確認するときは Read、Glob、Grep を先に使ってください。"
+            parts.insert(0, guidance)
         self.say("作業開始")
         try:
             await self.agent.prompt("\n\n".join(part for part in parts if part))
@@ -202,13 +216,15 @@ class Member:
         return f"[{self.name} · {self.model or 'モデル未通知'}]"
 
     def say(self, text, kind="activity"):
-        show(f"{self.label()} {text}", self.name, kind, self.color)
+        show(f"{self.label()} {text}", self.name, kind, self.color, self.model)
 
     def status(self, frame=None):
+        first_request = next((number for number, request in self.team.approvals.items()
+                              if request.member is self), None)
         if not self.ready:
             state = "終了" if self.agent.closed else "接続中"
-        elif any(owner is self for owner, _, _ in self.team.approvals.values()):
-            state = "承認待ち"
+        elif first_request is not None:
+            state = f"承認待ち #{first_request}"
         else:
             state = "作業中" if self.active else "待機"
         marker = f"{frame if state == '作業中' else ' '} " if frame else ""
@@ -216,7 +232,7 @@ class Member:
             f"{window} {self.quota[window]:.0f}%" if window in self.quota else f"{window} —"
             for window in ("5h", "週")
         )
-        return f"{marker}{self.name} · {self.model or 'モデル未通知'} · {state}  {limits}"
+        return f"{marker}{self.label()} {state}  {limits}"
 
     def enqueue(self, note):
         if len(self.inbox) == MAX_INBOX:
@@ -282,7 +298,7 @@ class Member:
                 self.say(f"{value[0]} {value[1]}")
             case "activity_delta":
                 key, label, chunk = value
-                OUTPUT.delta(self.name, ("activity", key), f"{self.label()} {label}", chunk, self.color)
+                OUTPUT.delta(self.name, ("activity", key), f"{self.label()} {label}", chunk, self.color, self.model)
             case "activity_boundary":
                 OUTPUT.boundary(self.name, ("activity", value))
             case "model" if isinstance(value, str) and value:
@@ -317,7 +333,7 @@ class Member:
             self.digest_key = key
             self.digest = ""
         self.digest = (self.digest + chunk)[:1800]
-        OUTPUT.delta(self.name, ("text", key), self.label(), chunk, self.color)
+        OUTPUT.delta(self.name, ("text", key), self.label(), chunk, self.color, self.model)
         pending = self.fragments.get(key, "") + chunk
         for marker in MARKER.finditer(pending):
             target, body = marker.groups()
@@ -469,7 +485,7 @@ class Team:
         model = actor.model if actor else None
         line = self.notebook.record(note, model) if model else self.notebook.record(note)
         if isinstance(line, str):
-            show(line, author, "note", actor.color if actor else 4)
+            show(line, author, "note", actor.color if actor else 0, model)
         if self.enabled:
             self.recent_notes.append(note)
             for name, member in self.members.items():
@@ -499,13 +515,15 @@ class Team:
     def status_lines(self, frame=None):
         share = "ON" if self.enabled else "OFF"
         header = f"{self.cwd.name or '/'} · 共有 {share} · {OUTPUT.view}  {self.cwd}"
-        return [(header, 0), *((member.status(frame), member.color) for member in self.members.values())]
+        return [(header, 0, None),
+                *((member.status(frame), member.color, member.model) for member in self.members.values())]
 
     def replay(self, lines):
         for line in lines:
-            author = line.partition("[")[2].split(" ", 1)[0]
+            header = line.partition("[")[2].partition(" / ")[0].partition(" → ")[0]
+            author, _, model = header.partition(" · ")
             actor = self.members.get(author)
-            show(line, author, "note", actor.color if actor else 4)
+            show(line, author, "note", actor.color if actor else 0, model or None)
 
     async def refresh_quotas(self):
         async def update(provider, members):
@@ -580,26 +598,55 @@ class Team:
         finally:
             writer.close()
 
-    def approval(self, member, description, respond, protocol_id=None):
+    def approval(self, member, description, respond, protocol_id=None, tool="操作"):
+        if protocol_id is not None and any(
+            request.member is member and request.protocol_id == protocol_id
+            for request in self.approvals.values()
+        ):
+            return
         self.approval_number += 1
-        self.approvals[self.approval_number] = (member, respond, protocol_id)
-        member.say(f"承認 {self.approval_number}: {description}", "system")
-        show(f"/allow {self.approval_number} または /deny {self.approval_number}")
+        number = self.approval_number
+        request = Approval(member, description, respond, protocol_id, tool)
+        self.approvals[number] = request
+        self.show_approval(number, request)
+
+    def show_approval(self, number, request):
+        request.member.say(f"承認待ち #{number} {request.tool}\n{request.description}\n"
+                           f"/allow {number}  /deny {number}", "system")
+
+    def approval_banner(self):
+        first = next(iter(self.approvals.items()), None)
+        if first is None:
+            return ()
+        number, request = first
+        remaining = len(self.approvals) - 1
+        more = f" ほか{remaining}件" if remaining else ""
+        return (f"承認待ち #{number} {request.member.name} {request.tool}{more}",
+                f"/allow {number}  /deny {number}  /approvals")
 
     def remove_approvals(self, member, protocol_id=None):
-        for key, (owner, _, identifier) in list(self.approvals.items()):
-            if owner == member and (protocol_id is None or protocol_id == identifier):
+        for key, request in list(self.approvals.items()):
+            if request.member is member and (protocol_id is None or protocol_id == request.protocol_id):
                 del self.approvals[key]
 
     def answer_approval(self, answer, identifier):
-        key = int(identifier) if identifier.isascii() and identifier.isdecimal() and len(identifier) < 12 else 0
+        if not identifier and len(self.approvals) > 1:
+            show("承認待ちが複数あります。/approvals で確認し、番号を指定してください")
+            return
+        if not identifier and len(self.approvals) == 1:
+            key = next(iter(self.approvals))
+        else:
+            digits = identifier.removeprefix("#")
+            key = int(digits) if digits.isascii() and digits.isdecimal() and len(digits) < 12 else None
         request = self.approvals.get(key)
         if request is None:
             show("指定した承認要求はありません")
             return
         try:
-            request[1](answer)
+            request.respond(answer)
             del self.approvals[key]
+            decision = "許可" if answer else "拒否"
+            request.member.say(f"#{key} の{decision}を送信しました", "system")
         except (OSError, ProtocolError) as error:
             show(str(error))
 
@@ -623,7 +670,7 @@ class Team:
             except asyncio.QueueFull:
                 member.say("指示が4件保留中です", "system")
         if accepted:
-            show(f"依頼先 {'、'.join(accepted)}", color=4)
+            show(f"依頼先 {'、'.join(accepted)}")
 
     def change_participants(self, command, text):
         try:
@@ -663,7 +710,13 @@ class Team:
                 for member in self.members.values():
                     show(f"{member.status()} / メモ保留 {len(member.inbox)} 件"
                          f" / 受信枠超過 {member.dropped} 件 / 指示保留 {member.prompts.qsize()} 件",
-                         member.name, "system", member.color)
+                         member.name, "system", member.color, member.model)
+            case "/approvals":
+                if self.approvals:
+                    for number, request in self.approvals.items():
+                        self.show_approval(number, request)
+                else:
+                    show("承認待ちの操作はありません")
             case "/view" if text in {"all", "notes"} or text in self.members:
                 OUTPUT.set_view(text)
                 if OUTPUT.screen is None:
@@ -753,7 +806,7 @@ async def screen_console(team):
     cursor = 0
     while True:
         frame = WORK_FRAMES[int(loop.time() * 5) % len(WORK_FRAMES)]
-        OUTPUT.paint(team.status_lines(frame), text, cursor)
+        OUTPUT.paint(team.status_lines(frame), text, cursor, team.approval_banner())
         try:
             key = screen.get_wch()
         except curses.error:

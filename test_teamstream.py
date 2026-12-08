@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from agents import Acp, Agy, Claude, Codex, ProtocolError
 from quotas import agy_quota, claude_quota, codex_quota
-from terminal import visible, wrap
+from terminal import Display, visible, wrap, wrap_model
 from teamstream import NOTES_PER_TURN, Team, model_overrides, participants
 from workspace import Workspace
 
@@ -50,16 +50,46 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
     async def test_spinner_marks_work_and_stops_for_approval_or_idle(self):
         member = self.team.members["editor"]
         member.ready = member.active = True
-        self.assertTrue(member.status("|").startswith("| editor"))
-        self.assertTrue(member.status("/").startswith("/ editor"))
+        self.assertTrue(member.status("|").startswith("| [editor"))
+        self.assertTrue(member.status("/").startswith("/ [editor"))
         self.assertIn("作業中", member.status())
 
         self.team.approval(member, "確認待ち", Mock())
-        self.assertTrue(member.status("|").startswith("  editor"))
-        self.assertIn("承認待ち", member.status())
+        self.assertTrue(member.status("|").startswith("  [editor"))
+        self.assertIn("承認待ち #1", member.status())
         self.team.remove_approvals(member)
         member.active = False
         self.assertEqual(member.status("|"), member.status("/"))
+
+    async def test_pending_approval_can_be_redisplayed_and_answered(self):
+        design = self.team.members["design"]
+        respond = Mock()
+        self.team.approval(design, "承認対象の操作", respond, "request-a", "Bash")
+        self.team.approval(design, "重複", respond, "request-a", "Bash")
+        self.assertEqual(self.team.approval_banner(), (
+            "承認待ち #1 design Bash", "/allow 1  /deny 1  /approvals",
+        ))
+        with patch("teamstream.show") as display:
+            self.team.command("/approvals")
+            self.assertIn("承認対象の操作", display.call_args.args[0])
+        self.team.command("/allow #")
+        respond.assert_not_called()
+        self.team.command("/allow")
+        respond.assert_called_once_with(True)
+        self.assertEqual(self.team.approval_banner(), ())
+
+    async def test_multiple_approvals_require_a_number_and_cancel_individually(self):
+        design = self.team.members["design"]
+        first, second = Mock(), Mock()
+        self.team.approval(design, "操作A", first, "req-1")
+        self.team.approval(design, "操作B", second, "req-2")
+        self.team.command("/allow")
+        first.assert_not_called()
+        second.assert_not_called()
+        design.emit("approval_cancel", "req-1")
+        self.assertIn("#2", self.team.approval_banner()[0])
+        self.team.command("/deny 2")
+        second.assert_called_once_with(False)
 
     async def test_streamed_note_arrives_before_the_sending_turn_finishes(self):
         editor, review, design, extra = self.team.members.values()
@@ -290,6 +320,46 @@ class StatusAndResume(unittest.TestCase):
 
     def test_status_text_removes_escape_sequences(self):
         self.assertEqual(visible("\x1b[2m時刻\x1b[0m \x1b[31mERROR\x1b[0m"), "時刻 ERROR")
+
+    def test_model_color_only_covers_the_header_model_even_on_wrapped_rows(self):
+        model = "claude-sonnet"
+        text = f"時刻 [claude · {model}] 本文にも {model}\nコード本文"
+        for width in (12, 48):
+            lines = list(wrap_model(text, width, 2, model))
+            colored = [line[start:end] for line, span in lines if span is not None
+                       for start, end, _ in [span]]
+            self.assertEqual("".join(colored), model)
+
+    def test_screen_highlights_only_the_model_cells(self):
+        screen = Mock()
+        curses = Mock()
+        curses.color_pair.return_value = 128
+        display = Display(screen, curses)
+        (text, highlight), = wrap_model("[claude · sonnet] 文章", 50, 2, "sonnet")
+        display.draw(0, text, highlight)
+        self.assertEqual([call.args for call in screen.addstr.call_args_list], [
+            (0, 0, "[claude · sonnet] 文章", 0),
+            (0, 10, "sonnet", 128),
+        ])
+
+    def test_approval_actions_stay_below_scrolling_output(self):
+        screen = Mock()
+        screen.getmaxyx.return_value = (16, 42)
+        curses = Mock()
+        curses.has_colors.return_value = False
+        display = Display(screen, curses)
+        for number in range(30):
+            display.write(f"作業ログ {number}")
+        display.offset = 10
+        display.paint(
+            [("共有 ON", 0, None), ("[claude · sonnet] 承認待ち #2", 2, "sonnet")],
+            "", 0, ("承認待ち #2 claude Bash", "/allow 2  /deny 2  /approvals"),
+        )
+        rows = {text: row for row, column, text, _ in (call.args for call in screen.addstr.call_args_list)
+                if column == 0}
+        self.assertGreater(rows["承認待ち #2 claude Bash"],
+                           max(row for text, row in rows.items() if text.startswith("作業ログ")))
+        self.assertEqual(rows["/allow 2  /deny 2  /approvals"] + 1, rows["> "])
 
 
 class LaunchSelection(unittest.TestCase):

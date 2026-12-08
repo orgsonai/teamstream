@@ -41,12 +41,34 @@ def wrap(text, width):
         yield "".join(line)
 
 
+def wrap_model(text, width, color=0, model=None):
+    text = visible(text).expandtabs(4)
+    first = last = 0
+    if color and model:
+        model = visible(model).expandtabs(4)
+        bracket = text.find("[")
+        end = text.find("]", bracket + 1)
+        separator = text.find(" · ", bracket + 1, end)
+        if bracket >= 0 and end >= 0 and separator >= 0 and text.startswith(model, separator + 3):
+            first = separator + 3
+            last = first + len(model)
+
+    offset = 0
+    for paragraph in text.split("\n"):
+        for line in wrap(paragraph, width):
+            lo, hi = max(0, first - offset), min(len(line), last - offset)
+            yield line, (lo, hi, color) if lo < hi else None
+            offset += len(line)
+        offset += 1
+
+
 @dataclass
 class Entry:
     text: str
     author: str | None
     kind: str
     color: int
+    model: str | None
 
 
 class Display:
@@ -71,30 +93,31 @@ class Display:
                     background = curses.COLOR_BLACK
                 for number, foreground in enumerate((
                     curses.COLOR_CYAN, curses.COLOR_MAGENTA, curses.COLOR_GREEN,
-                    curses.COLOR_YELLOW, curses.COLOR_BLUE,
+                    curses.COLOR_BLUE,
                 ), start=1):
                     curses.init_pair(number, foreground, background)
 
-    def write(self, text, author=None, kind="system", color=0):
+    def write(self, text, author=None, kind="system", color=0, model=None):
         text = visible(text)
         if self.screen is None:
             print(text, flush=True)
             return
-        self.entries.append(Entry(text, author, kind, color))
+        self.entries.append(Entry(text, author, kind, color, model))
         self.dirty = True
 
-    def delta(self, author, channel, label, text, color):
+    def delta(self, author, channel, label, text, color, model=None):
         if self.screen is None:
             return
         key = (author, channel)
         entry = self.streaming.get(key)
         if entry is None:
-            entry = Entry(label + " ", author, "activity", color)
+            entry = Entry(label + " ", author, "activity", color, model)
             self.streaming[key] = entry
             self.entries.append(entry)
         entry.text += visible(text)
         if len(entry.text) > 16_000:
             entry.text = label + " …" + entry.text[-12_000:]
+            entry.model = model
         self.dirty = True
 
     def boundary(self, author, channel=None):
@@ -114,10 +137,9 @@ class Display:
         self.offset = 0
         self.dirty = True
 
-    def paint(self, status, input_text, cursor):
-        status = [(visible(text), color) for text, color in status]
+    def paint(self, status, input_text, cursor, approvals=()):
         size = self.screen.getmaxyx()
-        signature = (tuple(status), input_text, cursor, self.offset, self.footer_view, size)
+        signature = (tuple(status), input_text, cursor, self.offset, self.footer_view, size, approvals)
         if not self.dirty and signature == self.last_status:
             return
         self.dirty = False
@@ -129,46 +151,52 @@ class Display:
             return
         columns = width - 1
         header, *members = status
-        footer = [(line, header[1]) for line in list(wrap(header[0], columns))[:2]]
-        limit = min(max(1, height // 2), max(1, height - len(footer) - 2))
+        pinned = list(islice((line for text in approvals for line in wrap_model(text, columns)),
+                             min(3, height - 2)))
+        footer = list(islice(wrap_model(header[0], columns, *header[1:]), min(2, height - len(pinned) - 2)))
+        limit = min(max(1, height // 2), height - len(pinned) - 2)
         if members:
             rotated = members[self.footer_view % len(members):] + members[:self.footer_view % len(members)]
-            for text, color in rotated:
-                lines = list(wrap(text, columns))
-                if len(footer) + len(lines) > limit + 1 and len(footer) > 1:
+            for text, color, model in rotated:
+                lines = list(wrap_model(text, columns, color, model))
+                if len(footer) + len(lines) > limit and len(footer) > 1:
                     break
-                footer.extend((line, color) for line in lines[:max(1, limit + 1 - len(footer))])
-                if len(footer) >= limit + 1:
+                footer.extend(lines[:max(0, limit - len(footer))])
+                if len(footer) >= limit:
                     break
-        footer = footer[:height - 2]
-        content_rows = height - len(footer) - 1
+        content_rows = height - len(pinned) - len(footer) - 1
         lines = list(islice(
-            ((line, entry.color) for entry in self.filtered_entries(reverse=True)
-             for line in reversed(list(wrap(entry.text, columns)))),
+            (line for entry in self.filtered_entries(reverse=True)
+             for line in reversed(list(wrap_model(entry.text, columns, entry.color, entry.model)))),
             content_rows + min(self.offset, 4000),
         ))
         offset = min(self.offset, max(0, len(lines) - content_rows))
         self.offset = offset
         rows = reversed(lines[offset:offset + content_rows])
-        for y, (line, color) in enumerate(rows):
-            self.draw(y, line, color)
+        for y, (line, highlight) in enumerate(rows):
+            self.draw(y, line, highlight)
+        for y, (line, highlight) in enumerate(pinned, start=content_rows):
+            self.draw(y, line, highlight, self.curses.A_BOLD)
         prompt = "> "
+        input_row = content_rows + len(pinned)
         first = cursor
         while first and text_width(input_text[first - 1:cursor]) + len(prompt) < columns:
             first -= 1
         input_line = next(wrap(input_text[first:], max(1, columns - len(prompt))))
-        self.draw(content_rows, prompt + input_line, 0)
-        for i, (line, color) in enumerate(footer, start=content_rows + 1):
-            self.draw(i, line, color, self.curses.A_REVERSE if i == content_rows + 1 else 0)
+        self.draw(input_row, prompt + input_line)
+        for i, (line, highlight) in enumerate(footer, start=input_row + 1):
+            self.draw(i, line, highlight, self.curses.A_REVERSE if i == input_row + 1 else 0)
         x = min(columns, len(prompt) + text_width(input_text[first:cursor]))
-        self.screen.move(content_rows, x)
+        self.screen.move(input_row, x)
         self.screen.refresh()
 
-    def draw(self, row, text, color, style=0):
-        if color and self.curses.has_colors():
-            style |= self.curses.color_pair(color)
+    def draw(self, row, text, highlight=None, style=0):
         try:
             self.screen.addstr(row, 0, text, style)
+            if highlight and self.curses.has_colors():
+                first, last, color = highlight
+                column = text_width(text[:first])
+                self.screen.addstr(row, column, text[first:last], style | self.curses.color_pair(color))
         except self.curses.error:
             pass
 

@@ -269,9 +269,10 @@ class Codex(RpcAgent):
         method = message["method"]
         params = message.get("params", {})
         if method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
+            tool = "コマンド" if method.startswith("item/commandExecution/") else "ファイル変更"
             self.emit("approval", (str(params), lambda allow: self.respond(
                 request_id, {"decision": "accept" if allow else "decline"},
-            )))
+            ), request_id, tool))
         elif method == "item/permissions/requestApproval":
             self.respond(request_id, {"permissions": {}, "scope": "turn"})
             self.emit("diagnostic", "Codex からの追加権限要求を却下しました")
@@ -405,7 +406,7 @@ class Acp(RpcAgent):
                 outcome = {"outcome": "selected", "optionId": option}
             self.respond(request_id, {"outcome": outcome})
 
-        self.emit("approval", (str(params["toolCall"]), respond))
+        self.emit("approval", (str(params["toolCall"]), respond, request_id, "ツール操作"))
 
 
 class Agy(Acp):
@@ -537,10 +538,19 @@ class Claude(Agent):
             send("error", error="Unsupported control request")
             return
 
+        tool = request["tool_name"]
+        inputs = request["input"]
+        description = json.dumps(inputs, ensure_ascii=False, indent=2)
+        if tool == "Bash" and isinstance(inputs.get("command"), str):
+            extra = {key: value for key, value in inputs.items() if key != "command"}
+            description = inputs["command"]
+            if extra:
+                description += "\n" + json.dumps(extra, ensure_ascii=False)
+
         def respond(allow):
             result = {"behavior": "deny", "message": "利用者が拒否しました"}
             if allow:
-                result = {"behavior": "allow", "updatedInput": request["input"]}
+                result = {"behavior": "allow", "updatedInput": inputs}
             send("success", response=result)
 
-        self.emit("approval", (f"{request['tool_name']} {request['input']}", respond, request_id))
+        self.emit("approval", (description, respond, request_id, tool))
