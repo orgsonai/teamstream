@@ -61,14 +61,20 @@ class Workspace:
 
     def begin(self, configuration, sharing, models=None):
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.data["selected"] = [name for name, _, _ in configuration]
-        for name, adapter, _ in configuration:
-            entry = self.data["participants"].setdefault(name, {"type": adapter.provider})
+        providers = {name: adapter.provider for name, adapter, _ in configuration}
+        self.set_roster(providers, providers, models, share=sharing)
+        atomic_json(self.latest, {"notebook": str(self.notebook)})
+
+    def set_roster(self, selected, providers=None, models=None, **settings):
+        participants = self.data["participants"].copy()
+        for name, provider in (providers or {}).items():
+            entry = participants.get(name, {"type": provider}).copy()
             if models and name in models:
                 entry["requested_model"] = models[name]
-        self.data["share"] = sharing
-        self.save()
-        atomic_json(self.latest, {"notebook": str(self.notebook)})
+            participants[name] = entry
+        updated = {**self.data, **settings, "participants": participants, "selected": list(selected)}
+        atomic_json(self.metadata, updated)
+        self.data = updated
 
     def save(self):
         atomic_json(self.metadata, self.data)

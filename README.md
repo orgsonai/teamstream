@@ -4,7 +4,7 @@ Claude Code、Codex、Google Antigravity CLI（agy）を同じ作業ディレク
 
 ## 起動
 
-Python 3.10 以降と、利用するAIのログイン済みCLIが必要です。Linux と Android の z2term を想定しています。Pythonの追加パッケージは不要です。
+Python 3.10 以降と、利用するAIのログイン済みCLIが必要です。通常の Linux 端末と Android の z2term で使えます。Pythonの追加パッケージは不要です。
 
 リポジトリ直下から起動します。作業対象とメモの保存先を指定できます。
 
@@ -29,7 +29,7 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project --share \
   --acp extra 'opencode acp' --notebook /path/to/new-team-notes.md
 ~~~
 
-`--notebook` を省くと、`$XDG_STATE_HOME/teamstream/`（未設定なら `~/.local/state/teamstream/`）の作業先ごとのフォルダに Markdown を保存します。実際のファイル名は起動時に表示します。保存先を指定する場合は新しいファイル名を使います。
+`--notebook` を省くと、`$XDG_STATE_HOME/teamstream/`（未設定なら `~/.local/state/teamstream/`）の作業先ごとのフォルダに Markdown を保存します。ファイルのフルパスは起動時と `/status` で確認できます。保存先を指定する場合は新しいファイル名を使います。
 
 ## 途中から再開する
 
@@ -41,9 +41,22 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project --resume
 
 特定の回を選ぶ場合は `--resume /path/to/team-notes.md` で開きます。メモの隣にある `.teamstream.json` を使って、作業先・共有設定・各AIの会話を復元します。起動後は `/all 前回の続きから確認してください` など、次に進める内容を入力してください。追加の ACP を使った回は、元の `--acp` 引数も指定します。
 
-再開時は前回選んだAIとモデル指定を使います。参加AIやモデルを変えて続ける場合は、`--resume` に `--agent` や `--model` を追加します。
+再開時は前回終了時の参加AIとモデル指定を使います。参加AIやモデルを変えて続ける場合は、`--resume` に `--agent` や `--model` を追加します。
 
 会話保存に対応する前の版で作ったメモから続ける場合は、新規起動し、旧メモから必要な判断を `/decide` で入力します。
+
+## 作業中に参加・除名する
+
+Teamstream の入力欄で操作します。
+
+| 入力 | 動作 |
+| --- | --- |
+| `/join claude sonnet` | Claude Code を Sonnet で途中参加させます。モデルIDを省略すると、保存済みの指定またはCLIの既定を使います。 |
+| `/join reviewer=codex` | Codex を `reviewer` という名前で参加させます。 |
+| `/join-acp extra "opencode acp"` | OpenCode などの ACP 対応AIを参加させます。モデルを指定する場合は、起動コマンドの後ろにモデルIDを付けます。 |
+| `/kick reviewer` | 指定したAIの接続・作業を停止します。 |
+
+参加後は `@reviewer 調査してください` のように依頼します。共有ONで参加したAIには、その起動中の直近の共有メモが次の依頼時に届きます。除名しても記録済みのメモと保存済みの会話は残ります。停止後に同じ名前・種類で参加すると、その会話を再開します。
 
 ## メモを使う
 

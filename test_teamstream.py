@@ -83,7 +83,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
             cli = Path(__file__).with_name("teamstream.py")
             hook = await asyncio.create_subprocess_exec(
-                sys.executable, "-B", str(cli), "_claude_hook", str(self.socket), "design",
+                sys.executable, "-B", str(cli), "_claude_hook", str(self.socket), design.hook_id,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             )
             stdout, _ = await asyncio.wait_for(hook.communicate(
@@ -182,6 +182,54 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         finally:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
+
+    async def test_kick_stops_just_that_agent_and_discards_approvals(self):
+        editor, review, *_ = self.team.members.values()
+        working = asyncio.Event()
+
+        async def prompt(_text):
+            working.set()
+            await asyncio.Future()
+
+        editor.agent.open = review.agent.open = AsyncMock()
+        editor.agent.close = AsyncMock()
+        review.agent.close = AsyncMock()
+        review.agent.prompt = prompt
+        self.team.start_member(editor)
+        self.team.start_member(review)
+        self.addAsyncCleanup(self.team.close)
+        self.team.command("@review 修正案を確認")
+        await asyncio.wait_for(working.wait(), 1)
+        self.team.approval(review, "確認待ち", Mock())
+        task = self.team.member_tasks["review"]
+        self.team.command("/kick review")
+        self.assertNotIn("review", self.team.members)
+        self.assertFalse(self.team.approvals)
+        review.emit("text", ("stale", "[[memo: 終了直前の出力]]"))
+        self.book.record.assert_not_called()
+        await asyncio.gather(task, return_exceptions=True)
+        review.agent.close.assert_awaited_once()
+        self.assertTrue(editor.ready)
+        editor.agent.close.assert_not_called()
+
+    async def test_join_gets_recent_public_notes_and_persists_empty_roster(self):
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.path)}):
+            workspace = Workspace(self.path)
+            workspace.begin([], True)
+            team = Team(self.path, self.book, True, [], self.socket, workspace)
+            self.addAsyncCleanup(team.close)
+            team.command("/decide 既存形式を維持")
+            with patch.object(Claude, "open", new_callable=AsyncMock):
+                team.command("/join reviewer=claude sonnet")
+                reviewer = team.members["reviewer"]
+                self.assertEqual(reviewer.agent.requested_model, "sonnet")
+                self.assertIn("既存形式を維持", [note.text for note in reviewer.inbox])
+                team.command("/kick reviewer")
+            resumed = Workspace(self.path, resume=None)
+            args = SimpleNamespace(agent=[], all=False, acp=[])
+            self.assertEqual(participants(args, resumed, {}), [])
+            self.assertEqual(resumed.data["participants"]["reviewer"]["requested_model"], "sonnet")
+
 
 class StatusAndResume(unittest.TestCase):
     def test_only_reported_quota_windows_are_shown(self):

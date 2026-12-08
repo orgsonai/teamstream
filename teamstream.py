@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import socket
 import sys
@@ -42,6 +43,9 @@ HELP = """Teamstream 共有メモ
   /decide 内容                     利用者の判断を記録する
   /all 指示                        全員に作業を依頼する
   @名前 指示                       指定したAIに作業を依頼する
+  /join 名前[=種類] [モデルID]      AIを途中参加させる
+  /join-acp 名前 "起動コマンド" [モデルID]  ACP対応AIを途中参加させる
+  /kick 名前                       AIを除名する
   /share on | off                  AI間のメモ共有を切り替える
   /view all | notes | 名前         全体、メモ、指定AIの作業ログを表示する
   /status                          作業中のAIと保留を表示する
@@ -112,6 +116,7 @@ class Member:
     def __init__(self, team, name, adapter, command):
         self.team = team
         self.name = name
+        self.hook_id = None
         self.agent = adapter(command, team.cwd, self.emit)
         self.color = COLORS[adapter.provider]
         self.model = None
@@ -128,6 +133,7 @@ class Member:
         self.ready = False
         self.turn = 0
         self.active = False
+        self.steer_task = None
         self.inbox = deque()
         self.used = 0
         self.prompts = asyncio.Queue(maxsize=4)
@@ -141,6 +147,7 @@ class Member:
         try:
             await self.agent.open()
             self.ready = True
+            self.team.quota_changed.set()
             self.say("会話を再開しました" if self.agent.previous_session else "接続しました")
             while not self.agent.closed:
                 prompt = await self.prompts.get()
@@ -151,6 +158,7 @@ class Member:
         finally:
             self.ready = False
             self.agent.closed = True
+            self.team.quota_changed.set()
             await self.agent.close()
 
     async def work(self, prompt):
@@ -250,6 +258,8 @@ class Member:
             self.steer_idle.set()
 
     def emit(self, event, value):
+        if self.team.members.get(self.name) is not self:
+            return
         match event:
             case "text" if self.active:
                 self.streamed.add(value[0])
@@ -286,6 +296,7 @@ class Member:
                 self.say(value, "system")
             case "closed":
                 self.ready = False
+                self.team.quota_changed.set()
                 self.team.remove_approvals(self)
                 self.say("接続終了", "system")
 
@@ -331,16 +342,107 @@ class Team:
         self.cwd = cwd
         self.notebook = notebook
         self.workspace = workspace
+        self.hook_socket = hook_socket
         self.enabled = enabled
         self.generation = 0
         self.seen = deque(maxlen=256)
+        self.recent_notes = deque(maxlen=MAX_INBOX)
         self.approvals = {}
         self.approval_number = 0
         self.members = {}
+        self.member_tasks = {}
+        self.stopping = set()
+        self.quota_changed = asyncio.Event()
         for name, adapter, command in configuration:
-            if adapter is Claude:
-                command = command + claude_flags(hook_socket, name)
-            self.members[name] = Member(self, name, adapter, command)
+            self.members[name] = self.make_member(name, adapter, command)
+
+    def make_member(self, name, adapter, command):
+        member = Member(self, name, adapter, command)
+        if adapter is Claude:
+            member.hook_id = f"{name}:{secrets.token_hex(8)}"
+            member.agent.command = command + claude_flags(self.hook_socket, member.hook_id)
+        return member
+
+    def start_member(self, member):
+        task = asyncio.create_task(member.run())
+        self.member_tasks[member.name] = task
+
+        def finished(done):
+            self.member_tasks.pop(member.name, None)
+            self.stopping.discard(member.name)
+            if not done.cancelled() and (error := done.exception()) is not None:
+                member.say(f"接続を閉じる際にエラーが発生しました: {error}", "system")
+            elif member.name not in self.members:
+                member.say("接続を停止しました", "system")
+
+        task.add_done_callback(finished)
+
+    def stop_member(self, name):
+        task = self.member_tasks.get(name)
+        if task is not None and name not in self.stopping:
+            self.stopping.add(name)
+            task.cancel()
+
+    async def close(self):
+        running = self.member_tasks.copy()
+        for name in running:
+            self.stop_member(name)
+        await asyncio.gather(*running.values(), return_exceptions=True)
+
+    def join(self, name, adapter, command, model=None):
+        if not re.fullmatch(NAME, name):
+            raise ValueError("参加名は英数字で始まる英数字・_・- の1〜24文字で指定してください")
+        if name in self.members:
+            raise ValueError(f"すでに参加しています: {name}")
+        if name in self.member_tasks:
+            raise ValueError(f"{name} は停止中です。停止完了後に参加できます")
+        if self.workspace:
+            saved = self.workspace.data["participants"].get(name)
+            if saved and saved["type"] != adapter.provider:
+                raise ValueError(f"{name} の会話は別の種類の AI に紐づいています。別名を指定してください")
+            self.workspace.set_roster(
+                [*self.members, name], {name: adapter.provider}, {name: model} if model else None,
+            )
+        member = self.make_member(name, adapter, command)
+        if model and not self.workspace:
+            member.agent.requested_model = member.model = model
+        if self.enabled:
+            for note in self.recent_notes:
+                if note.author != name and (note.target is None or note.target == name):
+                    member.enqueue(note)
+        self.members[name] = member
+        self.start_member(member)
+        self.roster_changed(joined=member)
+        member.say("途中参加の接続を開始しました", "system")
+
+    def kick(self, name):
+        member = self.members.get(name)
+        if member is None:
+            raise ValueError(f"参加者が見つかりません: {name}")
+        if self.workspace:
+            self.workspace.set_roster(item for item in self.members if item != name)
+        del self.members[name]
+        self.remove_approvals(member)
+        member.inbox.clear()
+        member.fragments.clear()
+        OUTPUT.boundary(name)
+        if OUTPUT.view == name:
+            OUTPUT.set_view("all")
+        if member.steer_task is not None:
+            member.steer_task.cancel()
+        self.stop_member(name)
+        self.quota_changed.set()
+        self.roster_changed()
+        member.say("チームから除名しました", "system")
+
+    def roster_changed(self, joined=None):
+        if self.enabled:
+            names = "、".join(self.members)
+            note = Note("Teamstream", "参加者更新", None, names)
+            for member in self.members.values():
+                if member is not joined:
+                    member.inbox = deque(item for item in member.inbox if item.kind != "参加者更新")
+                    member.enqueue(note)
 
     def publish(self, author, kind, target, body):
         if not self.enabled and author in self.members:
@@ -364,6 +466,7 @@ class Team:
         if isinstance(line, str):
             show(line, author, "note", actor.color if actor else 4)
         if self.enabled:
+            self.recent_notes.append(note)
             for name, member in self.members.items():
                 if name != author and (target is None or name == target):
                     member.enqueue(note)
@@ -384,6 +487,8 @@ class Team:
                 member.digest = ""
                 if not enabled:
                     member.inbox.clear()
+            if not enabled:
+                self.recent_notes.clear()
         show(f"共有 {'ON' if enabled else 'OFF'}")
 
     def status_lines(self):
@@ -408,29 +513,32 @@ class Team:
                     quota = await members[0].agent.quota()
                     for member in members:
                         member.quota.update(quota)
-            except (OSError, TimeoutError, ValueError, ProtocolError):
+            except (OSError, asyncio.TimeoutError, ValueError, ProtocolError):
                 pass
 
-        providers = {member.agent.provider for member in self.members.values()
-                     if member.agent.provider in {"codex", "agy"}}
-
-        def available(provider):
-            return [member for member in self.members.values()
-                    if member.ready and member.agent.provider == provider]
-
-        fetched = set()
-        for _ in range(80):
-            jobs = [(provider, available(provider)) for provider in providers - fetched]
-            ready = [(provider, members) for provider, members in jobs if members]
-            await asyncio.gather(*(update(provider, members) for provider, members in ready))
-            fetched.update(provider for provider, _ in ready)
-            if providers == fetched:
-                break
-            await asyncio.sleep(0.5)
-        while providers:
-            await asyncio.sleep(180)
-            jobs = [(provider, available(provider)) for provider in providers]
-            await asyncio.gather(*(update(provider, members) for provider, members in jobs if members))
+        checks = {}
+        loop = asyncio.get_running_loop()
+        while True:
+            self.quota_changed.clear()
+            available = {}
+            for member in self.members.values():
+                if member.ready and member.agent.provider in {"codex", "agy"}:
+                    available.setdefault(member.agent.provider, []).append(member)
+            now = loop.time()
+            jobs = []
+            for provider, members in available.items():
+                previous, deadline = checks.get(provider, ([], 0))
+                if members != previous or now >= deadline:
+                    jobs.append(update(provider, members))
+                    checks[provider] = (members, now + 180)
+            checks = {provider: checks[provider] for provider in available}
+            if jobs:
+                await asyncio.gather(*jobs)
+            timeout = min((deadline - loop.time() for _, deadline in checks.values()), default=None)
+            try:
+                await asyncio.wait_for(self.quota_changed.wait(), timeout)
+            except asyncio.TimeoutError:
+                pass
 
     async def pump(self):
         tasks = set()
@@ -446,6 +554,7 @@ class Team:
                     if notes:
                         member.steer_idle.clear()
                         task = asyncio.create_task(member.steer(notes, self.generation, member.turn))
+                        member.steer_task = task
                         tasks.add(task)
                         task.add_done_callback(tasks.discard)
         finally:
@@ -455,9 +564,10 @@ class Team:
 
     async def claude_hook(self, reader, writer):
         try:
-            name = (await asyncio.wait_for(reader.readline(), 1)).decode().strip()
+            hook_id = (await asyncio.wait_for(reader.readline(), 1)).decode().strip()
+            name = hook_id.partition(":")[0]
             member = self.members.get(name)
-            if member is not None and isinstance(member.agent, Claude):
+            if member is not None and member.hook_id == hook_id:
                 writer.write(context(member.take()).encode())
                 await writer.drain()
         except (TimeoutError, OSError, UnicodeError):
@@ -503,6 +613,29 @@ class Team:
             except asyncio.QueueFull:
                 member.say("指示が4件保留中です", "system")
 
+    def change_participants(self, command, text):
+        try:
+            args = shlex.split(text)
+            if command == "/kick":
+                if len(args) != 1:
+                    raise ValueError("/kick 名前")
+                self.kick(args[0].removeprefix("@"))
+                return
+            if command == "/join":
+                if len(args) not in (1, 2):
+                    raise ValueError("/join 名前[=種類] [モデルID]")
+                name, adapter, argv = builtin_participant(args[0])
+                models = args[1:]
+            else:
+                if len(args) not in (2, 3):
+                    raise ValueError('/join-acp 名前 "起動コマンド" [モデルID]')
+                name, adapter, argv = acp_participant(*args[:2])
+                models = args[2:]
+            model = model_overrides([f"{name}={models[0]}"])[name] if models else None
+            self.join(name, adapter, argv, model)
+        except (OSError, ValueError) as error:
+            show(str(error))
+
     def command(self, line):
         line = line.strip()
         command, _, text = line.partition(" ")
@@ -514,6 +647,7 @@ class Team:
                 show(HELP)
             case "/status":
                 show(self.status_lines()[0][0])
+                show(f"共有メモ {self.notebook.path}")
                 for member in self.members.values():
                     show(f"{member.status()} / メモ保留 {len(member.inbox)} 件"
                          f" / 受信枠超過 {member.dropped} 件 / 指示保留 {member.prompts.qsize()} 件",
@@ -531,7 +665,12 @@ class Team:
             case "/share":
                 show("/share on または /share off")
             case "/all":
-                self.submit(self.members.values(), text)
+                if self.members:
+                    self.submit(self.members.values(), text)
+                else:
+                    show("参加中の AI がいません。/join で参加できます")
+            case "/join" | "/join-acp" | "/kick":
+                self.change_participants(command, text)
             case "/decide":
                 self.publish("利用者", "判断", None, text)
             case "/note":
@@ -549,9 +688,9 @@ class Team:
         return True
 
 
-def claude_flags(hook_socket, name):
+def claude_flags(hook_socket, hook_id):
     command = shlex.join([
-        sys.executable, str(Path(__file__).resolve()), "_claude_hook", str(hook_socket), name,
+        sys.executable, str(Path(__file__).resolve()), "_claude_hook", str(hook_socket), hook_id,
     ])
     hook = {"hooks": [{"type": "command", "command": command, "timeout": 2}]}
     settings = {"hooks": {event: [hook] for event in CLAUDE_HOOKS}}
@@ -562,7 +701,7 @@ def claude_flags(hook_socket, name):
     ]
 
 
-def print_hook(address, name):
+def print_hook(address, hook_id):
     try:
         event = json.load(sys.stdin).get("hook_event_name")
         if event not in CLAUDE_HOOKS:
@@ -571,7 +710,7 @@ def print_hook(address, name):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(0.5)
             client.connect(address)
-            client.sendall((name + "\n").encode())
+            client.sendall((hook_id + "\n").encode())
             with client.makefile("r", encoding="utf-8") as response:
                 text = response.read(8_000)
         result = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}} if text else {}
@@ -658,15 +797,15 @@ async def run(args, configuration, workspace, models):
                 team.toggle(enabled)
                 team.replay(notebook.recent)
                 show(HELP)
-                tasks = [asyncio.create_task(member.run()) for member in team.members.values()]
-                tasks.append(asyncio.create_task(team.pump()))
-                tasks.append(asyncio.create_task(team.refresh_quotas()))
+                for member in team.members.values():
+                    team.start_member(member)
+                tasks = [asyncio.create_task(team.pump()), asyncio.create_task(team.refresh_quotas())]
                 try:
                     await console(team)
                 finally:
                     for task in tasks:
                         task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await asyncio.gather(*tasks, team.close(), return_exceptions=True)
     finally:
         notebook.file.close()
 
@@ -715,6 +854,22 @@ def choose_participants(cwd, models):
     return names
 
 
+def builtin_participant(spec):
+    name, separator, provider = spec.partition("=")
+    if not separator:
+        provider = name
+    if provider not in ADAPTERS:
+        raise ValueError(f"{spec} は codex、claude、agy、または 名前=種類 で指定してください")
+    return name, *ADAPTERS[provider]
+
+
+def acp_participant(name, command):
+    argv = shlex.split(command)
+    if not argv:
+        raise ValueError("ACP エージェントの起動コマンドを指定してください")
+    return name, Acp, argv
+
+
 def participants(args, workspace, models):
     saved = workspace.data["participants"]
     specs = args.agent
@@ -733,23 +888,12 @@ def participants(args, workspace, models):
         elif sys.stdin.isatty() and sys.stdout.isatty():
             specs = choose_participants(workspace.cwd, models)
             if not specs:
-                return []
+                return None
         else:
             specs = list(ADAPTERS)
 
-    configuration = []
-    for spec in specs:
-        name, separator, provider = spec.partition("=")
-        if not separator:
-            provider = name
-        if provider not in ADAPTERS:
-            raise ValueError(f"--agent {spec} は codex、claude、agy、または 名前=種類 で指定してください")
-        configuration.append((name, *ADAPTERS[provider]))
-    for name, command in args.acp:
-        argv = shlex.split(command)
-        if not argv:
-            raise ValueError("--acp には起動コマンドを指定してください")
-        configuration.append((name, Acp, argv))
+    configuration = [builtin_participant(spec) for spec in specs]
+    configuration.extend(acp_participant(name, command) for name, command in args.acp)
     names = [name for name, _, _ in configuration]
     if any(not re.fullmatch(NAME, name) for name in names) or len(names) != len(set(names)):
         raise ValueError("名前は重複不可。英数字で始め、英数字、_、- の1〜24文字で指定してください")
@@ -758,8 +902,6 @@ def participants(args, workspace, models):
     for name, adapter, _ in configuration:
         if name in saved and saved[name]["type"] != adapter.provider:
             raise ValueError(f"同じ名前で異なる種類の AI は再開できません: {name}")
-    if not configuration:
-        raise ValueError("少なくとも1つの AI を指定してください")
     return configuration
 
 
@@ -801,7 +943,7 @@ def main():
         return
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
-    if not configuration:
+    if configuration is None:
         return
 
     def launch(display):
