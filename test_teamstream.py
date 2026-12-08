@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import suppress
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -8,7 +9,10 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from agents import Acp, Agy, Claude, Codex, ProtocolError
+from quotas import agy_quota, claude_quota, codex_quota
+from terminal import wrap
 from teamstream import NOTES_PER_TURN, Team
+from workspace import Workspace
 
 
 class SharedNotes(unittest.IsolatedAsyncioTestCase):
@@ -136,6 +140,79 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         await extra.work("テストを確認")
         self.assertIn("一部だけ先に直す", extra.agent.prompt.await_args.args[0])
         self.assertFalse(extra.agent.can_steer)
+
+    async def test_each_author_can_share_the_same_opinion(self):
+        for author in ("editor", "review", "design", "editor"):
+            self.team.publish(author, "AIメモ", None, "同じ意見")
+        self.assertEqual([call.args[0].author for call in self.book.record.call_args_list],
+                         ["editor", "review", "design"])
+
+    async def test_public_reply_fallback_excludes_activity(self):
+        editor = self.team.members["editor"]
+
+        async def reply(_):
+            editor.emit("activity", ("ツール結果", "[[memo: 内部ログ]]"))
+            editor.emit("final_text", ("answer", "既存形式で問題ありません"))
+
+        editor.agent.prompt = reply
+        await editor.work("確認")
+        self.book.record.assert_called_once()
+        note = self.book.record.call_args.args[0]
+        self.assertEqual(note.kind, "応答抜粋")
+        self.assertEqual(note.text, "既存形式で問題ありません")
+
+    async def test_steered_reply_can_arrive_after_primary_acknowledgement(self):
+        review = self.team.members["review"]
+        primary = asyncio.Event()
+
+        async def acknowledge(_):
+            review.steer_idle.clear()
+            primary.set()
+
+        review.agent.prompt = acknowledge
+        work = asyncio.create_task(review.work("確認"))
+        try:
+            await asyncio.wait_for(primary.wait(), 1)
+            self.assertTrue(review.active)
+            review.emit("text", ("response", "[[memo: 追加情報を反映しました]]"))
+            review.steer_idle.set()
+            await asyncio.wait_for(work, 1)
+            self.book.record.assert_called_once()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+class StatusAndResume(unittest.TestCase):
+    def test_only_reported_quota_windows_are_shown(self):
+        self.assertEqual(codex_quota({"rateLimits": {
+            "primary": {"windowDurationMins": 300, "usedPercent": 0},
+            "secondary": {"windowDurationMins": 10080, "usedPercent": 80},
+        }}), {"5h": 0, "週": 80})
+        self.assertEqual(claude_quota({"rateLimitType": "seven_day", "utilization": 0.75,
+                                      "unifiedWindows": {"five_hour": {"utilization": 0.25}}}),
+                         {"5h": 25, "週": 75})
+        self.assertEqual(agy_quota([{"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.5},
+        ]}], "gemini-test"), {"週": 50})
+
+    def test_latest_resume_keeps_the_notebook_project_and_session_id(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            cwd = Path(folder)
+            with patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+                first = Workspace(cwd)
+                first.begin([("editor", Codex, ["codex", "app-server"])], True)
+                first.remember("editor", "session", "first-thread")
+                both = [Workspace(cwd, resume=None), Workspace(None, resume=first.notebook)]
+                for restored in both:
+                    self.assertEqual(restored.cwd, cwd)
+                    self.assertEqual(restored.notebook, first.notebook)
+                    self.assertEqual(restored.data["participants"]["editor"]["session"], "first-thread")
+                    self.assertTrue(restored.data["share"])
+                with self.assertRaises(ValueError):
+                    Workspace(Path("/tmp"), resume=first.notebook)
+
+    def test_wrap_respects_japanese_cell_width(self):
+        self.assertEqual(list(wrap("A共有メモ", 5)), ["A共有", "メモ"])
 
 
 if __name__ == "__main__":

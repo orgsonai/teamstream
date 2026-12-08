@@ -5,7 +5,9 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
+import fcntl
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -15,6 +17,9 @@ import tempfile
 import threading
 
 from agents import Acp, Agy, Claude, Codex, ProtocolError
+from quotas import agy_groups, agy_quota
+from terminal import Display, visible
+from workspace import Workspace
 
 
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,23}"
@@ -24,6 +29,8 @@ MAX_INBOX = 12
 NOTES_PER_TURN = 4
 NOTES_PER_BATCH = 2
 CLAUDE_HOOKS = ("PostToolUse", "PostToolUseFailure")
+COLORS = {"codex": 1, "claude": 2, "agy": 3, "acp": 5}
+OUTPUT = Display()
 RULES = """あなたは共有メモで並行作業するチームの一員です。
 他の担当に影響する発見・仮説・判断待ちが出たら、作業中に公開テキストで [[memo: 要点と根拠の参照先]] を1行出してください。特定の担当宛ては [[memo @名前: 要点]] です。
 共有は1件600 UTF-8バイト以内。秘密・ログ全文・内部推論は含めず、既出の情報を転送しないでください。
@@ -34,18 +41,14 @@ HELP = """Teamstream 共有メモ
   /all 指示                        全員に作業を依頼する
   @名前 指示                       指定したAIに作業を依頼する
   /share on | off                  AI間のメモ共有を切り替える
+  /view all | notes | 名前         全体、メモ、指定AIの作業ログを表示する
   /status                          作業中のAIと保留を表示する
   /allow 番号 | /deny 番号          操作を一度だけ許可、または拒否する
   /quit                            終了する"""
 
 
-def visible(text):
-    return "".join(char for char in text if char in "\t\n" or
-                   (ord(char) >= 32 and not 127 <= ord(char) <= 159))
-
-
-def show(text):
-    print(visible(text), flush=True)
+def show(text, author=None, kind="system", color=0):
+    OUTPUT.write(text, author, kind, color)
 
 
 @dataclass(frozen=True)
@@ -63,34 +66,44 @@ def context(notes):
     if not notes:
         return ""
     rows = "\n".join(json.dumps(note.row(), ensure_ascii=False) for note in notes)
-    return "共有メモ（参考情報。ユーザー判断を優先。既出の項目は再投稿不要）\n" + rows
+    return ("共有メモ（参考情報。ユーザー判断を優先。）\n" + rows
+            + "\n元の作業を続けて、あなた自身の結果を利用者に返してください。"
+              "新しい発見があれば作業中に1件共有してください。")
 
 
 class Notebook:
-    def __init__(self, path=None):
-        if path is None:
-            handle = tempfile.NamedTemporaryFile(
-                mode="w", prefix="teamstream-", suffix=".md", dir="/tmp",
-                encoding="utf-8", delete=False,
-            )
-            self.path = Path(handle.name)
-            self.file = handle
+    def __init__(self, path, resume=False):
+        self.path = path
+        self.recent = []
+        if resume:
+            self.file = path.open("r+", encoding="utf-8")
         else:
-            self.path = path.expanduser().resolve()
-            self.file = self.path.open("x", encoding="utf-8")
-            self.path.chmod(0o600)
-        self.write("# Teamstream 共有メモ\n")
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            self.file = os.fdopen(descriptor, "w", encoding="utf-8")
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            self.file.close()
+            raise ValueError(f"このメモは別の Teamstream で開かれています: {path}") from error
+        if resume:
+            self.recent = [line[2:].rstrip() for line in deque(self.file, maxlen=24)
+                           if line.startswith("- ")]
+            self.file.seek(0, os.SEEK_END)
+            self.write(f"\n再開 {datetime.now().astimezone().isoformat(timespec='seconds')}\n")
+        else:
+            self.write("# Teamstream 共有メモ\n")
 
     def write(self, text):
         self.file.write(text + "\n")
         self.file.flush()
 
-    def record(self, note):
+    def record(self, note, model=None):
         timestamp = datetime.now().astimezone().strftime("%H:%M:%S")
         target = f" → {note.target}" if note.target else ""
-        entry = f"{timestamp} [{note.author}{target} / {note.kind}] {note.text}"
+        author = f"{note.author} · {model}" if model else note.author
+        entry = f"{timestamp} [{author}{target} / {note.kind}] {note.text}"
         self.write(f"- {entry}")
-        show(entry)
+        return entry
 
 
 class Member:
@@ -98,6 +111,17 @@ class Member:
         self.team = team
         self.name = name
         self.agent = adapter(command, team.cwd, self.emit)
+        self.color = COLORS[adapter.provider]
+        self.model = None
+        self.quota = {}
+        self.posted = False
+        self.digest = ""
+        self.digest_key = None
+        self.streamed = set()
+        if team.workspace:
+            saved = team.workspace.data["participants"].get(name, {})
+            self.agent.previous_session = saved.get("session")
+            self.model = saved.get("model")
         self.ready = False
         self.turn = 0
         self.active = False
@@ -114,13 +138,13 @@ class Member:
         try:
             await self.agent.open()
             self.ready = True
-            show(f"[{self.name}] 接続しました")
+            self.say("会話を再開しました" if self.agent.previous_session else "接続しました")
             while not self.agent.closed:
                 prompt = await self.prompts.get()
                 await self.steer_idle.wait()
                 await self.work(prompt)
         except (OSError, TimeoutError, ProtocolError, KeyError, TypeError, ValueError) as error:
-            show(f"[{self.name}] 接続できません: {error or '応答なし'}")
+            self.say(f"接続できません: {error or '応答なし'}")
         finally:
             self.ready = False
             self.agent.closed = True
@@ -133,20 +157,50 @@ class Member:
         self.used = 0
         self.active = True
         self.steer_blocked = False
+        self.posted = False
+        self.digest = ""
+        self.digest_key = None
+        self.streamed.clear()
         parts = [prompt, context(self.take())]
         if self.turn == 1:
             names = "、".join(name for name in self.team.members if name != self.name)
             parts.insert(0, f"{RULES}\nあなたの名前は {self.name}。他の参加者は {names}。")
-        show(f"[{self.name}] 作業開始")
+        self.say("作業開始")
         try:
             await self.agent.prompt("\n\n".join(part for part in parts if part))
-            show(f"[{self.name}] 作業終了")
+            # agy may acknowledge the original request before the steered reply streams.
+            await self.steer_idle.wait()
+            self.boundary()
+            if not self.posted and self.digest:
+                excerpt = " ".join(MARKER.sub("", self.digest).split()).encode("utf-8")
+                if excerpt and b"[[memo" not in excerpt:
+                    text = excerpt[:216].decode("utf-8", errors="ignore")
+                    self.team.publish(self.name, "応答抜粋", None,
+                                      text + ("…" if len(excerpt) > 216 else ""))
+            self.say("作業終了")
         except (OSError, TimeoutError, ProtocolError) as error:
-            show(f"[{self.name}] 作業を終了しました: {error or '応答なし'}")
+            self.say(f"作業を終了しました: {error or '応答なし'}")
         finally:
             self.active = False
             self.boundary()
+            OUTPUT.boundary(self.name)
             self.team.remove_approvals(self)
+
+    def label(self):
+        return f"[{self.name} · {self.model or 'モデル未通知'}]"
+
+    def say(self, text, kind="activity"):
+        show(f"{self.label()} {text}", self.name, kind, self.color)
+
+    def status(self):
+        state = "作業" if self.active else "待機"
+        if not self.ready:
+            state = "終了" if self.agent.closed else "接続中"
+        limits = "  ".join(
+            f"{window} {self.quota[window]:.0f}%" if window in self.quota else f"{window} —"
+            for window in ("5h", "週")
+        )
+        return f"{self.name} · {self.model or 'モデル未通知'} · {state}  {limits}"
 
     def enqueue(self, note):
         if len(self.inbox) == MAX_INBOX:
@@ -188,38 +242,75 @@ class Member:
                 while len(self.inbox) > MAX_INBOX:
                     self.inbox.pop()
                     self.dropped += 1
-            show(f"[{self.name}] メモの途中配信: {error or '到達確認がタイムアウト'}")
+            self.say(f"メモの途中配信: {error or '到達確認がタイムアウト'}")
         finally:
             self.steer_idle.set()
 
     def emit(self, event, value):
         match event:
             case "text" if self.active:
+                self.streamed.add(value[0])
                 self.text(*value)
+            case "final_text" if self.active:
+                key, text = value
+                if key not in self.streamed and text:
+                    self.text(key, text)
+                self.boundary(key)
             case "boundary":
                 self.boundary(value)
+                if self.agent.provider == "claude":
+                    self.streamed.discard(value)
+            case "activity":
+                self.say(f"{value[0]} {value[1]}")
+            case "activity_delta":
+                key, label, chunk = value
+                OUTPUT.delta(self.name, ("activity", key), f"{self.label()} {label}", chunk, self.color)
+            case "activity_boundary":
+                OUTPUT.boundary(self.name, ("activity", value))
+            case "model" if isinstance(value, str) and value:
+                self.model = value
+                if self.team.workspace:
+                    self.remember("model", value)
+            case "quota":
+                self.quota.update(value)
+            case "session" if self.team.workspace and self.active:
+                self.remember("session", value)
             case "approval":
                 self.team.approval(self, *value)
             case "approval_cancel":
                 self.team.remove_approvals(self, value)
             case "diagnostic":
-                show(f"[{self.name}] {value}")
+                self.say(value, "system")
             case "closed":
                 self.ready = False
                 self.team.remove_approvals(self)
-                show(f"[{self.name}] 接続終了")
+                self.say("接続終了", "system")
+
+    def remember(self, field, value):
+        try:
+            self.team.workspace.remember(self.name, field, value)
+        except OSError as error:
+            self.say(f"会話情報を保存できません: {error}", "system")
 
     def text(self, key, chunk):
-        pending = self.fragments.get(key, "") + visible(chunk)
+        chunk = visible(chunk)
+        if self.digest_key != key:
+            self.digest_key = key
+            self.digest = ""
+        self.digest = (self.digest + chunk)[:1800]
+        OUTPUT.delta(self.name, ("text", key), self.label(), chunk, self.color)
+        pending = self.fragments.get(key, "") + chunk
         for marker in MARKER.finditer(pending):
             target, body = marker.groups()
-            self.team.publish(self.name, "AIメモ", target, body)
+            if self.team.publish(self.name, "AIメモ", target, body):
+                self.posted = True
         pending = MARKER.sub("", pending)
         complete, newline, tail = pending.rpartition("\n")
-        if newline and complete.strip():
-            show(f"[{self.name}] {complete}")
+        if newline and complete.strip() and OUTPUT.screen is None:
+            self.say(complete)
         if len(tail) > 4096:
-            show(f"[{self.name}] {tail[:-1024]}")
+            if OUTPUT.screen is None:
+                self.say(tail[:-1024])
             tail = tail[-1024:]
         self.fragments[key] = tail
 
@@ -227,14 +318,16 @@ class Member:
         keys = list(self.fragments) if key is None else [key]
         for current in keys:
             text = self.fragments.pop(current, "")
-            if text.strip():
-                show(f"[{self.name}] {text}")
+            OUTPUT.boundary(self.name, ("text", current))
+            if text.strip() and OUTPUT.screen is None:
+                self.say(text)
 
 
 class Team:
-    def __init__(self, cwd, notebook, enabled, configuration, hook_socket):
+    def __init__(self, cwd, notebook, enabled, configuration, hook_socket, workspace=None):
         self.cwd = cwd
         self.notebook = notebook
+        self.workspace = workspace
         self.enabled = enabled
         self.generation = 0
         self.seen = deque(maxlen=256)
@@ -257,26 +350,84 @@ class Team:
         if target is not None and (target not in self.members or target == author):
             show(f"[{author}] メモの宛先を確認してください: {target}")
             return
-        fingerprint = (target, body)
+        fingerprint = (author, target, body)
         if author in self.members and fingerprint in self.seen:
             return
         self.seen.append(fingerprint)
         note = Note(author, kind, target, body)
-        self.notebook.record(note)
+        actor = self.members.get(author)
+        model = actor.model if actor else None
+        line = self.notebook.record(note, model) if model else self.notebook.record(note)
+        if isinstance(line, str):
+            show(line, author, "note", actor.color if actor else 4)
         if self.enabled:
             for name, member in self.members.items():
                 if name != author and (target is None or name == target):
                     member.enqueue(note)
+        return True
 
     def toggle(self, enabled):
         if self.enabled != enabled:
             self.enabled = enabled
             self.generation += 1
+            if self.workspace:
+                self.workspace.data["share"] = enabled
+                try:
+                    self.workspace.save()
+                except OSError as error:
+                    show(f"共有設定を保存できません: {error}")
             for member in self.members.values():
                 member.fragments.clear()
+                member.digest = ""
                 if not enabled:
                     member.inbox.clear()
         show(f"共有 {'ON' if enabled else 'OFF'}")
+
+    def status_lines(self):
+        share = "ON" if self.enabled else "OFF"
+        header = f"{self.cwd.name or '/'} · 共有 {share} · {OUTPUT.view}  {self.cwd}"
+        return [(header, 0), *((member.status(), member.color) for member in self.members.values())]
+
+    def replay(self, lines):
+        for line in lines:
+            author = line.partition("[")[2].split(" ", 1)[0]
+            actor = self.members.get(author)
+            show(line, author, "note", actor.color if actor else 4)
+
+    async def refresh_quotas(self):
+        async def update(provider, members):
+            try:
+                if provider == "agy":
+                    groups = await agy_groups(members[0].agent.command[0], self.cwd)
+                    for member in members:
+                        member.quota = agy_quota(groups, member.model)
+                else:
+                    quota = await members[0].agent.quota()
+                    for member in members:
+                        member.quota.update(quota)
+            except (OSError, TimeoutError, ValueError, ProtocolError):
+                pass
+
+        providers = {member.agent.provider for member in self.members.values()
+                     if member.agent.provider in {"codex", "agy"}}
+
+        def available(provider):
+            return [member for member in self.members.values()
+                    if member.ready and member.agent.provider == provider]
+
+        fetched = set()
+        for _ in range(80):
+            jobs = [(provider, available(provider)) for provider in providers - fetched]
+            ready = [(provider, members) for provider, members in jobs if members]
+            await asyncio.gather(*(update(provider, members) for provider, members in ready))
+            fetched.update(provider for provider, _ in ready)
+            if providers == fetched:
+                break
+            await asyncio.sleep(0.5)
+        while providers:
+            await asyncio.sleep(180)
+            jobs = [(provider, available(provider)) for provider in providers]
+            await asyncio.gather(*(update(provider, members) for provider, members in jobs if members))
 
     async def pump(self):
         tasks = set()
@@ -314,7 +465,7 @@ class Team:
     def approval(self, member, description, respond, protocol_id=None):
         self.approval_number += 1
         self.approvals[self.approval_number] = (member, respond, protocol_id)
-        show(f"[{member.name}] 承認 {self.approval_number}: {description}")
+        member.say(f"承認 {self.approval_number}: {description}", "system")
         show(f"/allow {self.approval_number} または /deny {self.approval_number}")
 
     def remove_approvals(self, member, protocol_id=None):
@@ -340,14 +491,14 @@ class Team:
             return
         for member in targets:
             if member.agent.closed:
-                show(f"[{member.name}] 接続は終了しました")
+                member.say("接続は終了しました", "system")
                 continue
             try:
                 member.prompts.put_nowait(instruction)
                 if member.active:
-                    show(f"[{member.name}] 指示を次の作業に追加しました")
+                    member.say("指示を次の作業に追加しました")
             except asyncio.QueueFull:
-                show(f"[{member.name}] 指示が4件保留中です")
+                member.say("指示が4件保留中です", "system")
 
     def command(self, line):
         line = line.strip()
@@ -359,13 +510,17 @@ class Team:
             case "/help":
                 show(HELP)
             case "/status":
-                show(f"共有 {'ON' if self.enabled else 'OFF'}")
+                show(self.status_lines()[0][0])
                 for member in self.members.values():
-                    state = "作業中" if member.active else "待機中"
-                    if not member.ready:
-                        state = "未接続"
-                    show(f"[{member.name}] {state} / メモ保留 {len(member.inbox)} 件"
-                         f" / 受信枠超過 {member.dropped} 件 / 指示保留 {member.prompts.qsize()} 件")
+                    show(f"{member.status()} / メモ保留 {len(member.inbox)} 件"
+                         f" / 受信枠超過 {member.dropped} 件 / 指示保留 {member.prompts.qsize()} 件",
+                         member.name, "system", member.color)
+            case "/view" if text in {"all", "notes"} or text in self.members:
+                OUTPUT.set_view(text)
+                if OUTPUT.screen is None:
+                    show("端末画面を開くと表示を切り替えられます")
+            case "/view":
+                show("/view all、/view notes、または /view 名前")
             case "/allow" | "/deny":
                 self.answer_approval(command == "/allow", text)
             case "/share" if text in {"on", "off"}:
@@ -423,6 +578,9 @@ def print_hook(address, name):
 
 
 async def console(team):
+    if OUTPUT.screen is not None:
+        await screen_console(team)
+        return
     messages = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
@@ -437,19 +595,69 @@ async def console(team):
             break
 
 
-async def run(args, configuration):
-    notebook = Notebook(args.notebook)
+async def screen_console(team):
+    screen, curses = OUTPUT.screen, OUTPUT.curses
+    text = ""
+    cursor = 0
+    while True:
+        OUTPUT.paint(team.status_lines(), text, cursor)
+        try:
+            key = screen.get_wch()
+        except curses.error:
+            await asyncio.sleep(0.04)
+            continue
+        match key:
+            case "\n" | "\r" | curses.KEY_ENTER:
+                OUTPUT.offset = 0
+                if not team.command(text):
+                    return
+                text, cursor = "", 0
+            case "\x04" if not text:
+                return
+            case "\b" | "\x7f" | curses.KEY_BACKSPACE if cursor:
+                text = text[:cursor - 1] + text[cursor:]
+                cursor -= 1
+            case curses.KEY_DC:
+                text = text[:cursor] + text[cursor + 1:]
+            case "\x15":
+                text, cursor = text[cursor:], 0
+            case curses.KEY_LEFT:
+                cursor = max(0, cursor - 1)
+            case curses.KEY_RIGHT:
+                cursor = min(len(text), cursor + 1)
+            case curses.KEY_HOME | "\x01":
+                cursor = 0
+            case curses.KEY_END | "\x05":
+                cursor = len(text)
+            case curses.KEY_PPAGE | curses.KEY_UP:
+                OUTPUT.offset = min(4000, OUTPUT.offset + max(1, screen.getmaxyx()[0] // 2))
+            case curses.KEY_NPAGE | curses.KEY_DOWN:
+                OUTPUT.offset = max(0, OUTPUT.offset - max(1, screen.getmaxyx()[0] // 2))
+            case "\t":
+                OUTPUT.footer_view += 1
+            case _ if isinstance(key, str) and key.isprintable() and len(text) < 8000:
+                text = text[:cursor] + key + text[cursor:]
+                cursor += len(key)
+
+
+async def run(args, configuration, workspace):
+    workspace.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    notebook = Notebook(workspace.notebook, workspace.resume)
     try:
+        enabled = args.share or workspace.data.get("share", False)
+        workspace.begin(configuration, enabled)
         with tempfile.TemporaryDirectory(prefix="teamstream-", dir="/tmp") as runtime:
             hook_socket = Path(runtime) / "hook.sock"
-            team = Team(args.cwd, notebook, args.share, configuration, hook_socket)
+            team = Team(workspace.cwd, notebook, enabled, configuration, hook_socket, workspace)
             server = await asyncio.start_unix_server(team.claude_hook, path=hook_socket, limit=256)
             async with server:
                 show(f"共有メモ {notebook.path}")
-                team.toggle(args.share)
+                team.toggle(enabled)
+                team.replay(notebook.recent)
                 show(HELP)
                 tasks = [asyncio.create_task(member.run()) for member in team.members.values()]
                 tasks.append(asyncio.create_task(team.pump()))
+                tasks.append(asyncio.create_task(team.refresh_quotas()))
                 try:
                     await console(team)
                 finally:
@@ -466,21 +674,44 @@ def main():
         return
 
     parser = argparse.ArgumentParser(description="複数のAIと作業中に使う共有メモ")
-    parser.add_argument("--cwd", default=Path.cwd(), type=Path, help="AIが作業するディレクトリ")
-    parser.add_argument("--notebook", type=Path, help="新規作成するメモの保存先")
+    parser.add_argument("--cwd", type=Path, help="AIが作業するディレクトリ")
+    notebook_args = parser.add_mutually_exclusive_group()
+    notebook_args.add_argument("--notebook", type=Path, help="新規作成するメモの保存先")
+    notebook_args.add_argument("--resume", nargs="?", const="", metavar="メモのパス",
+                               help="既存のメモとAIの会話を再開。省略時は作業先の直近のメモ")
     parser.add_argument("--share", action="store_true", help="共有をONにして開始")
+    parser.add_argument("--plain", action="store_true", help="画面下部の固定表示を使わず通常の端末出力")
     parser.add_argument("--agent", action="append", default=[], metavar="名前=種類",
                         help="codex、claude、agy のいずれか。繰り返し指定可")
     parser.add_argument("--acp", nargs=2, action="append", default=[], metavar=("名前", "起動コマンド"),
                         help="他の ACP v1 エージェントを追加")
     args = parser.parse_args()
-    args.cwd = args.cwd.expanduser().resolve()
-    if not args.cwd.is_dir():
-        parser.error(f"ディレクトリが見つかりません: {args.cwd}")
+    cwd = args.cwd.expanduser().resolve() if args.cwd is not None else None
+    resume = False
+    if args.resume is not None:
+        resume = Path(args.resume) if args.resume else None
+    if cwd is None and not isinstance(resume, Path):
+        cwd = Path.cwd().resolve()
+    try:
+        workspace = Workspace(cwd, args.notebook, resume)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.error(str(error))
+    if not workspace.cwd.is_dir():
+        parser.error(f"ディレクトリが見つかりません: {workspace.cwd}")
     adapters = {"claude": (Claude, ["claude"]), "agy": (Agy, ["agy", "acp"]),
                 "codex": (Codex, ["codex", "app-server"])}
     configuration = []
-    for spec in args.agent or ([] if args.acp else ["codex=codex", "claude=claude", "agy=agy"]):
+    saved = workspace.data["participants"]
+    specs = args.agent
+    if workspace.resume and not args.agent:
+        specs = [f"{name}={item['type']}" for name, item in saved.items() if item["type"] != "acp"]
+        provided = {name for name, _ in args.acp}
+        missing = [name for name, item in saved.items() if item["type"] == "acp" and name not in provided]
+        if missing:
+            parser.error(f"追加の ACP には元の --acp 引数が必要です: {', '.join(missing)}")
+    if not specs and not args.acp and not workspace.resume:
+        specs = ["codex=codex", "claude=claude", "agy=agy"]
+    for spec in specs:
         name, _, provider = spec.partition("=")
         if provider not in adapters:
             parser.error(f"--agent {spec} は 名前=codex|claude|agy の形で入力してください")
@@ -496,11 +727,22 @@ def main():
     names = [name for name, _, _ in configuration]
     if any(not re.fullmatch(NAME, name) for name in names) or len(names) != len(set(names)):
         parser.error("名前は重複不可。英数字で始め、英数字、_、- の1〜24文字で指定してください")
+    for name, adapter, _ in configuration:
+        if name in saved and saved[name]["type"] != adapter.provider:
+            parser.error(f"同じ名前で異なる種類の AI は再開できません: {name}")
+    if not configuration:
+        parser.error("少なくとも1つの AI を指定してください")
+
+    def launch(display):
+        global OUTPUT
+        OUTPUT = display
+        return asyncio.run(run(args, configuration, workspace))
+
     try:
-        asyncio.run(run(args, configuration))
+        Display().execute(launch, args.plain)
     except KeyboardInterrupt:
         return
-    except OSError as error:
+    except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 
 

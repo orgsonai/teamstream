@@ -20,7 +20,19 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project --share \
   --acp extra 'opencode acp' --notebook /path/to/new-team-notes.md
 ~~~
 
-`--notebook` を省くと、起動時に表示する `/tmp` のMarkdownファイルへ書き込みます。保存先を指定する場合は新しいファイル名を使います。起動ごとに新しい会話を開き、メモは終了後もファイルに残ります。`/tmp` の保存期間は端末に依存します。
+`--notebook` を省くと、`$XDG_STATE_HOME/teamstream/`（未設定なら `~/.local/state/teamstream/`）の作業先ごとのフォルダに Markdown を保存します。実際のファイル名は起動時に表示します。保存先を指定する場合は新しいファイル名を使います。
+
+## 途中から再開する
+
+同じ作業先で前回のメモとAIの会話を開くには `--resume` を付けます。
+
+~~~sh
+python3 26_teamstream/teamstream.py --cwd /path/to/project --resume
+~~~
+
+特定の回を選ぶ場合は `--resume /path/to/team-notes.md` で開きます。メモの隣にある `.teamstream.json` を使って、作業先・共有設定・各AIの会話を復元します。起動後は `/all 前回の続きから確認してください` など、次に進める内容を入力してください。追加の ACP を使った回は、元の `--acp` 引数も指定します。
+
+この更新より前のメモには会話IDがありません。その場合は新規起動し、旧メモから必要な判断を `/decide` で入力して続けられます。
 
 ## メモを使う
 
@@ -31,9 +43,18 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project --share \
 | `/decide 既存の設定形式を維持します` | 利用者の判断を記録し、共有ONの間は優先配信します。 |
 | `/note 変更対象は設定の読み込み部分です` | 利用者のメモを記録します。通常の文章入力も同じです。 |
 | `/share on`、`/share off` | 共有を切り替えます。既定はOFFです。 |
+| `/view all`、`/view notes`、`/view claude` | 全体、共有メモ、指定したAIの作業ログを切り替えます。 |
 | `/status`、`/quit` | 稼働状況と保留件数を見ます。終了時は起動したCLIも閉じます。 |
 
-AIにはメモの書式を開始時に伝えます。`[[memo: 旧設定も読める。config.py:42]]` は全員に、`[[memo @editor: 旧形式の分岐を残してください]]` は指定した担当へ届きます。投稿の閉じ括弧まで出た時点で画面とファイルに追記します。未完の文や通常の応答、ツールログはモデル間の共有に使いません。
+AIにはメモの書式を開始時に伝えます。`[[memo: 旧設定も読める。config.py:42]]` は全員に、`[[memo @editor: 旧形式の分岐を残してください]]` は指定した担当へ届きます。投稿の閉じ括弧まで出た時点で画面とファイルに追記します。AIがメモを投稿せずに応答を終えた場合は、共有ONのときに限り、公開応答の先頭から短い抜粋を1件記録します。
+
+## ステータスバーと作業ログ
+
+下部に作業先、共有状態、各AIのモデル名と稼働状態、5時間・週次の**消費率**を表示します。利用枠の `—` は、CLIから値が届いていないことを示します。Claude Code の利用枠はモデル応答後に更新されます。画面が狭い場合は Tab で表示するAIを切り替え、`/status` で全員の状態を表示できます。
+
+作業ログには、CLIが配信した応答・計画・公開の進捗や要約・ツール実行の情報が流れます。各投稿にはAI名と取得できたモデル名を併記し、Claude は紫、Codex は水色、agy は緑で表示します。作業ログは画面上で見られます。共有メモに残るのはメモ、利用者の判断、公開応答の短い抜粋です。非公開の推論過程の全文は取得できません。
+
+画面は Page Up / Page Down または上下キーでスクロールできます。固定表示が使えない端末やスクリプトでは `--plain` で従来の行出力を使えます。
 
 共有をOFFにするとAIからの新規投稿と保留中の配信が止まります。記録済みのメモとCLIへ渡った入力は残ります。利用者自身のメモはOFF中もファイルに記録します。共有順序とメモの受信枠は各AIの会話に依存します。編集を依頼する場合は、同じファイルに複数の担当を割り当てないようにしてください。
 
@@ -46,7 +67,7 @@ AIにはメモの書式を開始時に伝えます。`[[memo: 旧設定も読め
 | Claude Code | `PostToolUse` と `PostToolUseFailure` フックで、ツールの実行後にメモを追加します。ツールを呼ばずに応答を終えた場合は、次に人が依頼するときに渡します。 |
 | その他の ACP v1 | 応答の途中から投稿できます。受信したメモは次に人が依頼するときに渡します。 |
 
-通常メモは1件600 UTF-8バイト、受け手に一度に2件、1ターンに4件まで渡します。トークン数はモデルによって変わります。最近の同文投稿を省き、待機中のAIには次の依頼と一緒に渡すことで、会話の往復とコンテキストの増加を抑えます。保留はAIごとに12件です。枠を超えた通常メモはキューから外れ、元の投稿はメモファイルに残ります。利用者の判断は通常メモより先に取り出します。
+通常メモは1件600 UTF-8バイト、受け手に一度に2件、1ターンに4件まで渡します。トークン数はモデルによって変わります。同じ投稿者からの最近の重複を省き、待機中のAIには次の依頼と一緒に渡すことで、会話の往復とコンテキストの増加を抑えます。保留はAIごとに12件です。枠を超えた通常メモはキューから外れ、元の投稿はメモファイルに残ります。利用者の判断は通常メモより先に取り出します。
 
 操作を承認する場合は画面に出る番号を `/allow 番号` または `/deny 番号` に渡します。CLIのサンドボックスと権限設定が適用されます。現在の端末で扱えない承認・質問方式は、CLI側へ未対応として返ります。
 
@@ -54,6 +75,7 @@ AIにはメモの書式を開始時に伝えます。`[[memo: 旧設定も読め
 
 - [Codex App Server](https://learn.chatgpt.com/docs/app-server)
 - [Claude Code のストリーミング出力](https://code.claude.com/docs/en/headless#stream-responses) と [フック](https://code.claude.com/docs/en/hooks#posttooluse)
-- [Antigravity CLI の ACP 接続](https://antigravity.google/docs/acp/)
+- [Claude Code の利用枠項目](https://code.claude.com/docs/en/statusline#rate-limit-usage)
+- [Antigravity CLI の ACP 接続](https://antigravity.google/docs/acp/) と [モデルの利用枠](https://antigravity.google/docs/cli/commands/usage/)
 - [ACP のターンとストリーミング](https://agentclientprotocol.com/protocol/v1/prompt-turn)
 - [OpenCode の ACP 接続](https://opencode.ai/docs/cli/acp/)
