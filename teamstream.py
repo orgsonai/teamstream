@@ -30,6 +30,8 @@ NOTES_PER_TURN = 4
 NOTES_PER_BATCH = 2
 CLAUDE_HOOKS = ("PostToolUse", "PostToolUseFailure")
 COLORS = {"codex": 1, "claude": 2, "agy": 3, "acp": 5}
+ADAPTERS = {"codex": (Codex, ["codex", "app-server"]), "claude": (Claude, ["claude"]),
+            "agy": (Agy, ["agy", "acp"])}
 OUTPUT = Display()
 RULES = """あなたは共有メモで並行作業するチームの一員です。
 他の担当に影響する発見・仮説・判断待ちが出たら、作業中に公開テキストで [[memo: 要点と根拠の参照先]] を1行出してください。特定の担当宛ては [[memo @名前: 要点]] です。
@@ -121,7 +123,8 @@ class Member:
         if team.workspace:
             saved = team.workspace.data["participants"].get(name, {})
             self.agent.previous_session = saved.get("session")
-            self.model = saved.get("model")
+            self.agent.requested_model = saved.get("requested_model")
+            self.model = self.agent.requested_model or saved.get("model")
         self.ready = False
         self.turn = 0
         self.active = False
@@ -640,12 +643,12 @@ async def screen_console(team):
                 cursor += len(key)
 
 
-async def run(args, configuration, workspace):
+async def run(args, configuration, workspace, models):
     workspace.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     notebook = Notebook(workspace.notebook, workspace.resume)
     try:
         enabled = args.share or workspace.data.get("share", False)
-        workspace.begin(configuration, enabled)
+        workspace.begin(configuration, enabled, models)
         with tempfile.TemporaryDirectory(prefix="teamstream-", dir="/tmp") as runtime:
             hook_socket = Path(runtime) / "hook.sock"
             team = Team(workspace.cwd, notebook, enabled, configuration, hook_socket, workspace)
@@ -668,6 +671,98 @@ async def run(args, configuration, workspace):
         notebook.file.close()
 
 
+def model_overrides(specs):
+    models = {}
+    for spec in specs:
+        name, separator, model = spec.partition("=")
+        model = model.strip()
+        if not (separator and re.fullmatch(NAME, name) and 0 < len(model) <= 160 and model.isprintable()):
+            raise ValueError(f"--model {spec} は 名前=モデルID の形で入力してください")
+        if name in models:
+            raise ValueError(f"モデル指定が重複しています: {name}")
+        models[name] = model
+    return models
+
+
+def choose_participants(cwd, models):
+    print(f"Teamstream  作業先 {cwd}")
+    choices = dict(enumerate(ADAPTERS, start=1))
+    for number, name in choices.items():
+        print(f"  {number}  {name}")
+    keys = {str(number): name for number, name in choices.items()}
+    keys.update({name: name for name in ADAPTERS})
+
+    while True:
+        selection = input("起動するAI（例 1 3、Enterで全員、qで終了）> ").strip()
+        if selection.lower() == "q":
+            return []
+        values = selection.replace(",", " ").split()
+        if any(value not in keys for value in values):
+            print("表示された番号か名前をスペースで区切って指定してください")
+            continue
+        names = list(dict.fromkeys(keys[value] for value in values)) if values else list(ADAPTERS)
+        break
+
+    for name in names:
+        while name not in models:
+            model = input(f"{name} のモデルID（EnterでCLIの既定モデル）> ").strip()
+            if not model:
+                break
+            try:
+                models.update(model_overrides([f"{name}={model}"]))
+            except ValueError as error:
+                print(error)
+    return names
+
+
+def participants(args, workspace, models):
+    saved = workspace.data["participants"]
+    specs = args.agent
+    if args.all:
+        specs = list(ADAPTERS)
+    elif workspace.resume and not specs:
+        last = workspace.data.get("selected", list(saved))
+        specs = [f"{name}={saved[name]['type']}" for name in last if saved[name]["type"] != "acp"]
+        provided = {name for name, _ in args.acp}
+        missing = [name for name in last if saved[name]["type"] == "acp" and name not in provided]
+        if missing:
+            raise ValueError(f"追加の ACP には元の --acp 引数が必要です: {', '.join(missing)}")
+    elif not specs and not args.acp:
+        if models:
+            specs = list(models)
+        elif sys.stdin.isatty() and sys.stdout.isatty():
+            specs = choose_participants(workspace.cwd, models)
+            if not specs:
+                return []
+        else:
+            specs = list(ADAPTERS)
+
+    configuration = []
+    for spec in specs:
+        name, separator, provider = spec.partition("=")
+        if not separator:
+            provider = name
+        if provider not in ADAPTERS:
+            raise ValueError(f"--agent {spec} は codex、claude、agy、または 名前=種類 で指定してください")
+        configuration.append((name, *ADAPTERS[provider]))
+    for name, command in args.acp:
+        argv = shlex.split(command)
+        if not argv:
+            raise ValueError("--acp には起動コマンドを指定してください")
+        configuration.append((name, Acp, argv))
+    names = [name for name, _, _ in configuration]
+    if any(not re.fullmatch(NAME, name) for name in names) or len(names) != len(set(names)):
+        raise ValueError("名前は重複不可。英数字で始め、英数字、_、- の1〜24文字で指定してください")
+    if missing_models := models.keys() - set(names):
+        raise ValueError(f"起動するAIにモデルを指定してください: {', '.join(sorted(missing_models))}")
+    for name, adapter, _ in configuration:
+        if name in saved and saved[name]["type"] != adapter.provider:
+            raise ValueError(f"同じ名前で異なる種類の AI は再開できません: {name}")
+    if not configuration:
+        raise ValueError("少なくとも1つの AI を指定してください")
+    return configuration
+
+
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "_claude_hook":
         print_hook(*sys.argv[2:])
@@ -681,8 +776,12 @@ def main():
                                help="既存のメモとAIの会話を再開。省略時は作業先の直近のメモ")
     parser.add_argument("--share", action="store_true", help="共有をONにして開始")
     parser.add_argument("--plain", action="store_true", help="画面下部の固定表示を使わず通常の端末出力")
-    parser.add_argument("--agent", action="append", default=[], metavar="名前=種類",
-                        help="codex、claude、agy のいずれか。繰り返し指定可")
+    agent_args = parser.add_mutually_exclusive_group()
+    agent_args.add_argument("--agent", action="append", default=[], metavar="[名前=]種類",
+                            help="起動する codex、claude、agy を指定。繰り返し指定可")
+    agent_args.add_argument("--all", action="store_true", help="選択を省略して標準の3種類を起動")
+    parser.add_argument("--model", action="append", default=[], metavar="名前=モデルID",
+                        help="選んだAIのモデルを指定。繰り返し指定可")
     parser.add_argument("--acp", nargs=2, action="append", default=[], metavar=("名前", "起動コマンド"),
                         help="他の ACP v1 エージェントを追加")
     args = parser.parse_args()
@@ -694,49 +793,21 @@ def main():
         cwd = Path.cwd().resolve()
     try:
         workspace = Workspace(cwd, args.notebook, resume)
+        if not workspace.cwd.is_dir():
+            raise ValueError(f"ディレクトリが見つかりません: {workspace.cwd}")
+        models = model_overrides(args.model)
+        configuration = participants(args, workspace, models)
+    except (EOFError, KeyboardInterrupt):
+        return
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
-    if not workspace.cwd.is_dir():
-        parser.error(f"ディレクトリが見つかりません: {workspace.cwd}")
-    adapters = {"claude": (Claude, ["claude"]), "agy": (Agy, ["agy", "acp"]),
-                "codex": (Codex, ["codex", "app-server"])}
-    configuration = []
-    saved = workspace.data["participants"]
-    specs = args.agent
-    if workspace.resume and not args.agent:
-        specs = [f"{name}={item['type']}" for name, item in saved.items() if item["type"] != "acp"]
-        provided = {name for name, _ in args.acp}
-        missing = [name for name, item in saved.items() if item["type"] == "acp" and name not in provided]
-        if missing:
-            parser.error(f"追加の ACP には元の --acp 引数が必要です: {', '.join(missing)}")
-    if not specs and not args.acp and not workspace.resume:
-        specs = ["codex=codex", "claude=claude", "agy=agy"]
-    for spec in specs:
-        name, _, provider = spec.partition("=")
-        if provider not in adapters:
-            parser.error(f"--agent {spec} は 名前=codex|claude|agy の形で入力してください")
-        configuration.append((name, *adapters[provider]))
-    for name, command in args.acp:
-        try:
-            argv = shlex.split(command)
-        except ValueError as error:
-            parser.error(str(error))
-        if not argv:
-            parser.error("--acp には起動コマンドを指定してください")
-        configuration.append((name, Acp, argv))
-    names = [name for name, _, _ in configuration]
-    if any(not re.fullmatch(NAME, name) for name in names) or len(names) != len(set(names)):
-        parser.error("名前は重複不可。英数字で始め、英数字、_、- の1〜24文字で指定してください")
-    for name, adapter, _ in configuration:
-        if name in saved and saved[name]["type"] != adapter.provider:
-            parser.error(f"同じ名前で異なる種類の AI は再開できません: {name}")
     if not configuration:
-        parser.error("少なくとも1つの AI を指定してください")
+        return
 
     def launch(display):
         global OUTPUT
         OUTPUT = display
-        return asyncio.run(run(args, configuration, workspace))
+        return asyncio.run(run(args, configuration, workspace, models))
 
     try:
         Display().execute(launch, args.plain)

@@ -12,7 +12,16 @@ Python 3.10 以降と、利用するAIのログイン済みCLIが必要です。
 python3 26_teamstream/teamstream.py --cwd /path/to/project --share
 ~~~
 
-参加者を指定しなければ `codex`、`claude`、`agy` の3つを起動します。`--agent 名前=種類` を繰り返すと同じ種類のAIを複数起動できます。`--acp 名前 '起動コマンド'` で別の ACP v1 対応AIも参加できます。
+端末から新規起動すると、最初に参加AIを選べます。`2` なら Claude Code だけ、`1 3` なら Codex と agy です。選んだAIごとにモデルIDを入力し、CLIの既定モデルを使う場合は Enter を押します。Claude Code には `sonnet` や `opus` の別名も使えます。
+
+コマンドで直接指定する場合は、`--agent` にAIの種類、`--model` に参加名とモデルIDを渡します。`--all` は標準の3種類を起動します。
+
+~~~sh
+python3 26_teamstream/teamstream.py --cwd /path/to/project --share \
+  --agent claude --agent codex --model claude=sonnet --model codex=gpt-6.2-sol
+~~~
+
+`--agent 名前=種類` を繰り返すと、同じ種類のAIも別名で起動できます。`--model` にはその名前を使います。`--acp 名前 '起動コマンド'` で別の ACP v1 対応AIも参加できます。ACP エージェントのモデルを指定できるのは、接続先がモデル選択を公開している場合です。
 
 ~~~sh
 python3 26_teamstream/teamstream.py --cwd /path/to/project --share \
@@ -32,7 +41,9 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project --resume
 
 特定の回を選ぶ場合は `--resume /path/to/team-notes.md` で開きます。メモの隣にある `.teamstream.json` を使って、作業先・共有設定・各AIの会話を復元します。起動後は `/all 前回の続きから確認してください` など、次に進める内容を入力してください。追加の ACP を使った回は、元の `--acp` 引数も指定します。
 
-この更新より前のメモには会話IDがありません。その場合は新規起動し、旧メモから必要な判断を `/decide` で入力して続けられます。
+再開時は前回選んだAIとモデル指定を使います。参加AIやモデルを変えて続ける場合は、`--resume` に `--agent` や `--model` を追加します。
+
+会話保存に対応する前の版で作ったメモから続ける場合は、新規起動し、旧メモから必要な判断を `/decide` で入力します。
 
 ## メモを使う
 

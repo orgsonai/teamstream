@@ -21,6 +21,7 @@ class Agent:
     can_steer = False
     provider = ""
     previous_session = None
+    requested_model = None
 
     def __init__(self, command: list[str], cwd: Path, emit: Callable):
         self.command = command
@@ -181,6 +182,8 @@ class Codex(RpcAgent):
         if self.previous_session:
             method = "thread/resume"
             params["threadId"] = self.previous_session
+        if self.requested_model:
+            params["model"] = self.requested_model
         result = await self.request(method, params, timeout=30)
         self.thread = result["thread"]["id"]
         self.emit("model", result.get("model"))
@@ -280,6 +283,7 @@ class Acp(RpcAgent):
     jsonrpc = {"jsonrpc": "2.0"}
     provider = "acp"
     session = None
+    model_ids = ()
 
     async def initialize(self):
         result = await self.request("initialize", {
@@ -302,15 +306,47 @@ class Acp(RpcAgent):
         self.session = result.get("sessionId") or self.previous_session
         if not self.session:
             raise ProtocolError("ACP が会話 ID を返しませんでした")
-        self.model_info(result)
+        self.model_ids = tuple(entry["modelId"] for entry in (result.get("models") or {}).get(
+            "availableModels", []) if entry.get("modelId"))
+        if self.requested_model:
+            await self.select_model(result)
+        else:
+            self.model_info(result)
+
+    @staticmethod
+    def config_option(value, category):
+        return next((option for option in value.get("configOptions") or []
+                     if option.get("category") == category or option.get("id") == category), {})
+
+    async def select_model(self, result):
+        desired = self.requested_model
+        option = self.config_option(result, "model")
+        options = [choice["value"] for group in option.get("options") or []
+                   for choice in group.get("options", [group]) if "value" in choice]
+        if desired in options or desired == option.get("currentValue"):
+            if desired != option.get("currentValue"):
+                result = await self.request("session/set_config_option", {
+                    "sessionId": self.session, "configId": option["id"], "value": desired,
+                }, timeout=15)
+                if self.config_option(result, "model").get("currentValue") != desired:
+                    raise ProtocolError(f"ACP がモデル変更を確認しませんでした: {desired}")
+            self.model_info(result)
+            return
+        if desired in self.model_ids:
+            await self.request("session/set_model", {
+                "sessionId": self.session, "modelId": desired,
+            }, timeout=15)
+            self.emit("model", desired)
+            return
+        available = ", ".join(dict.fromkeys([*options, *self.model_ids]))
+        if available:
+            raise ProtocolError(f"利用できないモデル: {desired}。選択肢: {available}")
+        raise ProtocolError("この ACP エージェントはモデル選択を公開していません")
 
     def model_info(self, value):
         model = (value.get("models") or {}).get("currentModelId")
         if not model:
-            for option in value.get("configOptions") or []:
-                if option.get("category") == "model" or option.get("id") == "model":
-                    model = option.get("currentValue")
-                    break
+            model = self.config_option(value, "model").get("currentValue")
         self.emit("model", model)
 
     async def send_prompt(self, text, timeout=None):
@@ -376,6 +412,15 @@ class Agy(Acp):
     can_steer = True
     provider = "agy"
 
+    def model_info(self, value):
+        base = self.config_option(value, "model").get("currentValue")
+        effort = self.config_option(value, "thought_level").get("currentValue")
+        variant = f"{base}-{effort}"
+        if variant in self.model_ids:
+            self.emit("model", variant)
+        else:
+            super().model_info(value)
+
     async def steer(self, text):
         # Sending a second session/prompt during a turn is an agy extension.
         result = await self.send_prompt(text)
@@ -392,6 +437,8 @@ class Claude(Agent):
     async def open(self):
         if self.previous_session:
             self.command = [*self.command, "--resume", self.previous_session]
+        if self.requested_model:
+            self.command = [*self.command, f"--model={self.requested_model}"]
         await super().open()
 
     async def initialize(self):

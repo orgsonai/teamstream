@@ -5,13 +5,14 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from agents import Acp, Agy, Claude, Codex, ProtocolError
 from quotas import agy_quota, claude_quota, codex_quota
 from terminal import wrap
-from teamstream import NOTES_PER_TURN, Team
+from teamstream import NOTES_PER_TURN, Team, model_overrides, participants
 from workspace import Workspace
 
 
@@ -213,6 +214,83 @@ class StatusAndResume(unittest.TestCase):
 
     def test_wrap_respects_japanese_cell_width(self):
         self.assertEqual(list(wrap("A共有メモ", 5)), ["A共有", "メモ"])
+
+
+class LaunchSelection(unittest.TestCase):
+    def test_terminal_picker_only_adds_selected_providers(self):
+        workspace = SimpleNamespace(data={"participants": {}}, resume=False, cwd=Path("/tmp"))
+        args = SimpleNamespace(agent=[], all=False, acp=[])
+        models = {}
+        with patch("teamstream.sys.stdin.isatty", return_value=True), \
+                patch("teamstream.sys.stdout.isatty", return_value=True), \
+                patch("builtins.input", side_effect=["2 3", "sonnet", ""]), patch("builtins.print"):
+            chosen = participants(args, workspace, models)
+        self.assertEqual([name for name, _, _ in chosen], ["claude", "agy"])
+        self.assertEqual(models, {"claude": "sonnet"})
+
+    def test_launch_and_resume_keep_explicit_participants_and_models(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            cwd = Path(folder)
+            with patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+                first = Workspace(cwd)
+                first.begin([("claude", Claude, ["claude"]), ("codex", Codex, ["codex"])], True)
+                first.remember("codex", "session", "codex-thread")
+                args = SimpleNamespace(agent=["claude"], all=False, acp=[])
+                requested = model_overrides(["claude=sonnet"])
+                first.begin(participants(args, first, requested), True, requested)
+                resumed = Workspace(cwd, resume=None)
+                args.agent = []
+                self.assertEqual([name for name, _, _ in participants(args, resumed, {})], ["claude"])
+                self.assertEqual(resumed.data["participants"]["claude"]["requested_model"], "sonnet")
+                self.assertEqual(resumed.data["participants"]["codex"]["session"], "codex-thread")
+
+    def test_model_argument_requires_a_selected_name(self):
+        workspace = SimpleNamespace(data={"participants": {}}, resume=False, cwd=Path("/tmp"))
+        args = SimpleNamespace(agent=["review=claude"], all=False, acp=[])
+        with self.assertRaisesRegex(ValueError, "claude"):
+            participants(args, workspace, model_overrides(["claude=opus"]))
+
+
+class ModelSelection(unittest.IsolatedAsyncioTestCase):
+    async def test_codex_model_is_passed_on_thread_resume(self):
+        agent = Codex([], Path("/tmp"), Mock())
+        agent.previous_session = "saved"
+        agent.requested_model = "chosen-model"
+        agent.write = Mock()
+        agent.request = AsyncMock(side_effect=[{}, {"thread": {"id": "saved"}, "model": "chosen-model"}])
+        await agent.initialize()
+        agent.request.assert_awaited_with("thread/resume", {
+            "cwd": "/tmp", "threadId": "saved", "model": "chosen-model",
+        }, timeout=30)
+
+    async def test_agy_model_variant_is_passed_to_acp(self):
+        agent = Agy([], Path("/tmp"), Mock())
+        agent.requested_model = "example-low"
+        agent.request = AsyncMock(side_effect=[
+            {"protocolVersion": 1},
+            {"sessionId": "test", "models": {"availableModels": [{"modelId": "example-low"}]}},
+            {},
+        ])
+        await agent.initialize()
+        agent.request.assert_awaited_with("session/set_model", {
+            "sessionId": "test", "modelId": "example-low",
+        }, timeout=15)
+        agent.emit.assert_called_with("model", "example-low")
+
+    async def test_standard_acp_can_select_from_a_group(self):
+        agent = Acp([], Path("/tmp"), Mock())
+        agent.requested_model = "example"
+        agent.session = "test"
+        agent.request = AsyncMock(return_value={"configOptions": [
+            {"category": "model", "id": "activeModel", "currentValue": "example"},
+        ]})
+        await agent.select_model({"configOptions": [{
+            "category": "model", "id": "activeModel", "currentValue": "old",
+            "options": [{"group": "Provider", "options": [{"value": "example"}]}],
+        }]})
+        agent.request.assert_awaited_with("session/set_config_option", {
+            "sessionId": "test", "configId": "activeModel", "value": "example",
+        }, timeout=15)
 
 
 if __name__ == "__main__":

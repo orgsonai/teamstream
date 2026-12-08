@@ -59,10 +59,13 @@ class Workspace:
     def metadata(self):
         return self.notebook.with_name(self.notebook.name + ".teamstream.json")
 
-    def begin(self, configuration, sharing):
+    def begin(self, configuration, sharing, models=None):
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.data["selected"] = [name for name, _, _ in configuration]
         for name, adapter, _ in configuration:
-            self.data["participants"].setdefault(name, {"type": adapter.provider})
+            entry = self.data["participants"].setdefault(name, {"type": adapter.provider})
+            if models and name in models:
+                entry["requested_model"] = models[name]
         self.data["share"] = sharing
         self.save()
         atomic_json(self.latest, {"notebook": str(self.notebook)})
