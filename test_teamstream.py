@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from agents import Acp, Agy, Claude, Codex, ProtocolError
 from quotas import agy_quota, claude_quota, codex_quota
-from terminal import wrap
+from terminal import visible, wrap
 from teamstream import NOTES_PER_TURN, Team, model_overrides, participants
 from workspace import Workspace
 
@@ -35,6 +35,31 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         pump.cancel()
         with suppress(asyncio.CancelledError):
             await pump
+
+    async def test_plain_input_requests_work_and_note_does_not_start_a_turn(self):
+        instruction = "プロジェクトの確認お願いします"
+        self.team.command(instruction)
+        for member in self.team.members.values():
+            self.assertEqual(member.prompts.get_nowait(), instruction)
+        self.book.record.assert_not_called()
+
+        self.team.command("/note 確認範囲は設定だけ")
+        self.assertEqual(self.book.record.call_args.args[0].text, "確認範囲は設定だけ")
+        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+
+    async def test_spinner_marks_work_and_stops_for_approval_or_idle(self):
+        member = self.team.members["editor"]
+        member.ready = member.active = True
+        self.assertTrue(member.status("|").startswith("| editor"))
+        self.assertTrue(member.status("/").startswith("/ editor"))
+        self.assertIn("作業中", member.status())
+
+        self.team.approval(member, "確認待ち", Mock())
+        self.assertTrue(member.status("|").startswith("  editor"))
+        self.assertIn("承認待ち", member.status())
+        self.team.remove_approvals(member)
+        member.active = False
+        self.assertEqual(member.status("|"), member.status("/"))
 
     async def test_streamed_note_arrives_before_the_sending_turn_finishes(self):
         editor, review, design, extra = self.team.members.values()
@@ -262,6 +287,9 @@ class StatusAndResume(unittest.TestCase):
 
     def test_wrap_respects_japanese_cell_width(self):
         self.assertEqual(list(wrap("A共有メモ", 5)), ["A共有", "メモ"])
+
+    def test_status_text_removes_escape_sequences(self):
+        self.assertEqual(visible("\x1b[2m時刻\x1b[0m \x1b[31mERROR\x1b[0m"), "時刻 ERROR")
 
 
 class LaunchSelection(unittest.TestCase):

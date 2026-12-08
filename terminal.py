@@ -2,11 +2,16 @@ from collections import deque
 from dataclasses import dataclass
 from itertools import islice
 import os
+import re
 import sys
 import unicodedata
 
 
+TERMINAL_ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+
+
 def visible(text):
+    text = TERMINAL_ESCAPES.sub("", text)
     return "".join(char for char in text if char in "\t\n" or
                    (ord(char) >= 32 and not 127 <= ord(char) <= 159))
 
