@@ -105,13 +105,13 @@ class Display:
         self.entries.append(Entry(text, author, kind, color, model))
         self.dirty = True
 
-    def delta(self, author, channel, label, text, color, model=None):
+    def delta(self, author, channel, label, text, color, model=None, kind="activity"):
         if self.screen is None:
             return
         key = (author, channel)
         entry = self.streaming.get(key)
         if entry is None:
-            entry = Entry(label + " ", author, "activity", color, model)
+            entry = Entry(label + " ", author, kind, color, model)
             self.streaming[key] = entry
             self.entries.append(entry)
         entry.text += visible(text)
@@ -127,6 +127,10 @@ class Display:
 
     def filtered_entries(self, reverse=False):
         for entry in (reversed(self.entries) if reverse else self.entries):
+            if self.view == "history":
+                if entry.kind in {"instruction", "message", "note"}:
+                    yield entry
+                continue
             if (self.view == "all" or entry.kind == "system" or
                     (self.view == "notes" and entry.kind == "note") or
                     (self.view == entry.author)):
@@ -187,8 +191,11 @@ class Display:
         for i, (line, highlight) in enumerate(footer, start=input_row + 1):
             self.draw(i, line, highlight, self.curses.A_REVERSE if i == input_row + 1 else 0)
         x = min(columns, len(prompt) + text_width(input_text[first:cursor]))
-        self.screen.move(input_row, x)
-        self.screen.refresh()
+        try:
+            self.screen.move(input_row, x)
+            self.screen.refresh()
+        except self.curses.error:
+            self.dirty = True
 
     def draw(self, row, text, highlight=None, style=0):
         try:

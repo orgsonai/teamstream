@@ -10,9 +10,10 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from agents import Acp, Agy, Claude, Codex, ProtocolError
+from chat_history import ChatHistory, PROMPT_PREAMBLE, recover_messages
 from quotas import agy_quota, claude_quota, codex_quota
 from terminal import Display, visible, wrap, wrap_model
-from teamstream import NOTES_PER_TURN, Team, model_overrides, participants
+from teamstream import NOTES_PER_TURN, Notebook, Team, model_overrides, participants
 from workspace import Workspace
 
 
@@ -46,6 +47,22 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.command("/note 確認範囲は設定だけ")
         self.assertEqual(self.book.record.call_args.args[0].text, "確認範囲は設定だけ")
         self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+
+    async def test_finished_public_text_and_instruction_are_saved_outside_the_notebook(self):
+        history = ChatHistory(self.path / "memo.md")
+        self.team.history = history
+        self.team.command("@editor 次を確認してください")
+        editor = self.team.members["editor"]
+        editor.active = True
+        editor.emit("text", ("answer", "確認"))
+        editor.emit("activity", ("ツール結果", "一時出力"))
+        self.team.toggle(False)
+        editor.emit("text", ("answer", "しました"))
+        editor.boundary()
+        messages = list(ChatHistory(self.path / "memo.md").recent())
+        self.assertEqual([message.text for message in messages], ["次を確認してください", "確認しました"])
+        self.assertEqual(messages[0].targets, ("editor",))
+        self.book.record.assert_not_called()
 
     async def test_spinner_marks_work_and_stops_for_approval_or_idle(self):
         member = self.team.members["editor"]
@@ -271,6 +288,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.path)}):
             workspace = Workspace(self.path)
             workspace.begin([], True)
+            workspace.notebook.touch()
             team = Team(self.path, self.book, True, [], self.socket, workspace)
             self.addAsyncCleanup(team.close)
             team.command("/decide 既存形式を維持")
@@ -305,6 +323,7 @@ class StatusAndResume(unittest.TestCase):
             with patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
                 first = Workspace(cwd)
                 first.begin([("editor", Codex, ["codex", "app-server"])], True)
+                first.notebook.touch()
                 first.remember("editor", "session", "first-thread")
                 both = [Workspace(cwd, resume=None), Workspace(None, resume=first.notebook)]
                 for restored in both:
@@ -314,6 +333,64 @@ class StatusAndResume(unittest.TestCase):
                     self.assertTrue(restored.data["share"])
                 with self.assertRaises(ValueError):
                     Workspace(Path("/tmp"), resume=first.notebook)
+
+    def test_resume_can_find_previous_notebook_after_stale_latest_pointer(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            path = Path(folder)
+            with patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+                first = Workspace(path)
+                first.begin([], True)
+                first.notebook.touch()
+                first.latest.write_text('{"notebook":"/tmp/missing-teamstream-memo.md"}')
+                self.assertEqual(Workspace(path, resume=None).notebook, first.notebook)
+
+    def test_resume_keeps_legacy_notes_after_many_restarts(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            path = Path(folder)
+            memo = path / "legacy.md"
+            memo.write_text("# Teamstream 共有メモ\n\n- 11:00:00 [利用者 / メモ] 最初のメモ\n"
+                            + "\n再開 2026-01-01\n" * 30, encoding="utf-8")
+            with patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+                workspace = Workspace(path, resume=memo)
+                self.assertTrue(workspace.legacy)
+                notebook = Notebook(memo, resume=True)
+                try:
+                    self.assertEqual(list(notebook.recent), ["11:00:00 [利用者 / メモ] 最初のメモ"])
+                finally:
+                    notebook.file.close()
+
+    def test_legacy_provider_history_only_imports_user_requests_and_public_replies(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder)
+            codex = root / "sessions" / "rollout-on-codex-session.jsonl"
+            claude = root / "projects" / "workspace" / "claude-session.jsonl"
+            codex.parent.mkdir(parents=True)
+            claude.parent.mkdir(parents=True)
+            codex.write_text("\n".join(json.dumps({
+                "timestamp": f"2026-01-01T10:00:0{number}Z", "type": "response_item",
+                "payload": {"type": "message", "role": role, "content": content},
+            }) for number, (role, content) in enumerate([
+                ("developer", [{"type": "input_text", "text": "内部の指示"}]),
+                ("user", [{"type": "input_text", "text": "<environment_context>ignored"},
+                          {"type": "input_text", "text": PROMPT_PREAMBLE + "\n設定\n\n利用者の依頼"}]),
+                ("assistant", [{"type": "output_text", "text": "Codexの公開応答"}]),
+            ])), encoding="utf-8")
+            claude.write_text("\n".join(json.dumps({
+                "timestamp": f"2026-01-01T10:01:0{number}Z", "type": "assistant",
+                "message": {"model": "sonnet", "content": [content]},
+            }) for number, content in enumerate([
+                {"type": "thinking", "text": "内部推論"},
+                {"type": "tool_use", "name": "Read"},
+                {"type": "text", "text": "Claudeの公開応答"},
+            ])), encoding="utf-8")
+            with patch.dict(os.environ, {"CODEX_HOME": folder, "CLAUDE_CONFIG_DIR": folder}):
+                restored = recover_messages({
+                    "editor": {"type": "codex", "session": "codex-session"},
+                    "design": {"type": "claude", "session": "claude-session"},
+                })
+            self.assertEqual([item.text for item in restored], [
+                "利用者の依頼", "Codexの公開応答", "Claudeの公開応答",
+            ])
 
     def test_wrap_respects_japanese_cell_width(self):
         self.assertEqual(list(wrap("A共有メモ", 5)), ["A共有", "メモ"])
@@ -380,6 +457,7 @@ class LaunchSelection(unittest.TestCase):
             with patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
                 first = Workspace(cwd)
                 first.begin([("claude", Claude, ["claude"]), ("codex", Codex, ["codex"])], True)
+                first.notebook.touch()
                 first.remember("codex", "session", "codex-thread")
                 args = SimpleNamespace(agent=["claude"], all=False, acp=[])
                 requested = model_overrides(["claude=sonnet"])

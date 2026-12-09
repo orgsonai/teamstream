@@ -74,7 +74,11 @@ class Agent:
 
     async def read_errors(self):
         async for line in self.process.stderr:
-            self.emit("diagnostic", line.decode(errors="replace").rstrip())
+            message = line.decode(errors="replace").rstrip()
+            if (self.provider == "codex" and "Codex is ignoring " in message
+                    and "unrecognized configuration setting" in message):
+                message = "Codex の設定に未対応の項目があります。項目名は次の行を確認してください。"
+            self.emit("diagnostic", message)
 
     def connection_lost(self):
         self.finish("CLI との接続が終了しました")

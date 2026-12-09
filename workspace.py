@@ -28,6 +28,10 @@ def atomic_json(path, value):
             scratch.unlink()
 
 
+def notebook_metadata(notebook):
+    return notebook.with_name(notebook.name + ".teamstream.json")
+
+
 class Workspace:
     def __init__(self, cwd, notebook=None, resume=False):
         if cwd is not None:
@@ -35,13 +39,19 @@ class Workspace:
             self.latest = self.directory / "latest.json"
         self.data = {}
         self.resume = resume is not False
+        self.legacy = False
         if self.resume:
             if resume is None:
-                if not self.latest.is_file():
-                    raise ValueError(f"この作業先に再開できるメモがありません: {cwd}")
-                resume = Path(json.loads(self.latest.read_text(encoding="utf-8"))["notebook"])
+                resume = self.indexed_notebook(cwd)
             self.notebook = resume.expanduser().resolve()
-            self.data = json.loads(self.metadata.read_text(encoding="utf-8"))
+            if self.metadata.is_file():
+                self.data = json.loads(self.metadata.read_text(encoding="utf-8"))
+            else:
+                with self.notebook.open(encoding="utf-8") as handle:
+                    if handle.readline().strip() != "# Teamstream 共有メモ":
+                        raise ValueError(f"Teamstream の共有メモを指定してください: {self.notebook}")
+                self.legacy = True
+                self.data = {"cwd": str(cwd or Path.cwd().resolve()), "participants": {}, "share": False}
             saved = Path(self.data["cwd"])
             if cwd is not None and saved != cwd:
                 raise ValueError(f"このメモの作業先は {saved} です")
@@ -57,7 +67,23 @@ class Workspace:
 
     @property
     def metadata(self):
-        return self.notebook.with_name(self.notebook.name + ".teamstream.json")
+        return notebook_metadata(self.notebook)
+
+    def indexed_notebook(self, cwd):
+        try:
+            note = Path(json.loads(self.latest.read_text(encoding="utf-8"))["notebook"])
+            if note.is_file() and notebook_metadata(note).is_file():
+                return note
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        metadata_files = sorted(self.directory.glob("*.md.teamstream.json"),
+                                key=lambda path: path.stat().st_mtime, reverse=True)
+        for metadata in metadata_files:
+            note = metadata.with_name(metadata.name.removesuffix(".teamstream.json"))
+            if note.is_file():
+                return note
+        raise ValueError(f"この作業先に再開できるメモがありません: {cwd}\n"
+                         "保存場所が分かっている場合は --resume にメモのフルパスを指定してください。")
 
     def begin(self, configuration, sharing, models=None):
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
