@@ -23,6 +23,7 @@ from chat_history import (
     ChatHistory, Message, PROMPT_PREAMBLE, SHARED_CONTEXT, VISIBLE_HISTORY_LIMIT, recover_messages,
 )
 from quotas import agy_groups, agy_quota
+from questions import Question
 from terminal import Display, visible
 from workspace import Workspace
 
@@ -56,6 +57,8 @@ HELP = """Teamstream 共有メモ
   /history                         保存した指示・公開応答・共有メモを表示する
   /status                          作業中のAIと保留を表示する
   /approvals                       承認待ちの操作内容を表示する
+  Shift+左 / /questions            AIからの質問に回答する
+  /answer 番号 回答                 質問に直接回答する
   /allow [番号] | /deny [番号]      操作を一度だけ許可、または拒否する
   /quit                            終了する"""
 
@@ -82,6 +85,28 @@ class Approval:
     respond: Callable[[bool], None]
     protocol_id: str | int | None
     tool: str
+
+
+@dataclass
+class QuestionRequest:
+    member: "Member"
+    questions: tuple[Question, ...]
+    respond: Callable[[dict[str, list[str]]], None]
+    protocol_id: str | int
+    answers: dict[str, list[str]]
+
+    def current(self):
+        return self.questions[len(self.answers)]
+
+
+def format_tokens(value, compact):
+    if value is None:
+        return "—"
+    if compact:
+        for size, suffix in ((1_000_000, "M"), (1000, "k")):
+            if value >= size:
+                return f"{value / size:.1f}".rstrip("0").rstrip(".") + suffix
+    return f"{value:,}"
 
 
 def context(notes):
@@ -140,6 +165,9 @@ class Member:
         self.color = COLORS[adapter.provider]
         self.model = None
         self.quota = {}
+        self.context_size = None
+        self.context_used = None
+        self.permission_mode = None
         self.posted = False
         self.digest = ""
         self.digest_key = None
@@ -218,7 +246,7 @@ class Member:
             self.active = False
             self.boundary()
             OUTPUT.boundary(self.name)
-            self.team.remove_approvals(self)
+            self.team.remove_interactions(self)
 
     def label(self):
         return f"[{self.name} · {self.model or 'モデル未通知'}]"
@@ -229,8 +257,12 @@ class Member:
     def status(self, frame=None):
         first_request = next((number for number, request in self.team.approvals.items()
                               if request.member is self), None)
+        first_question = next((number for number, request in self.team.questions.items()
+                               if request.member is self), None)
         if not self.ready:
             state = "終了" if self.agent.closed else "接続中"
+        elif first_question is not None:
+            state = f"回答待ち #{first_question}"
         elif first_request is not None:
             state = f"承認待ち #{first_request}"
         else:
@@ -240,7 +272,10 @@ class Member:
             f"{window} {self.quota[window]:.0f}%" if window in self.quota else f"{window} —"
             for window in ("5h", "週")
         )
-        return f"{marker}{self.label()} {state}  {limits}"
+        used = format_tokens(self.context_used, frame is not None)
+        size = format_tokens(self.context_size, frame is not None)
+        mode = f" {self.permission_mode}" if self.permission_mode else ""
+        return f"{marker}{self.label()} {state}{mode}  Ctx {used}/{size}  {limits}"
 
     def enqueue(self, note):
         if len(self.inbox) == MAX_INBOX:
@@ -310,23 +345,35 @@ class Member:
             case "activity_boundary":
                 OUTPUT.boundary(self.name, ("activity", value))
             case "model" if isinstance(value, str) and value:
+                if self.model != value:
+                    self.context_size = self.context_used = None
                 self.model = value
                 if self.team.workspace:
                     self.remember("model", value)
             case "quota":
                 self.quota.update(value)
+            case "permission_mode" if isinstance(value, str) and value:
+                self.permission_mode = value
+            case "context":
+                used, size = value
+                if type(used) is int and used >= 0:
+                    self.context_used = used
+                if type(size) is int and size > 0:
+                    self.context_size = size
             case "session" if self.team.workspace and self.active:
                 self.remember("session", value)
             case "approval":
                 self.team.approval(self, *value)
-            case "approval_cancel":
-                self.team.remove_approvals(self, value)
+            case "question":
+                self.team.add_question(self, *value)
+            case "interaction_cancel":
+                self.team.remove_interactions(self, value)
             case "diagnostic":
                 self.say(value, "system")
             case "closed":
                 self.ready = False
                 self.team.quota_changed.set()
-                self.team.remove_approvals(self)
+                self.team.remove_interactions(self)
                 self.say("接続終了", "system")
 
     def remember(self, field, value):
@@ -372,12 +419,14 @@ class Member:
 
 
 class Team:
-    def __init__(self, cwd, notebook, enabled, configuration, hook_socket, workspace=None, history=None):
+    def __init__(self, cwd, notebook, enabled, configuration, hook_socket, workspace=None, history=None,
+                 claude_auto=False):
         self.cwd = cwd
         self.notebook = notebook
         self.workspace = workspace
         self.history = history
         self.history_error = False
+        self.claude_auto = claude_auto
         self.hook_socket = hook_socket
         self.enabled = enabled
         self.generation = 0
@@ -385,6 +434,8 @@ class Team:
         self.recent_notes = deque(maxlen=MAX_INBOX)
         self.approvals = {}
         self.approval_number = 0
+        self.questions = {}
+        self.question_number = 0
         self.members = {}
         self.member_tasks = {}
         self.stopping = set()
@@ -396,7 +447,7 @@ class Team:
         member = Member(self, name, adapter, command)
         if adapter is Claude:
             member.hook_id = f"{name}:{secrets.token_hex(8)}"
-            member.agent.command = command + claude_flags(self.hook_socket, member.hook_id)
+            member.agent.command = command + claude_flags(self.hook_socket, member.hook_id, auto=self.claude_auto)
         return member
 
     def start_member(self, member):
@@ -458,7 +509,7 @@ class Team:
         if self.workspace:
             self.workspace.set_roster(item for item in self.members if item != name)
         del self.members[name]
-        self.remove_approvals(member)
+        self.remove_interactions(member)
         member.inbox.clear()
         member.boundary()
         OUTPUT.boundary(name)
@@ -632,6 +683,7 @@ class Team:
                 await asyncio.sleep(0.4)
                 for member in self.members.values():
                     if (not member.ready or not member.agent.can_steer or not member.steer_idle.is_set()
+                            or any(request.member is member for request in self.questions.values())
                             or member.steer_blocked or (isinstance(member.agent, Codex)
                                                        and member.agent.turn is None)):
                         continue
@@ -686,10 +738,56 @@ class Team:
         return (f"承認待ち #{number} {request.member.name} {request.tool}{more}",
                 f"/allow {number}  /deny {number}  /approvals")
 
-    def remove_approvals(self, member, protocol_id=None):
-        for key, request in list(self.approvals.items()):
-            if request.member is member and (protocol_id is None or protocol_id == request.protocol_id):
-                del self.approvals[key]
+    def remove_interactions(self, member, protocol_id=None):
+        for pending in (self.approvals, self.questions):
+            for key, request in list(pending.items()):
+                if request.member is member and (protocol_id is None or protocol_id == request.protocol_id):
+                    del pending[key]
+
+    def add_question(self, member, questions, respond, protocol_id):
+        if any(request.member is member and request.protocol_id == protocol_id
+               for request in self.questions.values()):
+            return
+        self.question_number += 1
+        number = self.question_number
+        self.questions[number] = QuestionRequest(member, questions, respond, protocol_id, {})
+        show("\n".join(self.question_lines(number)), kind="system")
+
+    def question_lines(self, number):
+        request = self.questions[number]
+        current = request.current()
+        heading = f"質問 #{number} {request.member.name} {len(request.answers) + 1}/{len(request.questions)}"
+        options = [f"  {i}. {label}" + (f" · {description}" if description else "")
+                   for i, (label, description) in enumerate(current.options, 1)]
+        selection = "番号（複数はカンマ区切り）または自由入力" if current.multi else "番号または自由入力"
+        if not options:
+            selection = "自由入力"
+        return heading, current.text, *options, f"{selection}  Enterで回答 · Escで戻る"
+
+    def question_banner(self):
+        first = next(iter(self.questions.items()), None)
+        if first is None:
+            return ()
+        number, request = first
+        others = f" ほか{len(self.questions) - 1}件" if len(self.questions) > 1 else ""
+        return (f"質問 #{number} {request.member.name}{others}  Shift+左 /questions",)
+
+    def answer_question(self, number, text, *, from_panel=False):
+        request = self.questions.get(number)
+        if request is None:
+            raise ValueError("指定した質問はありません。/questions で確認してください")
+        current = request.current()
+        if current.secret and not from_panel:
+            raise ValueError("非表示で入力する質問です。端末画面の質問欄で回答してください")
+        answer = current.answer(text)
+        answers = {**request.answers, current.key: answer}
+        if len(answers) == len(request.questions):
+            request.respond(answers)
+            del self.questions[number]
+            request.member.say(f"質問 #{number} に回答しました", "system")
+        else:
+            request.answers = answers
+            show("\n".join(self.question_lines(number)), kind="system")
 
     def answer_approval(self, answer, identifier):
         if not identifier and len(self.approvals) > 1:
@@ -784,6 +882,18 @@ class Team:
                         self.show_approval(number, request)
                 else:
                     show("承認待ちの操作はありません")
+            case "/questions":
+                if self.questions:
+                    for number in self.questions:
+                        show("\n".join(self.question_lines(number)) + f"\n/answer {number} 回答")
+                else:
+                    show("回答待ちの質問はありません")
+            case "/answer":
+                identifier, _, answer = text.partition(" ")
+                try:
+                    self.answer_question(int(identifier.removeprefix("#")), answer)
+                except (OSError, ProtocolError, ValueError) as error:
+                    show(str(error))
             case "/history":
                 self.view_history()
             case "/view" if text in {"all", "notes"} or text in self.members:
@@ -819,17 +929,21 @@ class Team:
         return True
 
 
-def claude_flags(hook_socket, hook_id):
+def claude_flags(hook_socket, hook_id, *, auto=False):
     command = shlex.join([
         sys.executable, str(Path(__file__).resolve()), "_claude_hook", str(hook_socket), hook_id,
     ])
     hook = {"hooks": [{"type": "command", "command": command, "timeout": 2}]}
     settings = {"hooks": {event: [hook] for event in CLAUDE_HOOKS}}
-    return [
+    flags = [
         "--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
         "--include-partial-messages", "--permission-prompt-tool", "stdio",
         "--settings", json.dumps(settings),
     ]
+    if auto:
+        # Explicit, per-run opt-in to Claude Code's own permission classifier.
+        flags += ["--permission-mode", "auto"]
+    return flags
 
 
 def print_hook(address, hook_id):
@@ -873,17 +987,52 @@ async def screen_console(team):
     loop = asyncio.get_running_loop()
     text = ""
     cursor = 0
+    question = None
+    draft = ("", 0)
     while True:
+        if question is not None and question not in team.questions:
+            question = None
+            text, cursor = draft
+        panel = team.question_lines(question) if question is not None else ()
+        hidden = question is not None and team.questions[question].current().secret
+        banners = team.question_banner() + team.approval_banner()
         frame = WORK_FRAMES[int(loop.time() * 5) % len(WORK_FRAMES)]
-        OUTPUT.paint(team.status_lines(frame), text, cursor, team.approval_banner())
+        OUTPUT.paint(team.status_lines(frame), "*" * len(text) if hidden else text, cursor, banners, panel)
         try:
             key = screen.get_wch()
         except curses.error:
             await asyncio.sleep(0.04)
             continue
         match key:
+            case curses.KEY_SLEFT:
+                numbers = list(team.questions)
+                if numbers:
+                    if question is None:
+                        draft = text, cursor
+                        question = numbers[0]
+                    elif question in numbers and len(numbers) > 1:
+                        question = numbers[(numbers.index(question) + 1) % len(numbers)]
+                    else:
+                        continue
+                    text, cursor = "", 0
+                else:
+                    show("回答待ちの質問はありません")
+            case "\x1b" if question is not None:
+                question = None
+                text, cursor = draft
+            case "\n" | "\r" | curses.KEY_ENTER if question is not None:
+                try:
+                    team.answer_question(question, text, from_panel=True)
+                    text, cursor = "", 0
+                except (OSError, ProtocolError, ValueError) as error:
+                    show(str(error))
             case "\n" | "\r" | curses.KEY_ENTER:
                 OUTPUT.offset = 0
+                if text.strip() == "/questions" and team.questions:
+                    draft = "", 0
+                    question = next(iter(team.questions))
+                    text, cursor = "", 0
+                    continue
                 if not team.command(text):
                     return
                 text, cursor = "", 0
@@ -924,7 +1073,8 @@ async def run(args, configuration, workspace, models):
         with tempfile.TemporaryDirectory(prefix="teamstream-", dir="/tmp") as runtime:
             hook_socket = Path(runtime) / "hook.sock"
             history = ChatHistory(notebook.path)
-            team = Team(workspace.cwd, notebook, enabled, configuration, hook_socket, workspace, history)
+            team = Team(workspace.cwd, notebook, enabled, configuration, hook_socket, workspace, history,
+                        claude_auto=args.claude_auto)
             server = await asyncio.start_unix_server(team.claude_hook, path=hook_socket, limit=256)
             async with server:
                 show(f"共有メモ {notebook.path}")
@@ -1054,6 +1204,8 @@ def main():
                                help="既存のメモとAIの会話を再開。省略時は作業先の直近のメモ")
     parser.add_argument("--share", action="store_true", help="共有をONにして開始")
     parser.add_argument("--plain", action="store_true", help="画面下部の固定表示を使わず通常の端末出力")
+    parser.add_argument("--claude-auto", action="store_true",
+                        help="この起動中だけ Claude CLI 標準の自動承認モードを使う")
     agent_args = parser.add_mutually_exclusive_group()
     agent_args.add_argument("--agent", action="append", default=[], metavar="[名前=]種類",
                             help="起動する codex、claude、agy を指定。繰り返し指定可")

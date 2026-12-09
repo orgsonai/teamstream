@@ -31,6 +31,8 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project --share \
 
 `--notebook` を省くと、`$XDG_STATE_HOME/teamstream/`（未設定なら `~/.local/state/teamstream/`）の作業先ごとのフォルダに Markdown を保存します。ファイルのフルパスは起動時と `/status` で確認できます。保存先を指定する場合は新しいファイル名を使います。
 
+Claude Code の操作確認を減らすには、起動時に `--claude-auto` を付けます。Claude Code 自身の自動承認モードで許可できる操作はそのまま進み、確認が必要な操作は入力欄の上に表示されます。接続時に通知された権限モードは Claude の名前の横に表示します。この指定は起動中だけ有効です。`--resume` とも併用できます。
+
 ## 途中から再開する
 
 同じ作業先で前回のメモとAIの会話を開くには `--resume` を付けます。
@@ -73,9 +75,15 @@ Teamstream の入力欄で操作します。
 
 AIにはメモの書式を開始時に伝えます。`[[memo: 旧設定も読める。config.py:42]]` は全員に、`[[memo @editor: 旧形式の分岐を残してください]]` は指定した担当へ届きます。投稿の閉じ括弧まで出た時点で画面とファイルに追記します。AIがメモを投稿せずに応答を終えた場合は、共有ONのときに限り、公開応答の先頭から短い抜粋を1件記録します。
 
+## AIからの質問に答える
+
+Claude Code や Codex から選択式の質問が届くと、入力欄の上に質問番号が表示されます。`Shift+←` で回答欄を開き、選択肢の番号または自由記入を入力して Enter を押します。複数選択では `1,3` のように入力できます。質問が複数のAIから届いた場合は `Shift+←` を押すたびに切り替わります。Esc で質問欄を閉じると、書きかけの依頼に戻れます。回答は質問したAIへ直接届きます。
+
+`/questions` と入力しても回答欄を開けます。`--plain` では `/questions` で質問を確認し、`/answer 番号 回答` で返します。AIが非表示入力を求める質問は固定表示の回答欄で入力できます。
+
 ## ステータスバーと作業ログ
 
-下部に作業先、共有状態、各AIのモデル名と稼働状態、5時間・週次の**消費率**を表示します。利用枠の `—` は、CLIから値が届いていないことを示します。Claude Code の利用枠はモデル応答後に更新されます。画面が狭い場合は Tab で表示するAIを切り替え、`/status` で全員の状態を表示できます。
+下部に作業先、共有状態、各AIのモデル名と稼働状態を表示します。`Ctx 82.3k/200k` はコンテキストの使用量と上限をトークン数で示します。`5h` と `週` はそれぞれの利用枠の消費率です。`—` は CLI がまだ値を通知していない項目です。Claude Code のコンテキスト上限はモデル応答の完了時に通知されます。画面が狭い場合は Tab で表示するAIを切り替え、`/status` で全員とトークン数の詳細を表示できます。
 
 依頼を受け付けると「依頼先」に参加名が出ます。作業中は下部バーの名前の左にある1文字が回ります。操作の確認が必要になると、承認番号と操作方法を入力欄の上に固定表示します。
 
@@ -103,6 +111,7 @@ AIにはメモの書式を開始時に伝えます。`[[memo: 旧設定も読め
 - [Codex App Server](https://learn.chatgpt.com/docs/app-server)
 - [Claude Code のストリーミング出力](https://code.claude.com/docs/en/headless#stream-responses) と [フック](https://code.claude.com/docs/en/hooks#posttooluse)
 - [Claude Code の利用枠項目](https://code.claude.com/docs/en/statusline#rate-limit-usage)
+- [Claude Code の権限モード](https://code.claude.com/docs/en/permission-modes) と [ユーザーへの質問](https://code.claude.com/docs/en/agent-sdk/user-input)
 - [Antigravity CLI の ACP 接続](https://antigravity.google/docs/acp/) と [モデルの利用枠](https://antigravity.google/docs/cli/commands/usage/)
 - [ACP のターンとストリーミング](https://agentclientprotocol.com/protocol/v1/prompt-turn)
 - [OpenCode の ACP 接続](https://opencode.ai/docs/cli/acp/)

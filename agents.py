@@ -8,6 +8,7 @@ import signal
 import uuid
 
 from quotas import claude_quota, codex_quota
+from questions import parse_questions
 
 
 CLIENT = {"name": "teamstream", "title": "Teamstream", "version": "0.2.0"}
@@ -230,6 +231,13 @@ class Codex(RpcAgent):
         if params.get("threadId") != self.thread:
             return
         match method:
+            case "thread/tokenUsage/updated":
+                usage = params.get("tokenUsage") or {}
+                self.emit("context", ((usage.get("last") or {}).get("totalTokens"),
+                                      usage.get("modelContextWindow")))
+            case "serverRequest/resolved":
+                if params.get("requestId") is not None:
+                    self.emit("interaction_cancel", params["requestId"])
             case "item/agentMessage/delta":
                 self.emit("text", (params["itemId"], params["delta"]))
             case "item/reasoning/summaryTextDelta":
@@ -272,7 +280,16 @@ class Codex(RpcAgent):
         request_id = message["id"]
         method = message["method"]
         params = message.get("params", {})
-        if method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
+        if method == "item/tool/requestUserInput":
+            questions = parse_questions(params.get("questions"), "id")
+            if not questions:
+                return super().server_request(message)
+
+            def answer(answers):
+                self.respond(request_id, {"answers": {key: {"answers": value} for key, value in answers.items()}})
+
+            self.emit("question", (questions, answer, request_id))
+        elif method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
             tool = "コマンド" if method.startswith("item/commandExecution/") else "ファイル変更"
             self.emit("approval", (str(params), lambda allow: self.respond(
                 request_id, {"decision": "accept" if allow else "decline"},
@@ -370,6 +387,8 @@ class Acp(RpcAgent):
             return
         update = params["update"]
         match update["sessionUpdate"]:
+            case "usage_update":
+                self.emit("context", (update.get("used"), update.get("size")))
             case "agent_message_chunk" if update["content"]["type"] == "text":
                 self.emit("session", self.session)
                 self.emit("text", (update.get("messageId") or "acp", update["content"]["text"]))
@@ -438,6 +457,19 @@ class Claude(Agent):
     initialization = None
     initialization_id = None
     streamed = False
+    model = None
+
+    def active_model(self, model):
+        if isinstance(model, str) and model and model != "<synthetic>":
+            self.model = model
+            self.emit("model", model)
+
+    def usage(self, usage):
+        fields = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+        counts = [usage.get(field) for field in fields]
+        tokens = [value for value in counts if type(value) is int and value >= 0]
+        if tokens:
+            self.emit("context", (sum(tokens), None))
 
     async def open(self):
         if self.previous_session:
@@ -476,7 +508,8 @@ class Claude(Agent):
         match message.get("type"):
             case "system":
                 if message.get("subtype") == "init":
-                    self.emit("model", message.get("model"))
+                    self.active_model(message.get("model"))
+                    self.emit("permission_mode", message.get("permissionMode"))
                     self.emit("session", message.get("session_id"))
             case "rate_limit_event":
                 self.emit("quota", claude_quota(message.get("rate_limit_info") or {}))
@@ -485,6 +518,10 @@ class Claude(Agent):
                 delta = event.get("delta", {})
                 if event["type"] == "message_start":
                     self.streamed = False
+                    if not message.get("parent_tool_use_id"):
+                        current = event.get("message") or {}
+                        self.active_model(current.get("model"))
+                        self.usage(current.get("usage") or {})
                 if (event["type"] == "content_block_start" and
                         event.get("content_block", {}).get("type") == "thinking"):
                     self.activity("進捗", "応答を検討中")
@@ -497,7 +534,8 @@ class Claude(Agent):
                 content = message["message"]
                 model = content.get("model")
                 if not message.get("parent_tool_use_id") and model != "<synthetic>":
-                    self.emit("model", model)
+                    self.active_model(model)
+                    self.usage(content.get("usage") or {})
                 for index, block in enumerate(content.get("content", [])):
                     if block["type"] == "tool_use":
                         self.activity(block.get("name", "ツール"), block.get("input") or {})
@@ -511,6 +549,13 @@ class Claude(Agent):
                         if block.get("type") == "tool_result":
                             self.activity("ツール結果", block.get("content") or "")
             case "result":
+                usage = message.get("modelUsage") or {}
+                model_usage = usage.get(self.model)
+                if model_usage is None and self.model:
+                    model_usage = next((entry for entry in usage.values()
+                                        if entry.get("canonicalModel") == self.model), None)
+                if model_usage:
+                    self.emit("context", (None, model_usage.get("contextWindow")))
                 errors = message.get("errors") or []
                 failed = message.get("is_error") or message.get("subtype") != "success"
                 self.finish((", ".join(map(str, errors)) or message.get("result")
@@ -523,11 +568,13 @@ class Claude(Agent):
                 if (response["request_id"] == self.initialization_id
                         and not self.initialization.done()):
                     if response["subtype"] == "success":
+                        self.emit("permission_mode", (response.get("response") or {}).get("current_permission_mode"))
                         self.initialization.set_result(None)
                     else:
                         self.initialization.set_exception(ProtocolError(str(response.get("error"))))
             case "control_cancel_request":
-                self.emit("approval_cancel", message.get("request_id"))
+                if message.get("request_id") is not None:
+                    self.emit("interaction_cancel", message["request_id"])
 
     def control_request(self, message):
         request = message["request"]
@@ -544,6 +591,19 @@ class Claude(Agent):
 
         tool = request["tool_name"]
         inputs = request["input"]
+        if tool == "AskUserQuestion":
+            questions = parse_questions(inputs.get("questions"), "question")
+            if not questions:
+                send("error", error="No valid questions")
+                return
+
+            def answer(answers):
+                send("success", response={"behavior": "allow", "updatedInput": {
+                    **inputs, "answers": {key: ", ".join(values) for key, values in answers.items()},
+                }})
+
+            self.emit("question", (questions, answer, request_id))
+            return
         description = json.dumps(inputs, ensure_ascii=False, indent=2)
         if tool == "Bash" and isinstance(inputs.get("command"), str):
             extra = {key: value for key, value in inputs.items() if key != "command"}

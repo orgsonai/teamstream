@@ -141,9 +141,9 @@ class Display:
         self.offset = 0
         self.dirty = True
 
-    def paint(self, status, input_text, cursor, approvals=()):
+    def paint(self, status, input_text, cursor, approvals=(), question=()):
         size = self.screen.getmaxyx()
-        signature = (tuple(status), input_text, cursor, self.offset, self.footer_view, size, approvals)
+        signature = (tuple(status), input_text, cursor, self.offset, self.footer_view, size, approvals, question)
         if not self.dirty and signature == self.last_status:
             return
         self.dirty = False
@@ -155,8 +155,9 @@ class Display:
             return
         columns = width - 1
         header, *members = status
-        pinned = list(islice((line for text in approvals for line in wrap_model(text, columns)),
-                             min(3, height - 2)))
+        pinned_text = question or approvals
+        pinned_length = min(max(5, height // 2) if question else 4, height - 2)
+        pinned = list(islice((line for text in pinned_text for line in wrap_model(text, columns)), pinned_length))
         footer = list(islice(wrap_model(header[0], columns, *header[1:]), min(2, height - len(pinned) - 2)))
         limit = min(max(1, height // 2), height - len(pinned) - 2)
         if members:
@@ -181,16 +182,17 @@ class Display:
             self.draw(y, line, highlight)
         for y, (line, highlight) in enumerate(pinned, start=content_rows):
             self.draw(y, line, highlight, self.curses.A_BOLD)
-        prompt = "> "
+        prompt = "回答> " if question else "> "
+        prompt_width = text_width(prompt)
         input_row = content_rows + len(pinned)
         first = cursor
-        while first and text_width(input_text[first - 1:cursor]) + len(prompt) < columns:
+        while first and text_width(input_text[first - 1:cursor]) + prompt_width < columns:
             first -= 1
-        input_line = next(wrap(input_text[first:], max(1, columns - len(prompt))))
+        input_line = next(wrap(input_text[first:], max(1, columns - prompt_width)))
         self.draw(input_row, prompt + input_line)
         for i, (line, highlight) in enumerate(footer, start=input_row + 1):
             self.draw(i, line, highlight, self.curses.A_REVERSE if i == input_row + 1 else 0)
-        x = min(columns, len(prompt) + text_width(input_text[first:cursor]))
+        x = min(columns, prompt_width + text_width(input_text[first:cursor]))
         try:
             self.screen.move(input_row, x)
             self.screen.refresh()

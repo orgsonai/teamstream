@@ -12,8 +12,9 @@ from unittest.mock import AsyncMock, Mock, patch
 from agents import Acp, Agy, Claude, Codex, ProtocolError
 from chat_history import ChatHistory, PROMPT_PREAMBLE, recover_messages
 from quotas import agy_quota, claude_quota, codex_quota
+from questions import parse_questions
 from terminal import Display, visible, wrap, wrap_model
-from teamstream import NOTES_PER_TURN, Notebook, Team, model_overrides, participants
+from teamstream import NOTES_PER_TURN, Notebook, Team, claude_flags, model_overrides, participants
 from workspace import Workspace
 
 
@@ -74,7 +75,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.approval(member, "確認待ち", Mock())
         self.assertTrue(member.status("|").startswith("  [editor"))
         self.assertIn("承認待ち #1", member.status())
-        self.team.remove_approvals(member)
+        self.team.remove_interactions(member)
         member.active = False
         self.assertEqual(member.status("|"), member.status("/"))
 
@@ -103,10 +104,67 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.command("/allow")
         first.assert_not_called()
         second.assert_not_called()
-        design.emit("approval_cancel", "req-1")
+        design.emit("interaction_cancel", "req-1")
         self.assertIn("#2", self.team.approval_banner()[0])
         self.team.command("/deny 2")
         second.assert_called_once_with(False)
+
+    async def test_claude_questions_reply_to_the_same_turn_without_approvals(self):
+        claude = self.team.members["design"]
+        claude.agent.write = Mock()
+        content = [
+            {"question": "色は？", "options": [{"label": "青"}, {"label": "緑"}]},
+            {"question": "項目は？", "multiSelect": True, "options": [{"label": "A"}, {"label": "B"}]},
+        ]
+        claude.agent.control_request({
+            "request_id": "tool-1", "request": {
+                "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": content},
+            },
+        })
+        self.assertFalse(self.team.approvals)
+        self.assertIn("Shift+左", self.team.question_banner()[0])
+        self.team.command("/answer 1 2")
+        claude.agent.write.assert_not_called()
+        self.team.command("/answer 1 1,2")
+        self.assertFalse(self.team.questions)
+        response = claude.agent.write.call_args.args[0]["response"]
+        self.assertEqual(response["request_id"], "tool-1")
+        self.assertEqual(response["response"]["updatedInput"]["answers"], {"色は？": "緑", "項目は？": "A, B"})
+        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+
+    async def test_question_cancel_does_not_submit_an_answer(self):
+        editor = self.team.members["editor"]
+        respond = Mock()
+        questions = parse_questions([{"id": "lang", "question": "言語は？"}], "id")
+        self.team.add_question(editor, questions, respond, "question-2")
+        editor.emit("interaction_cancel", "question-2")
+        self.team.command("/answer 1 Python")
+        respond.assert_not_called()
+        self.assertFalse(self.team.questions)
+
+    async def test_context_uses_current_window_and_not_cumulative_totals(self):
+        editor, review, design, _ = self.team.members.values()
+        editor.agent.thread = "t"
+        editor.agent.notification("thread/tokenUsage/updated", {
+            "threadId": "t", "tokenUsage": {
+                "last": {"totalTokens": 82300}, "total": {"totalTokens": 950000}, "modelContextWindow": 200000,
+            },
+        })
+        self.assertIn("Ctx 82.3k/200k", editor.status("|"))
+        self.assertIn("Ctx 82,300/200,000", editor.status())
+        review.agent.session = "a"
+        review.agent.notification("session/update", {
+            "sessionId": "a", "update": {"sessionUpdate": "usage_update", "used": 1200, "size": 1000000},
+        })
+        self.assertIn("Ctx 1.2k/1M", review.status("|"))
+        design.agent.receive({"type": "assistant", "message": {
+            "model": "sonnet", "usage": {"input_tokens": 1000, "cache_read_input_tokens": 6000,
+                                        "cache_creation_input_tokens": 100, "output_tokens": 300},
+        }})
+        design.agent.receive({"type": "result", "subtype": "success", "modelUsage": {
+            "sonnet": {"contextWindow": 200000, "inputTokens": 999999},
+        }})
+        self.assertIn("Ctx 7.4k/200k", design.status("|"))
 
     async def test_streamed_note_arrives_before_the_sending_turn_finishes(self):
         editor, review, design, extra = self.team.members.values()
@@ -440,6 +498,11 @@ class StatusAndResume(unittest.TestCase):
 
 
 class LaunchSelection(unittest.TestCase):
+    def test_claude_auto_is_explicit_for_each_launch(self):
+        self.assertNotIn("--permission-mode", claude_flags(Path("/tmp/hook.sock"), "test"))
+        flags = claude_flags(Path("/tmp/hook.sock"), "test", auto=True)
+        self.assertEqual(flags[flags.index("--permission-mode") + 1], "auto")
+
     def test_terminal_picker_only_adds_selected_providers(self):
         workspace = SimpleNamespace(data={"participants": {}}, resume=False, cwd=Path("/tmp"))
         args = SimpleNamespace(agent=[], all=False, acp=[])
