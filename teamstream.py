@@ -1026,7 +1026,7 @@ async def screen_console(team):
                 except (OSError, ProtocolError, ValueError) as error:
                     show(str(error))
             case "\n" | "\r" | curses.KEY_ENTER:
-                OUTPUT.offset = 0
+                OUTPUT.follow_latest()
                 if text.strip() == "/questions" and team.questions:
                     draft = "", 0
                     question = next(iter(team.questions))
@@ -1052,10 +1052,16 @@ async def screen_console(team):
                 cursor = 0
             case curses.KEY_END | "\x05":
                 cursor = len(text)
-            case curses.KEY_PPAGE | curses.KEY_UP:
-                OUTPUT.offset = min(4000, OUTPUT.offset + max(1, screen.getmaxyx()[0] // 2))
-            case curses.KEY_NPAGE | curses.KEY_DOWN:
-                OUTPUT.offset = max(0, OUTPUT.offset - max(1, screen.getmaxyx()[0] // 2))
+            case curses.KEY_MOUSE:
+                OUTPUT.scroll_mouse()
+            case curses.KEY_UP:
+                OUTPUT.scroll(1)
+            case curses.KEY_DOWN:
+                OUTPUT.scroll(-1)
+            case curses.KEY_PPAGE:
+                OUTPUT.scroll(OUTPUT.page_size)
+            case curses.KEY_NPAGE:
+                OUTPUT.scroll(-OUTPUT.page_size)
             case "\t":
                 OUTPUT.footer_view += 1
             case _ if isinstance(key, str) and key.isprintable() and len(text) < 8000:

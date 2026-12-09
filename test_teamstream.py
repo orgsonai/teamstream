@@ -485,7 +485,7 @@ class StatusAndResume(unittest.TestCase):
         display = Display(screen, curses)
         for number in range(30):
             display.write(f"作業ログ {number}")
-        display.offset = 10
+        display.scroll(10)
         display.paint(
             [("共有 ON", 0, None), ("[claude · sonnet] 承認待ち #2", 2, "sonnet")],
             "", 0, ("承認待ち #2 claude Bash", "/allow 2  /deny 2  /approvals"),
@@ -495,6 +495,26 @@ class StatusAndResume(unittest.TestCase):
         self.assertGreater(rows["承認待ち #2 claude Bash"],
                            max(row for text, row in rows.items() if text.startswith("作業ログ")))
         self.assertEqual(rows["/allow 2  /deny 2  /approvals"] + 1, rows["> "])
+
+    def test_scrolling_holds_the_view_during_streaming(self):
+        curses = Mock()
+        curses.has_colors.return_value = False
+        display = Display(Mock(), curses)
+        for number in range(1, 11):
+            display.write(f"line {number}")
+        display.delta("editor", "reply", "[editor]", "first", 0)
+        display.scroll(3)
+        expected = [(f"line {i}", None) for i in range(6, 9)]
+        self.assertEqual(list(display.log_window(40, 3)), expected)
+
+        display.delta("editor", "reply", "[editor]", "\nsecond\nthird", 0)
+        display.write("latest")
+        self.assertEqual(list(display.log_window(40, 3)), expected)
+
+        display.scroll(-100)
+        self.assertEqual(list(display.log_window(40, 3)), [("second", None), ("third", None), ("latest", None)])
+        display.write("new latest")
+        self.assertEqual(list(display.log_window(40, 3))[-1], ("new latest", None))
 
 
 class LaunchSelection(unittest.TestCase):

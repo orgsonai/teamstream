@@ -1,5 +1,5 @@
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 import os
 import re
@@ -69,6 +69,14 @@ class Entry:
     kind: str
     color: int
     model: str | None
+    wrap_width: int = field(default=0, init=False)
+    wrapped: tuple = field(default=(), init=False)
+
+    def lines(self, columns):
+        if columns != self.wrap_width:
+            self.wrapped = tuple(wrap_model(self.text, columns, self.color, self.model))
+            self.wrap_width = columns
+        return self.wrapped
 
 
 class Display:
@@ -78,7 +86,9 @@ class Display:
         self.entries = deque(maxlen=800)
         self.streaming = {}
         self.view = "all"
-        self.offset = 0
+        self.anchor = None
+        self.scroll_delta = 0
+        self.page_size = 1
         self.dirty = True
         self.last_status = None
         self.footer_view = 0
@@ -118,6 +128,7 @@ class Display:
         if len(entry.text) > 16_000:
             entry.text = label + " …" + entry.text[-12_000:]
             entry.model = model
+        entry.wrap_width = 0
         self.dirty = True
 
     def boundary(self, author, channel=None):
@@ -138,12 +149,68 @@ class Display:
 
     def set_view(self, view):
         self.view = view
-        self.offset = 0
+        self.follow_latest()
+
+    def follow_latest(self):
+        self.anchor = None
+        self.scroll_delta = 0
         self.dirty = True
+
+    def scroll(self, rows):
+        self.scroll_delta += rows
+        self.dirty = True
+
+    def scroll_mouse(self):
+        try:
+            _, _, _, _, buttons = self.curses.getmouse()
+        except self.curses.error:
+            return
+        if buttons & self.curses.BUTTON4_PRESSED:
+            self.scroll(3)
+        elif buttons & getattr(self.curses, "BUTTON5_PRESSED", 0):
+            self.scroll(-3)
+
+    def log_window(self, columns, height):
+        # While browsing, locate the bottom visible line even if newer entries have grown.
+        anchor_entry, anchor_row = self.anchor or (None, 0)
+        offset = None if self.anchor else 0
+        groups = []
+        total = 0
+        for entry in self.filtered_entries(reverse=True):
+            wrapped = entry.lines(columns)
+            if entry is anchor_entry:
+                offset = total + max(0, len(wrapped) - 1 - anchor_row)
+            groups.append((entry, wrapped))
+            total += len(wrapped)
+            if offset is not None and total >= max(0, offset + self.scroll_delta) + height:
+                break
+
+        oldest = max(0, total - height)
+        if offset is None:
+            offset = oldest
+        skip = min(oldest, max(0, offset + self.scroll_delta))
+        following = skip == 0
+        self.anchor = None
+        self.scroll_delta = 0
+
+        rows = []
+        for entry, wrapped in groups:
+            end = len(wrapped) - skip
+            if end <= 0:
+                skip -= len(wrapped)
+                continue
+            skip = 0
+            if not rows and not following:
+                self.anchor = (entry, end - 1)
+            start = max(0, end - (height - len(rows)))
+            rows.extend(reversed(wrapped[start:end]))
+            if len(rows) == height:
+                break
+        return reversed(rows)
 
     def paint(self, status, input_text, cursor, approvals=(), question=()):
         size = self.screen.getmaxyx()
-        signature = (tuple(status), input_text, cursor, self.offset, self.footer_view, size, approvals, question)
+        signature = (tuple(status), input_text, cursor, self.footer_view, size, approvals, question)
         if not self.dirty and signature == self.last_status:
             return
         self.dirty = False
@@ -170,15 +237,8 @@ class Display:
                 if len(footer) >= limit:
                     break
         content_rows = height - len(pinned) - len(footer) - 1
-        lines = list(islice(
-            (line for entry in self.filtered_entries(reverse=True)
-             for line in reversed(list(wrap_model(entry.text, columns, entry.color, entry.model)))),
-            content_rows + min(self.offset, 4000),
-        ))
-        offset = min(self.offset, max(0, len(lines) - content_rows))
-        self.offset = offset
-        rows = reversed(lines[offset:offset + content_rows])
-        for y, (line, highlight) in enumerate(rows):
+        self.page_size = max(1, content_rows - 1)
+        for y, (line, highlight) in enumerate(self.log_window(columns, content_rows)):
             self.draw(y, line, highlight)
         for y, (line, highlight) in enumerate(pinned, start=content_rows):
             self.draw(y, line, highlight, self.curses.A_BOLD)
@@ -213,4 +273,13 @@ class Display:
         if plain or not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("TERM", "") in {"dumb", ""}:
             return callback(self)
         import curses
-        return curses.wrapper(lambda screen: callback(Display(screen, curses)))
+
+        def run(screen):
+            display = Display(screen, curses)
+            curses.mousemask(curses.BUTTON4_PRESSED | getattr(curses, "BUTTON5_PRESSED", 0))
+            try:
+                return callback(display)
+            finally:
+                curses.mousemask(0)
+
+        return curses.wrapper(run)
