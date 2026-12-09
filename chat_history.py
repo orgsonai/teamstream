@@ -24,7 +24,7 @@ class Message:
     def now(cls, author, text, model=None, targets=()):
         return cls(author, text, datetime.now().astimezone().isoformat(), model, tuple(targets))
 
-    def formatted(self):
+    def heading(self):
         try:
             time = datetime.fromisoformat(self.when.replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
         except ValueError:
@@ -34,7 +34,7 @@ class Message:
             label += f" · {self.model}"
         if self.targets:
             label += " → " + "、".join(self.targets)
-        return f"{time} [{label}] {self.text}".lstrip()
+        return f"{time} [{label}]".lstrip()
 
 
 def objects(path):

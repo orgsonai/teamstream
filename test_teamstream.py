@@ -502,19 +502,38 @@ class StatusAndResume(unittest.TestCase):
         display = Display(Mock(), curses)
         for number in range(1, 11):
             display.write(f"line {number}")
-        display.delta("editor", "reply", "[editor]", "first", 0)
+        display.delta("editor", "reply", "[editor]", "first", 0, kind="message")
         display.scroll(3)
-        expected = [(f"line {i}", None) for i in range(6, 9)]
+        expected = [(f"line {i}", None, False) for i in range(8, 11)]
         self.assertEqual(list(display.log_window(40, 3)), expected)
 
-        display.delta("editor", "reply", "[editor]", "\nsecond\nthird", 0)
+        display.delta("editor", "reply", "[editor]", "\nsecond\nthird", 0, kind="message")
         display.write("latest")
         self.assertEqual(list(display.log_window(40, 3)), expected)
 
         display.scroll(-100)
-        self.assertEqual(list(display.log_window(40, 3)), [("second", None), ("third", None), ("latest", None)])
+        self.assertEqual([line for line, _, _ in display.log_window(40, 3)], ["third", "", "latest"])
         display.write("new latest")
-        self.assertEqual(list(display.log_window(40, 3))[-1], ("new latest", None))
+        self.assertEqual(list(display.log_window(40, 3))[-1], ("new latest", None, False))
+
+    def test_chat_has_turn_headings_and_keeps_tool_logs_in_full_view(self):
+        curses = Mock()
+        curses.has_colors.return_value = False
+        display = Display(Mock(), curses)
+        display.write("ツールの出力", kind="activity")
+        display.write("既存の形式を維持", kind="note", heading="[利用者 / 判断]")
+        display.delta("editor", "reply", "[editor · sonnet] 返信",
+                      "## 結果\n本文\n\n~~~python\n# コメント\n~~~", 2, "sonnet", "message")
+        rows = list(display.log_window(50, 20))
+        self.assertEqual([line for line, _, _ in rows], [
+            "[利用者 / 判断]", "既存の形式を維持", "", "[editor · sonnet] 返信", "結果", "本文", "",
+            "~~~python", "# コメント", "~~~", "",
+        ])
+        self.assertTrue(rows[0][2] and rows[3][2] and rows[4][2])
+        self.assertFalse(rows[8][2])
+        self.assertEqual(rows[3][1], (10, 16, 2))
+        display.set_view("all")
+        self.assertEqual(next(display.log_window(50, 20))[0], "ツールの出力")
 
 
 class LaunchSelection(unittest.TestCase):

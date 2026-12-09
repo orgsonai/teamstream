@@ -53,7 +53,8 @@ HELP = """Teamstream 共有メモ
   /join-acp 名前 "起動コマンド" [モデルID]  ACP対応AIを途中参加させる
   /kick 名前                       AIを除名する
   /share on | off                  AI間のメモ共有を切り替える
-  /view all | notes | 名前         全体、メモ、指定AIの作業ログを表示する
+  F2 / /view chat | all             会話と全体の作業ログを切り替える
+  /view notes | 名前               共有メモ、指定AIの作業ログを表示する
   /history                         保存した指示・公開応答・共有メモを表示する
   /status                          作業中のAIと保留を表示する
   /approvals                       承認待ちの操作内容を表示する
@@ -63,8 +64,8 @@ HELP = """Teamstream 共有メモ
   /quit                            終了する"""
 
 
-def show(text, author=None, kind="system", color=0, model=None):
-    OUTPUT.write(text, author, kind, color, model)
+def show(text, author=None, kind="system", color=0, model=None, *, heading=None):
+    OUTPUT.write(text, author, kind, color, model, heading=heading)
 
 
 @dataclass(frozen=True)
@@ -202,7 +203,7 @@ class Member:
                 await self.steer_idle.wait()
                 await self.work(prompt)
         except (OSError, TimeoutError, ProtocolError, KeyError, TypeError, ValueError) as error:
-            self.say(f"接続できません: {error or '応答なし'}")
+            self.say(f"接続できません: {error or '応答なし'}", "system")
         finally:
             self.ready = False
             self.agent.closed = True
@@ -241,7 +242,7 @@ class Member:
                                       text + ("…" if len(excerpt) > 216 else ""))
             self.say("作業終了")
         except (OSError, TimeoutError, ProtocolError) as error:
-            self.say(f"作業を終了しました: {error or '応答なし'}")
+            self.say(f"作業を終了しました: {error or '応答なし'}", "system")
         finally:
             self.active = False
             self.boundary()
@@ -390,7 +391,8 @@ class Member:
             self.digest_key = key
             self.digest = ""
         self.digest = (self.digest + chunk)[:1800]
-        OUTPUT.delta(self.name, ("text", key), self.label(), chunk, self.color, self.model, kind="message")
+        OUTPUT.delta(self.name, ("text", key), f"{self.label()} 返信", chunk, self.color, self.model,
+                     kind="message")
         pending = self.fragments.get(key, "") + chunk
         for marker in MARKER.finditer(pending):
             target, body = marker.groups()
@@ -514,7 +516,7 @@ class Team:
         member.boundary()
         OUTPUT.boundary(name)
         if OUTPUT.view == name:
-            OUTPUT.set_view("all")
+            OUTPUT.set_view("chat")
         if member.steer_task is not None:
             member.steer_task.cancel()
         self.stop_member(name)
@@ -551,7 +553,7 @@ class Team:
         model = actor.model if actor else None
         line = self.notebook.record(note, model) if model else self.notebook.record(note)
         if isinstance(line, str):
-            show(line, author, "note", actor.color if actor else 0, model)
+            self.show_note(line, author, actor.color if actor else 0, model)
         if self.enabled:
             self.recent_notes.append(note)
             for name, member in self.members.items():
@@ -580,7 +582,7 @@ class Team:
 
     def status_lines(self, frame=None):
         share = "ON" if self.enabled else "OFF"
-        header = f"{self.cwd.name or '/'} · 共有 {share} · {OUTPUT.view}  {self.cwd}"
+        header = f"{self.cwd.name or '/'} · 共有 {share} · {OUTPUT.view_label}  {self.cwd}"
         return [(header, 0, None),
                 *((member.status(frame), member.color, member.model) for member in self.members.values())]
 
@@ -589,7 +591,16 @@ class Team:
             header = line.partition("[")[2].partition(" / ")[0].partition(" → ")[0]
             author, _, model = header.partition(" · ")
             actor = self.members.get(author)
-            show(line, author, "note", actor.color if actor else 0, model or None)
+            self.show_note(line, author, actor.color if actor else 0, model or None)
+
+    @staticmethod
+    def show_note(line, author, color, model):
+        header, separator, text = line.partition("] ")
+        if separator:
+            kind = "excerpt" if header.endswith(" / 応答抜粋") else "note"
+            show(text, author, kind, color, model, heading=header + "]")
+        else:
+            show(line, author, "note", color, model)
 
     def show_message(self, message):
         actor = self.members.get(message.author)
@@ -597,8 +608,9 @@ class Team:
         if not actor and self.workspace:
             saved = self.workspace.data["participants"].get(message.author, {})
             color = COLORS.get(saved.get("type"), 0)
-        kind = "instruction" if message.targets else "message"
-        show(message.formatted(), message.author, kind, color, message.model)
+        kind, label = ("instruction", "依頼") if message.targets else ("message", "返信")
+        heading = f"{message.heading()} {label}" if OUTPUT.screen is not None else message.heading()
+        show(message.text, message.author, kind, color, message.model, heading=heading)
 
     def save_message(self, message):
         if self.history is None:
@@ -826,7 +838,7 @@ class Team:
                 member.prompts.put_nowait(instruction)
                 accepted.append(member.name)
                 if member.active:
-                    member.say("指示を次の作業に追加しました")
+                    member.say("指示を次の作業に追加しました", "system")
             except asyncio.QueueFull:
                 member.say("指示が4件保留中です", "system")
         if accepted:
@@ -896,12 +908,12 @@ class Team:
                     show(str(error))
             case "/history":
                 self.view_history()
-            case "/view" if text in {"all", "notes"} or text in self.members:
+            case "/view" if text in {"chat", "all", "notes"} or text in self.members:
                 OUTPUT.set_view(text)
                 if OUTPUT.screen is None:
                     show("端末画面を開くと表示を切り替えられます")
             case "/view":
-                show("/view all、/view notes、または /view 名前")
+                show("/view chat、/view all、/view notes、または /view 名前")
             case "/allow" | "/deny":
                 self.answer_approval(command == "/allow", text)
             case "/share" if text in {"on", "off"}:
@@ -988,19 +1000,25 @@ async def screen_console(team):
     cursor = 0
     question = None
     draft = ("", 0)
+    refresh_at = 0.0
     while True:
         if question is not None and question not in team.questions:
             question = None
             text, cursor = draft
-        panel = team.question_lines(question) if question is not None else ()
-        hidden = question is not None and team.questions[question].current().secret
-        banners = team.question_banner() + team.approval_banner()
-        frame = WORK_FRAMES[int(loop.time() * 5) % len(WORK_FRAMES)]
-        OUTPUT.paint(team.status_lines(frame), "*" * len(text) if hidden else text, cursor, banners, panel)
+        now = loop.time()
+        if now >= refresh_at:
+            panel = team.question_lines(question) if question is not None else ()
+            hidden = question is not None and team.questions[question].current().secret
+            banners = team.question_banner() + team.approval_banner()
+            frame = WORK_FRAMES[int(now * 5) % len(WORK_FRAMES)]
+            OUTPUT.paint(team.status_lines(frame), "*" * len(text) if hidden else text, cursor, banners, panel)
+            refresh_at = loop.time() + 1 / 60
+            await asyncio.sleep(0)
+            continue
         try:
             key = screen.get_wch()
         except curses.error:
-            await asyncio.sleep(0.04)
+            await asyncio.sleep(1 / 60)
             continue
         match key:
             case curses.KEY_SLEFT:
@@ -1062,6 +1080,8 @@ async def screen_console(team):
                 OUTPUT.scroll(OUTPUT.page_size)
             case curses.KEY_NPAGE:
                 OUTPUT.scroll(-OUTPUT.page_size)
+            case curses.KEY_F2:
+                OUTPUT.set_view("chat" if OUTPUT.view == "all" else "all")
             case "\t":
                 OUTPUT.footer_view += 1
             case _ if isinstance(key, str) and key.isprintable() and len(text) < 8000:
@@ -1086,6 +1106,8 @@ async def run(args, configuration, workspace, models):
                 team.toggle(enabled)
                 if workspace.resume:
                     team.restore_history()
+                elif OUTPUT.screen is not None:
+                    show("入力して依頼  /help 使い方  F2 作業ログ")
                 else:
                     show(HELP)
                 for member in team.members.values():
