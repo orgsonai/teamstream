@@ -13,7 +13,7 @@ from agents import Acp, Agy, Claude, Codex, ProtocolError
 from chat_history import ChatHistory, PROMPT_PREAMBLE, recover_messages
 from quotas import agy_quota, claude_quota, codex_quota
 from questions import parse_questions
-from terminal import Display, visible, wrap, wrap_model
+from terminal import Display, Line, visible, wrap, wrap_model
 from teamstream import NOTES_PER_TURN, Notebook, Team, claude_flags, model_overrides, participants
 from workspace import Workspace
 
@@ -465,75 +465,59 @@ class StatusAndResume(unittest.TestCase):
                        for start, end, _ in [span]]
             self.assertEqual("".join(colored), model)
 
-    def test_screen_highlights_only_the_model_cells(self):
-        screen = Mock()
-        curses = Mock()
-        curses.color_pair.return_value = 128
-        display = Display(screen, curses)
-        (text, highlight), = wrap_model("[claude · sonnet] 文章", 50, 2, "sonnet")
-        display.draw(0, text, highlight)
-        self.assertEqual([call.args for call in screen.addstr.call_args_list], [
-            (0, 0, "[claude · sonnet] 文章", 0),
-            (0, 10, "sonnet", 128),
-        ])
+    def test_native_line_colors_only_the_model_cells(self):
+        row, = Line("[claude · sonnet] 文章", 2, "sonnet", "1").rows(50)
+        self.assertEqual(row, "\x1b[1m[claude · \x1b[35msonnet\x1b[39m] 文章\x1b[0m")
 
     def test_approval_actions_stay_below_scrolling_output(self):
-        screen = Mock()
-        screen.getmaxyx.return_value = (16, 42)
-        curses = Mock()
-        curses.has_colors.return_value = False
-        display = Display(screen, curses)
+        terminal = Mock()
+        terminal.size.return_value = (16, 42)
+        display = Display(terminal)
         for number in range(30):
             display.write(f"作業ログ {number}")
-        display.scroll(10)
         display.paint(
             [("共有 ON", 0, None), ("[claude · sonnet] 承認待ち #2", 2, "sonnet")],
             "", 0, ("承認待ち #2 claude Bash", "/allow 2  /deny 2  /approvals"),
         )
-        rows = {text: row for row, column, text, _ in (call.args for call in screen.addstr.call_args_list)
-                if column == 0}
-        self.assertGreater(rows["承認待ち #2 claude Bash"],
-                           max(row for text, row in rows.items() if text.startswith("作業ログ")))
-        self.assertEqual(rows["/allow 2  /deny 2  /approvals"] + 1, rows["> "])
+        log, footer, cursor, height = terminal.update.call_args.args
+        self.assertEqual(log, [f"作業ログ {i}" for i in range(30)])
+        self.assertEqual([visible(row) for row in footer[:2]],
+                         ["承認待ち #2 claude Bash", "/allow 2  /deny 2  /approvals"])
+        self.assertEqual(footer[cursor[0]], "> ")
 
-    def test_scrolling_holds_the_view_during_streaming(self):
-        curses = Mock()
-        curses.has_colors.return_value = False
-        display = Display(Mock(), curses)
-        for number in range(1, 11):
-            display.write(f"line {number}")
-        display.delta("editor", "reply", "[editor]", "first", 0, kind="message")
-        display.scroll(3)
-        expected = [(f"line {i}", None, False) for i in range(8, 11)]
-        self.assertEqual(list(display.log_window(40, 3)), expected)
-
-        display.delta("editor", "reply", "[editor]", "\nsecond\nthird", 0, kind="message")
-        display.write("latest")
-        self.assertEqual(list(display.log_window(40, 3)), expected)
-
-        display.scroll(-100)
-        self.assertEqual([line for line, _, _ in display.log_window(40, 3)], ["third", "", "latest"])
-        display.write("new latest")
-        self.assertEqual(list(display.log_window(40, 3))[-1], ("new latest", None, False))
+    def test_streaming_appends_lines_once_and_keeps_the_partial_in_the_overlay(self):
+        terminal = Mock()
+        terminal.size.return_value = (16, 42)
+        display = Display(terminal)
+        status = [("共有 ON", 0, None)]
+        display.delta("editor", "reply", "[editor]", "first\nsec", 0, kind="message")
+        display.paint(status, "draft", 5)
+        log, overlay, *_ = terminal.update.call_args.args
+        self.assertEqual([visible(row) for row in log], ["[editor]", "first"])
+        self.assertEqual(overlay[0], "sec")
+        self.assertEqual(overlay[-1], "> draft")
+        display.delta("editor", "reply", "[editor]", "ond\nthird", 0, kind="message")
+        display.boundary("editor")
+        display.paint(status, "draft", 5)
+        self.assertEqual(terminal.update.call_args.args[0], ["second", "third", ""])
 
     def test_chat_has_turn_headings_and_keeps_tool_logs_in_full_view(self):
-        curses = Mock()
-        curses.has_colors.return_value = False
-        display = Display(Mock(), curses)
+        display = Display(Mock())
         display.write("ツールの出力", kind="activity")
         display.write("既存の形式を維持", kind="note", heading="[利用者 / 判断]")
         display.delta("editor", "reply", "[editor · sonnet] 返信",
                       "## 結果\n本文\n\n~~~python\n# コメント\n~~~", 2, "sonnet", "message")
-        rows = list(display.log_window(50, 20))
-        self.assertEqual([line for line, _, _ in rows], [
+        display.finish_live()
+        rows = display.drain(50)
+        self.assertEqual([visible(line) for line in rows], [
             "[利用者 / 判断]", "既存の形式を維持", "", "[editor · sonnet] 返信", "結果", "本文", "",
             "~~~python", "# コメント", "~~~", "",
         ])
-        self.assertTrue(rows[0][2] and rows[3][2] and rows[4][2])
-        self.assertFalse(rows[8][2])
-        self.assertEqual(rows[3][1], (10, 16, 2))
+        self.assertTrue(all(rows[i].startswith("\x1b[1m") for i in (0, 3, 4)))
+        self.assertEqual(rows[8], "# コメント")
+        self.assertIn("\x1b[35msonnet\x1b[39m", rows[3])
         display.set_view("all")
-        self.assertEqual(next(display.log_window(50, 20))[0], "ツールの出力")
+        self.assertEqual([visible(row) for row in display.drain(50)], ["── 全体 ──", "ツールの出力"])
 
 
 class LaunchSelection(unittest.TestCase):

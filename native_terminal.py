@@ -1,0 +1,123 @@
+from enum import Enum, auto
+import codecs
+import os
+import re
+import select
+import sys
+import termios
+import time
+import tty
+
+
+class Key(Enum):
+    LEFT = auto()
+    RIGHT = auto()
+    SHIFT_LEFT = auto()
+    HOME = auto()
+    END = auto()
+    DELETE = auto()
+    F2 = auto()
+    EOF = auto()
+
+
+KEYS = {
+    "\x1b[D": Key.LEFT, "\x1bOD": Key.LEFT,
+    "\x1b[C": Key.RIGHT, "\x1bOC": Key.RIGHT,
+    "\x1b[1;2D": Key.SHIFT_LEFT,
+    "\x1b[H": Key.HOME, "\x1bOH": Key.HOME, "\x1b[1~": Key.HOME, "\x1b[7~": Key.HOME,
+    "\x1b[F": Key.END, "\x1bOF": Key.END, "\x1b[4~": Key.END, "\x1b[8~": Key.END,
+    "\x1b[3~": Key.DELETE,
+    "\x1bOQ": Key.F2, "\x1b[12~": Key.F2, "\x1b[[B": Key.F2,
+}
+ESCAPE_KEY = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O[@-~])")
+
+
+def position(row, column=1):
+    return f"\x1b[{row};{column}H"
+
+
+class NativeTerminal:
+    def __init__(self):
+        self.input = sys.stdin.fileno()
+        self.output = sys.stdout
+        self.saved_mode = None
+        self.decoder = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")(errors="replace")
+        self.keys = ""
+        self.escape_since = None
+        self.log_row = None
+        self.overlay_row = None
+        self.height = 0
+
+    def __enter__(self):
+        self.saved_mode = termios.tcgetattr(self.input)
+        tty.setcbreak(self.input, termios.TCSANOW)
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        termios.tcsetattr(self.input, termios.TCSADRAIN, self.saved_mode)
+
+    def size(self):
+        size = os.get_terminal_size(self.output.fileno())
+        return max(1, size.lines), max(5, size.columns)
+
+    def read_key(self):
+        if (not self.keys or self.escape_since is not None) and select.select([self.input], [], [], 0)[0]:
+            data = os.read(self.input, 8192)
+            if not data:
+                return Key.EOF
+            self.keys += self.decoder.decode(data)
+        if not self.keys:
+            return None
+        if not self.keys.startswith("\x1b"):
+            key, self.keys = self.keys[0], self.keys[1:]
+            return key
+        for code, key in KEYS.items():
+            if self.keys.startswith(code):
+                self.keys = self.keys[len(code):]
+                self.escape_since = None
+                return key
+        match = ESCAPE_KEY.match(self.keys)
+        if match and not any(code.startswith(self.keys) for code in KEYS):
+            self.keys = self.keys[match.end():]
+        elif len(self.keys) > 1 and self.keys[1] not in "[O":
+            self.keys = self.keys[1:]
+            self.escape_since = None
+            return "\x1b"
+        else:
+            now = time.monotonic()
+            if self.escape_since is None:
+                self.escape_since = now
+            if now - self.escape_since < 0.05:
+                return None
+            key = self.keys if self.keys == "\x1b" else None
+            self.keys = ""
+            self.escape_since = None
+            return key
+        self.escape_since = None
+        return None
+
+    def update(self, log, overlay, cursor, height):
+        change = height - self.height
+        self.log_row = height if self.log_row is None else min(height, max(1, self.log_row + change))
+        output = []
+        if self.overlay_row is not None:
+            start = min(height, max(1, self.overlay_row + change))
+            output.append(position(start) + "\x1b[J")
+        if log:
+            output.append(position(self.log_row) + "".join(line + "\r\n" for line in log))
+            self.log_row = min(height, self.log_row + len(log))
+
+        # Move the transcript up with full-screen line feeds so the emulator records it.
+        self.overlay_row = height - len(overlay) + 1 if overlay else None
+        if self.overlay_row is not None:
+            extra = max(0, self.log_row - self.overlay_row)
+            if extra:
+                output.append(position(height) + "\r\n" * extra)
+                self.log_row -= extra
+            output.append(position(self.overlay_row) + "\r\n".join(overlay))
+            output.append(position(self.overlay_row + cursor[0], 1 + cursor[1]))
+        else:
+            output.append(position(self.log_row))
+        self.output.write("".join(output))
+        self.output.flush()
+        self.height = height

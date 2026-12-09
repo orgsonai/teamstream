@@ -22,6 +22,7 @@ from agents import Acp, Agy, Claude, Codex, ProtocolError
 from chat_history import (
     ChatHistory, Message, PROMPT_PREAMBLE, SHARED_CONTEXT, VISIBLE_HISTORY_LIMIT, recover_messages,
 )
+from native_terminal import Key
 from quotas import agy_groups, agy_quota
 from questions import Question
 from terminal import Display, visible
@@ -400,10 +401,10 @@ class Member:
                 self.posted = True
         pending = MARKER.sub("", pending)
         complete, newline, tail = pending.rpartition("\n")
-        if newline and complete.strip() and OUTPUT.screen is None:
+        if newline and complete.strip() and not OUTPUT.interactive:
             self.say(complete)
         if len(tail) > 4096:
-            if OUTPUT.screen is None:
+            if not OUTPUT.interactive:
                 self.say(tail[:-1024])
             tail = tail[-1024:]
         self.fragments[key] = tail
@@ -416,7 +417,7 @@ class Member:
             if public:
                 self.team.save_message(Message.now(self.name, public, self.model))
             OUTPUT.boundary(self.name, ("text", current))
-            if text.strip() and OUTPUT.screen is None:
+            if text.strip() and not OUTPUT.interactive:
                 self.say(text)
 
 
@@ -609,7 +610,7 @@ class Team:
             saved = self.workspace.data["participants"].get(message.author, {})
             color = COLORS.get(saved.get("type"), 0)
         kind, label = ("instruction", "依頼") if message.targets else ("message", "返信")
-        heading = f"{message.heading()} {label}" if OUTPUT.screen is not None else message.heading()
+        heading = f"{message.heading()} {label}" if OUTPUT.interactive else message.heading()
         show(message.text, message.author, kind, color, message.model, heading=heading)
 
     def save_message(self, message):
@@ -638,7 +639,7 @@ class Team:
         show(f"履歴 会話 {len(messages)} 件・共有メモ {len(self.notebook.recent)} 件  /history  /help")
 
     def view_history(self):
-        if OUTPUT.screen is not None:
+        if OUTPUT.interactive:
             OUTPUT.set_view("history")
             return
         try:
@@ -910,7 +911,7 @@ class Team:
                 self.view_history()
             case "/view" if text in {"chat", "all", "notes"} or text in self.members:
                 OUTPUT.set_view(text)
-                if OUTPUT.screen is None:
+                if not OUTPUT.interactive:
                     show("端末画面を開くと表示を切り替えられます")
             case "/view":
                 show("/view chat、/view all、/view notes、または /view 名前")
@@ -976,7 +977,7 @@ def print_hook(address, hook_id):
 
 
 async def console(team):
-    if OUTPUT.screen is not None:
+    if OUTPUT.interactive:
         await screen_console(team)
         return
     messages = asyncio.Queue()
@@ -994,7 +995,7 @@ async def console(team):
 
 
 async def screen_console(team):
-    screen, curses = OUTPUT.screen, OUTPUT.curses
+    terminal = OUTPUT.terminal
     loop = asyncio.get_running_loop()
     text = ""
     cursor = 0
@@ -1015,13 +1016,12 @@ async def screen_console(team):
             refresh_at = loop.time() + 1 / 60
             await asyncio.sleep(0)
             continue
-        try:
-            key = screen.get_wch()
-        except curses.error:
+        key = terminal.read_key()
+        if key is None:
             await asyncio.sleep(1 / 60)
             continue
         match key:
-            case curses.KEY_SLEFT:
+            case Key.SHIFT_LEFT:
                 numbers = list(team.questions)
                 if numbers:
                     if question is None:
@@ -1037,14 +1037,13 @@ async def screen_console(team):
             case "\x1b" if question is not None:
                 question = None
                 text, cursor = draft
-            case "\n" | "\r" | curses.KEY_ENTER if question is not None:
+            case "\n" | "\r" if question is not None:
                 try:
                     team.answer_question(question, text, from_panel=True)
                     text, cursor = "", 0
                 except (OSError, ProtocolError, ValueError) as error:
                     show(str(error))
-            case "\n" | "\r" | curses.KEY_ENTER:
-                OUTPUT.follow_latest()
+            case "\n" | "\r":
                 if text.strip() == "/questions" and team.questions:
                     draft = "", 0
                     question = next(iter(team.questions))
@@ -1053,34 +1052,26 @@ async def screen_console(team):
                 if not team.command(text):
                     return
                 text, cursor = "", 0
+            case Key.EOF:
+                return
             case "\x04" if not text:
                 return
-            case "\b" | "\x7f" | curses.KEY_BACKSPACE if cursor:
+            case "\b" | "\x7f" if cursor:
                 text = text[:cursor - 1] + text[cursor:]
                 cursor -= 1
-            case curses.KEY_DC:
+            case Key.DELETE:
                 text = text[:cursor] + text[cursor + 1:]
             case "\x15":
                 text, cursor = text[cursor:], 0
-            case curses.KEY_LEFT:
+            case Key.LEFT:
                 cursor = max(0, cursor - 1)
-            case curses.KEY_RIGHT:
+            case Key.RIGHT:
                 cursor = min(len(text), cursor + 1)
-            case curses.KEY_HOME | "\x01":
+            case Key.HOME | "\x01":
                 cursor = 0
-            case curses.KEY_END | "\x05":
+            case Key.END | "\x05":
                 cursor = len(text)
-            case curses.KEY_MOUSE:
-                OUTPUT.scroll_mouse()
-            case curses.KEY_UP:
-                OUTPUT.scroll(1)
-            case curses.KEY_DOWN:
-                OUTPUT.scroll(-1)
-            case curses.KEY_PPAGE:
-                OUTPUT.scroll(OUTPUT.page_size)
-            case curses.KEY_NPAGE:
-                OUTPUT.scroll(-OUTPUT.page_size)
-            case curses.KEY_F2:
+            case Key.F2:
                 OUTPUT.set_view("chat" if OUTPUT.view == "all" else "all")
             case "\t":
                 OUTPUT.footer_view += 1
@@ -1106,7 +1097,7 @@ async def run(args, configuration, workspace, models):
                 team.toggle(enabled)
                 if workspace.resume:
                     team.restore_history()
-                elif OUTPUT.screen is not None:
+                elif OUTPUT.interactive:
                     show("入力して依頼  /help 使い方  F2 作業ログ")
                 else:
                     show(HELP)

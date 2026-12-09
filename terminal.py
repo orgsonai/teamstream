@@ -1,10 +1,12 @@
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import islice
 import os
 import re
 import sys
 import unicodedata
+
+from native_terminal import NativeTerminal
 
 
 TERMINAL_ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
@@ -65,19 +67,36 @@ def wrap_model(text, width, color=0, model=None):
         offset += 1
 
 
-def wrap_response(text, width):
-    fence = ""
-    for paragraph in text.split("\n"):
-        marker = MARKDOWN_FENCE.match(paragraph)
-        if marker:
-            delimiter, suffix = marker.groups()
-            if not fence:
-                fence = delimiter
-            elif delimiter.startswith(fence) and not suffix.strip():
-                fence = ""
-        title = MARKDOWN_HEADING.match(paragraph) if not fence else None
-        for line in wrap(paragraph[title.end():] if title else paragraph, width):
-            yield line, None, title is not None
+def response_line(text, fence):
+    marker = MARKDOWN_FENCE.match(text)
+    if marker:
+        delimiter, suffix = marker.groups()
+        if not fence:
+            fence = delimiter
+        elif delimiter.startswith(fence) and not suffix.strip():
+            fence = ""
+    title = MARKDOWN_HEADING.match(text) if not fence else None
+    return Line(text[title.end():] if title else text, style="1" if title else ""), fence
+
+
+ANSI_COLORS = {1: 36, 2: 35, 3: 32, 4: 34}
+
+
+@dataclass(frozen=True)
+class Line:
+    text: str
+    color: int = 0
+    model: str | None = None
+    style: str = ""
+
+    def rows(self, columns):
+        for line, span in wrap_model(self.text, columns, self.color, self.model):
+            prefix = f"\x1b[{self.style}m" if self.style else ""
+            if span:
+                first, last, color = span
+                line = (line[:first] + f"\x1b[{ANSI_COLORS[color]}m" + line[first:last]
+                        + "\x1b[39m" + line[last:])
+            yield prefix + line + ("\x1b[0m" if prefix else "")
 
 
 @dataclass
@@ -87,307 +106,198 @@ class Entry:
     kind: str
     color: int
     model: str | None
-    heading: str | None = None
-    wrap_width: int = field(default=0, init=False)
-    wrapped: tuple = field(default=(), init=False)
+    heading: str | None
+    shown: int | None = None
 
-    def lines(self, columns):
-        if columns != self.wrap_width:
-            if self.heading:
-                heading = wrap_model(self.heading, columns, self.color, self.model)
-                body = self.text.rstrip("\n")
-                lines = (wrap_response(body, columns) if self.kind == "message"
-                         else ((line, None, False) for line in wrap(body, columns)))
-                self.wrapped = (
-                    *((line, color, True) for line, color in heading),
-                    *lines,
-                    ("", None, False),
-                )
-            else:
-                self.wrapped = tuple((line, color, False) for line, color in
-                                     wrap_model(self.text, columns, self.color, self.model))
-            self.wrap_width = columns
-        return self.wrapped
+    def header(self):
+        return Line(self.heading, self.color, self.model, "1" if self.kind != "activity" else "")
 
-
-@dataclass(frozen=True)
-class Scrollbar:
-    height: int
-    total: int
-    offset: int
-
-    @property
-    def size(self):
-        return max(1, self.height * self.height // self.total)
-
-    @property
-    def travel(self):
-        return self.height - self.size
-
-    @property
-    def top(self):
-        return round((1 - self.offset / (self.total - self.height)) * self.travel)
+    def lines(self, start=0):
+        if self.heading:
+            yield self.header()
+        if self.kind == "message":
+            fence = ""
+            for paragraph in self.text[:start].splitlines():
+                _, fence = response_line(paragraph, fence)
+            for paragraph in self.text[start:].rstrip("\n").split("\n"):
+                row, fence = response_line(paragraph, fence)
+                yield row
+        else:
+            yield Line(self.text[start:], 0 if self.heading else self.color, self.model)
+        if self.heading and self.kind != "activity":
+            yield Line("")
 
 
 class Display:
-    def __init__(self, screen=None, curses=None):
-        self.screen = screen
-        self.curses = curses
+    def __init__(self, terminal=None):
+        self.terminal = terminal
         self.entries = deque(maxlen=800)
         self.streaming = {}
-        self.view = "chat" if screen is not None else "all"
-        self.anchor = None
-        self.scroll_delta = 0
-        self.scroll_fraction = None
-        self.scrollbar = None
-        self.drag = None
-        self.page_size = 1
-        self.dirty = True
+        self.pending = []
+        self.live = None
+        self.partial = ""
+        self.fence = ""
+        self.view = "chat" if self.interactive else "all"
         self.last_status = None
         self.footer_view = 0
-        if screen is not None:
-            screen.timeout(0)
-            if curses.has_colors():
-                curses.start_color()
-                background = -1
-                try:
-                    curses.use_default_colors()
-                except curses.error:
-                    background = curses.COLOR_BLACK
-                for number, foreground in enumerate((
-                    curses.COLOR_CYAN, curses.COLOR_MAGENTA, curses.COLOR_GREEN,
-                    curses.COLOR_BLUE,
-                ), start=1):
-                    curses.init_pair(number, foreground, background)
 
-    def write(self, text, author=None, kind="system", color=0, model=None, *, heading=None):
-        text = visible(text)
-        if heading is not None:
-            heading = visible(heading)
-        if self.screen is None:
-            print(f"{heading} {text}" if heading else text, flush=True)
-            return
-        self.entries.append(Entry(text, author, kind, color, model, heading))
-        self.dirty = True
-
-    def delta(self, author, channel, label, text, color, model=None, kind="activity"):
-        if self.screen is None:
-            return
-        key = (author, channel)
-        entry = self.streaming.get(key)
-        if entry is None:
-            entry = (Entry("", author, kind, color, model, label) if kind == "message"
-                     else Entry(label + " ", author, kind, color, model))
-            self.streaming[key] = entry
-            self.entries.append(entry)
-        entry.text += visible(text)
-        if len(entry.text) > 16_000:
-            entry.text = ("…" if entry.heading else label + " …") + entry.text[-12_000:]
-            entry.model = model
-        entry.wrap_width = 0
-        self.dirty = True
-
-    def boundary(self, author, channel=None):
-        keys = [key for key in self.streaming if key[0] == author] if channel is None else [(author, channel)]
-        for key in keys:
-            self.streaming.pop(key, None)
-
-    def filtered_entries(self, reverse=False):
-        for entry in (reversed(self.entries) if reverse else self.entries):
-            if self.view == "history":
-                if entry.kind in {"instruction", "message", "note", "excerpt"}:
-                    yield entry
-                continue
-            if (self.view == "all" or entry.kind == "system" or
-                    (self.view == "chat" and entry.kind not in {"activity", "excerpt"}) or
-                    (self.view == "notes" and entry.kind in {"note", "excerpt"}) or
-                    (self.view == entry.author)):
-                yield entry
-
-    def set_view(self, view):
-        self.view = view
-        self.follow_latest()
+    @property
+    def interactive(self):
+        return self.terminal is not None
 
     @property
     def view_label(self):
         return VIEW_LABELS.get(self.view, self.view)
 
-    def follow_latest(self):
-        self.anchor = None
-        self.scroll_delta = 0
-        self.scroll_fraction = None
-        self.drag = None
-        self.dirty = True
+    def shows(self, entry):
+        if self.view == "history":
+            return entry.kind in {"instruction", "message", "note", "excerpt"}
+        return (self.view == "all" or entry.kind == "system"
+                or (self.view == "chat" and entry.kind not in {"activity", "excerpt"})
+                or (self.view == "notes" and entry.kind in {"note", "excerpt"})
+                or self.view == entry.author)
 
-    def scroll(self, rows):
-        self.scroll_delta += rows
-        self.dirty = True
-
-    def scroll_mouse(self):
-        try:
-            _, x, y, _, buttons = self.curses.getmouse()
-        except self.curses.error:
+    def write(self, text, author=None, kind="system", color=0, model=None, *, heading=None):
+        text = visible(text)
+        heading = visible(heading) if heading else None
+        if not self.interactive:
+            print(f"{heading} {text}" if heading else text, flush=True)
             return
-        curses = self.curses
-        if buttons & curses.BUTTON4_PRESSED:
-            self.scroll(1)
-        elif buttons & getattr(curses, "BUTTON5_PRESSED", 0):
-            self.scroll(-1)
-        elif buttons & curses.BUTTON1_RELEASED:
-            self.drag = None
-        elif buttons & curses.REPORT_MOUSE_POSITION and self.drag is not None:
-            if self.drag[0] == "bar":
-                self.drag_scrollbar(y, self.drag[1])
-            else:
-                self.scroll(y - self.drag[1])
-                self.drag = ("log", y)
-        elif buttons & curses.BUTTON1_PRESSED and self.scrollbar and 0 <= y < self.scrollbar.height:
-            if x >= self.screen.getmaxyx()[1] - 2:
-                bar = self.scrollbar
-                on_thumb = bar.top <= y < bar.top + bar.size
-                grab = y - bar.top if on_thumb else bar.size // 2
-                self.drag = ("bar", grab)
-                if not on_thumb:
-                    self.drag_scrollbar(y, grab)
-            else:
-                self.drag = ("log", y)
+        entry = Entry(text, author, kind, color, model, heading)
+        self.entries.append(entry)
+        if self.shows(entry):
+            self.finish_live()
+            self.pending.extend(entry.lines())
+            entry.shown = len(entry.text)
 
-    def drag_scrollbar(self, row, grab):
-        if self.scrollbar and self.scrollbar.travel:
-            self.scroll_delta = 0
-            self.scroll_fraction = min(1.0, max(0.0, (row - grab) / self.scrollbar.travel))
-            self.dirty = True
+    def delta(self, author, channel, label, text, color, model=None, kind="activity"):
+        if not self.interactive:
+            return
+        key = (author, channel)
+        entry = self.streaming.get(key)
+        if entry is None:
+            entry = Entry("", author, kind, color, model, visible(label))
+            self.streaming[key] = entry
+            self.entries.append(entry)
+        text = visible(text)
+        if self.shows(entry):
+            if self.live is not entry:
+                self.finish_live()
+                self.live = entry
+                self.pending.append(entry.header())
+                if kind == "message":
+                    for paragraph in entry.text.splitlines():
+                        _, self.fence = response_line(paragraph, self.fence)
+            parts = (self.partial + text).split("\n")
+            self.partial = parts.pop()
+            self.pending.extend(self.live_line(paragraph) for paragraph in parts)
+            entry.shown = len(entry.text) + len(text)
+        entry.text += text
+        if len(entry.text) > 16_000:
+            dropped = len(entry.text) - 12_000
+            entry.text = "…" + entry.text[-12_000:]
+            if entry.shown is not None:
+                entry.shown = max(0, entry.shown - dropped + 1)
 
-    def log_window(self, columns, height):
-        # While browsing, locate the bottom visible line even if newer entries have grown.
-        anchor_entry, anchor_row = self.anchor or (None, 0)
-        offset = None if self.anchor else 0
-        groups = []
-        total = 0
-        for entry in self.filtered_entries(reverse=True):
-            wrapped = entry.lines(columns)
-            if entry is anchor_entry:
-                offset = total + max(0, len(wrapped) - 1 - anchor_row)
-            groups.append((entry, wrapped))
-            total += len(wrapped)
+    def live_line(self, text):
+        if self.live.kind == "message":
+            line, self.fence = response_line(text, self.fence)
+            return line
+        return Line(text)
 
-        oldest = max(0, total - height)
-        if self.scroll_fraction is not None:
-            offset = round((1 - self.scroll_fraction) * oldest)
-        elif offset is None:
-            offset = oldest
-        skip = min(oldest, max(0, offset + self.scroll_delta))
-        following = skip == 0
-        self.scrollbar = Scrollbar(height, total, skip) if oldest else None
-        self.anchor = None
-        self.scroll_delta = 0
-        self.scroll_fraction = None
+    def finish_live(self):
+        if self.live is None:
+            return
+        if self.partial:
+            self.pending.append(self.live_line(self.partial))
+        if self.live.kind == "message":
+            self.pending.append(Line(""))
+        self.live = None
+        self.partial = self.fence = ""
 
-        rows = []
-        for entry, wrapped in groups:
-            end = len(wrapped) - skip
-            if end <= 0:
-                skip -= len(wrapped)
+    def boundary(self, author, channel=None):
+        keys = [key for key in self.streaming if key[0] == author] if channel is None else [(author, channel)]
+        for key in keys:
+            entry = self.streaming.pop(key, None)
+            if entry is self.live:
+                self.finish_live()
+
+    def set_view(self, view):
+        if view == self.view:
+            return
+        self.finish_live()
+        self.view = view
+        if not self.interactive:
+            return
+        self.pending.append(Line(f"── {self.view_label} ──", style="1"))
+        for entry in self.entries:
+            if not self.shows(entry):
                 continue
-            skip = 0
-            if not rows and not following:
-                self.anchor = (entry, end - 1)
-            start = max(0, end - (height - len(rows)))
-            rows.extend(reversed(wrapped[start:end]))
-            if len(rows) == height:
-                break
-        return reversed(rows)
+            if view in {"chat", "all"}:
+                if entry.shown == len(entry.text):
+                    continue
+                start = entry.shown or 0
+            else:
+                if entry.kind == "system":
+                    continue
+                start = 0
+            self.pending.extend(entry.lines(start))
+            entry.shown = len(entry.text)
+
+    def drain(self, columns):
+        rows = [row for line in self.pending for row in line.rows(columns)]
+        self.pending.clear()
+        return rows
 
     def paint(self, status, input_text, cursor, approvals=(), question=()):
-        size = self.screen.getmaxyx()
-        signature = (tuple(status), input_text, cursor, self.footer_view, size, approvals, question)
-        if not self.dirty and signature == self.last_status:
-            return
-        self.dirty = False
-        self.last_status = signature
-        height, width = size
-        self.screen.erase()
-        if height < 3 or width < 5:
-            self.scrollbar = None
-            self.screen.refresh()
-            return
+        height, width = self.terminal.size()
         columns = width - 1
+        signature = (tuple(status), input_text, cursor, self.footer_view, height, width, approvals, question,
+                     self.partial, self.live is not None)
+        if not self.pending and signature == self.last_status:
+            return
+        self.last_status = signature
+
+        # The last row always holds the editable prompt. Leave room for transcript above it.
+        available = max(0, height - 2)
         header, *members = status
-        pinned_text = question or approvals
-        pinned_length = min(max(5, height // 2) if question else 4, height - 2)
-        pinned = list(islice((line for text in pinned_text for line in wrap_model(text, columns)), pinned_length))
-        footer = list(islice(wrap_model(header[0], columns, *header[1:]), min(2, height - len(pinned) - 2)))
-        limit = min(max(1, height // 2), height - len(pinned) - 2)
+        pinned = list(islice((row for text in question or approvals for row in Line(text, style="1").rows(columns)),
+                             min(available, max(4, height // 2) if question else 4)))
+        limit = min(available - len(pinned), max(1, height // 2))
+        footer = list(islice(Line(header[0], style="7").rows(columns), min(2, limit)))
         if members:
-            rotated = members[self.footer_view % len(members):] + members[:self.footer_view % len(members)]
-            for text, color, model in rotated:
-                lines = list(wrap_model(text, columns, color, model))
-                if len(footer) + len(lines) > limit and len(footer) > 1:
+            first = self.footer_view % len(members)
+            for text, color, model in members[first:] + members[:first]:
+                rows = list(Line(text, color, model).rows(columns))
+                if len(footer) > 1 and len(footer) + len(rows) > limit:
                     break
-                footer.extend(lines[:max(0, limit - len(footer))])
+                footer.extend(rows[:limit - len(footer)])
                 if len(footer) >= limit:
                     break
-        content_rows = height - len(pinned) - len(footer) - 1
-        self.page_size = max(1, content_rows - 1)
-        for y, (line, highlight, heading) in enumerate(self.log_window(width - 3, content_rows)):
-            self.draw(y, line, highlight, self.curses.A_BOLD if heading else 0)
-        if self.scrollbar:
-            bar = self.scrollbar
-            top = bar.top
-            for y in range(bar.height):
-                thumb = top <= y < top + bar.size
-                self.draw(y, "█" if thumb else "│", style=self.curses.A_BOLD if thumb else self.curses.A_DIM,
-                          column=width - 2)
-        for y, (line, highlight) in enumerate(pinned, start=content_rows):
-            self.draw(y, line, highlight, self.curses.A_BOLD)
-        prompt = "回答> " if question else "> "
+        preview = []
+        if self.live is not None and self.partial:
+            line = response_line(self.partial, self.fence)[0] if self.live.kind == "message" else Line(self.partial)
+            room = min(4, available - len(pinned) - len(footer))
+            if room:
+                preview = list(line.rows(columns))[-room:]
+        prompt = "回答> " if question and columns >= 8 else "> "
         prompt_width = text_width(prompt)
-        input_row = content_rows + len(pinned)
         first = cursor
         while first and text_width(input_text[first - 1:cursor]) + prompt_width < columns:
             first -= 1
-        input_line = next(wrap(input_text[first:], max(1, columns - prompt_width)))
-        self.draw(input_row, prompt + input_line)
-        for i, (line, highlight) in enumerate(footer, start=input_row + 1):
-            self.draw(i, line, highlight, self.curses.A_REVERSE if i == input_row + 1 else 0)
+        input_line = next(wrap(input_text[first:], columns - prompt_width))
+        overlay = [*preview, *pinned, *footer, prompt + input_line]
         x = min(columns, prompt_width + text_width(input_text[first:cursor]))
-        try:
-            self.screen.move(input_row, x)
-            self.screen.refresh()
-        except self.curses.error:
-            self.dirty = True
-
-    def draw(self, row, text, highlight=None, style=0, *, column=0):
-        try:
-            self.screen.addstr(row, column, text, style)
-            if highlight and self.curses.has_colors():
-                first, last, color = highlight
-                self.screen.addstr(row, column + text_width(text[:first]), text[first:last],
-                                   style | self.curses.color_pair(color))
-        except self.curses.error:
-            pass
+        self.terminal.update(self.drain(columns), overlay, (len(overlay) - 1, x), height)
 
     def execute(self, callback, plain=False):
         if plain or not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("TERM", "") in {"dumb", ""}:
             return callback(self)
-        import curses
-
-        def run(screen):
-            display = Display(screen, curses)
-            mask, _ = curses.mousemask(curses.BUTTON4_PRESSED | getattr(curses, "BUTTON5_PRESSED", 0)
-                                       | curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED
-                                       | curses.REPORT_MOUSE_POSITION)
-            curses.mouseinterval(0)
-            sgr_mouse = mask and curses.tigetstr("kmous") == b"\x1b[<"
-            if sgr_mouse:
-                sys.stdout.write("\x1b[?1002h")
-                sys.stdout.flush()
+        with NativeTerminal() as terminal:
+            display = Display(terminal)
             try:
                 return callback(display)
             finally:
-                if sgr_mouse:
-                    sys.stdout.write("\x1b[?1002l")
-                    sys.stdout.flush()
-                curses.mousemask(0)
-
-        return curses.wrapper(run)
+                display.finish_live()
+                height, width = terminal.size()
+                terminal.update(display.drain(width - 1), (), (0, 0), height)
