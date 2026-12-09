@@ -498,10 +498,11 @@ class StatusAndResume(unittest.TestCase):
 
 
 class LaunchSelection(unittest.TestCase):
-    def test_claude_auto_is_explicit_for_each_launch(self):
-        self.assertNotIn("--permission-mode", claude_flags(Path("/tmp/hook.sock"), "test"))
-        flags = claude_flags(Path("/tmp/hook.sock"), "test", auto=True)
+    def test_claude_defaults_to_native_auto(self):
+        socket = Path("/tmp/hook.sock")
+        flags = claude_flags(socket, "test")
         self.assertEqual(flags[flags.index("--permission-mode") + 1], "auto")
+        self.assertNotIn("--permission-mode", claude_flags(socket, "test", auto=False))
 
     def test_terminal_picker_only_adds_selected_providers(self):
         workspace = SimpleNamespace(data={"participants": {}}, resume=False, cwd=Path("/tmp"))

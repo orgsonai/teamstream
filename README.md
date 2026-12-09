@@ -31,7 +31,7 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project --share \
 
 `--notebook` を省くと、`$XDG_STATE_HOME/teamstream/`（未設定なら `~/.local/state/teamstream/`）の作業先ごとのフォルダに Markdown を保存します。ファイルのフルパスは起動時と `/status` で確認できます。保存先を指定する場合は新しいファイル名を使います。
 
-Claude Code の操作確認を減らすには、起動時に `--claude-auto` を付けます。Claude Code 自身の自動承認モードで許可できる操作はそのまま進み、確認が必要な操作は入力欄の上に表示されます。接続時に通知された権限モードは Claude の名前の横に表示します。この指定は起動中だけ有効です。`--resume` とも併用できます。
+Teamstream で起動する Claude Code は、既定で Claude Code 標準の自動承認モードを使います。通常起動、`--resume`、`/join` に適用されます。Claude Code が許可できる操作はそのまま進み、個別確認が必要な操作は入力欄の上に表示されます。接続時に通知された権限モードは Claude の名前の横に表示します。起動時に `--no-claude-auto` を付けると、その回は Claude Code 側の権限設定を使います。
 
 ## 途中から再開する
 

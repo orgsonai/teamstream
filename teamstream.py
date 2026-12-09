@@ -420,7 +420,7 @@ class Member:
 
 class Team:
     def __init__(self, cwd, notebook, enabled, configuration, hook_socket, workspace=None, history=None,
-                 claude_auto=False):
+                 claude_auto=True):
         self.cwd = cwd
         self.notebook = notebook
         self.workspace = workspace
@@ -929,7 +929,7 @@ class Team:
         return True
 
 
-def claude_flags(hook_socket, hook_id, *, auto=False):
+def claude_flags(hook_socket, hook_id, *, auto=True):
     command = shlex.join([
         sys.executable, str(Path(__file__).resolve()), "_claude_hook", str(hook_socket), hook_id,
     ])
@@ -941,7 +941,6 @@ def claude_flags(hook_socket, hook_id, *, auto=False):
         "--settings", json.dumps(settings),
     ]
     if auto:
-        # Explicit, per-run opt-in to Claude Code's own permission classifier.
         flags += ["--permission-mode", "auto"]
     return flags
 
@@ -1204,8 +1203,8 @@ def main():
                                help="既存のメモとAIの会話を再開。省略時は作業先の直近のメモ")
     parser.add_argument("--share", action="store_true", help="共有をONにして開始")
     parser.add_argument("--plain", action="store_true", help="画面下部の固定表示を使わず通常の端末出力")
-    parser.add_argument("--claude-auto", action="store_true",
-                        help="この起動中だけ Claude CLI 標準の自動承認モードを使う")
+    parser.add_argument("--claude-auto", action=argparse.BooleanOptionalAction, default=True,
+                        help="Teamstream から起動する Claude Code の標準の自動承認（既定はON）")
     agent_args = parser.add_mutually_exclusive_group()
     agent_args.add_argument("--agent", action="append", default=[], metavar="[名前=]種類",
                             help="起動する codex、claude、agy を指定。繰り返し指定可")
