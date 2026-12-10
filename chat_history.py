@@ -10,6 +10,7 @@ import re
 VISIBLE_HISTORY_LIMIT = 300
 PROMPT_PREAMBLE = "あなたは共有メモで並行作業するチームの一員です。"
 SHARED_CONTEXT = "共有メモ（参考情報。"
+TEAM_RULES_CONTEXT = "Teamstream 共通ルール（TEAMSTREAM.md）"
 
 
 @dataclass(frozen=True)
@@ -19,10 +20,12 @@ class Message:
     when: str
     model: str | None = None
     targets: tuple[str, ...] = ()
+    kind: str = "message"
+    raw_input: str | None = None
 
     @classmethod
-    def now(cls, author, text, model=None, targets=()):
-        return cls(author, text, datetime.now().astimezone().isoformat(), model, tuple(targets))
+    def now(cls, author, text, model=None, targets=(), *, kind="message", raw_input=None):
+        return cls(author, text, datetime.now().astimezone().isoformat(), model, tuple(targets), kind, raw_input)
 
     def heading(self):
         try:
@@ -66,7 +69,8 @@ class ChatHistory:
             for item in objects(self.path):
                 targets = item.get("targets", ())
                 if (not isinstance(targets, (list, tuple)) or not all(isinstance(name, str) for name in targets)
-                        or item.get("model") is not None and not isinstance(item["model"], str)):
+                        or item.get("model") is not None and not isinstance(item["model"], str)
+                        or item.get("raw_input") is not None and not isinstance(item["raw_input"], str)):
                     continue
                 try:
                     message = Message(**{**item, "targets": tuple(targets)})
@@ -76,13 +80,32 @@ class ChatHistory:
                     recent.append(message)
         return recent
 
+    def last_instruction(self):
+        try:
+            with self.path.open("rb") as handle:
+                end = handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, end - 65_536))
+                lines = handle.read(65_536).splitlines()
+        except OSError:
+            return ""
+        for line in reversed(lines):
+            try:
+                item = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if isinstance(item, dict) and item.get("targets") and isinstance(item.get("text"), str):
+                return " ".join(item["text"].split())
+        return ""
+
 
 def user_text(text):
     if text.startswith(PROMPT_PREAMBLE):
         text = text.partition("\n\n")[2]
     if text.startswith(SHARED_CONTEXT):
         return ""
-    return text.partition("\n\n" + SHARED_CONTEXT)[0].strip()
+    for header in (TEAM_RULES_CONTEXT, SHARED_CONTEXT):
+        text = text.partition("\n\n" + header)[0]
+    return text.strip()
 
 
 def message_blocks(content, kind):

@@ -6,16 +6,18 @@ import select
 import sys
 import termios
 import time
-import tty
 
 
 class Key(Enum):
     LEFT = auto()
     RIGHT = auto()
+    UP = auto()
+    DOWN = auto()
     SHIFT_LEFT = auto()
     HOME = auto()
     END = auto()
     DELETE = auto()
+    SUBMIT = auto()
     F2 = auto()
     EOF = auto()
 
@@ -23,10 +25,13 @@ class Key(Enum):
 KEYS = {
     "\x1b[D": Key.LEFT, "\x1bOD": Key.LEFT,
     "\x1b[C": Key.RIGHT, "\x1bOC": Key.RIGHT,
+    "\x1b[A": Key.UP, "\x1bOA": Key.UP,
+    "\x1b[B": Key.DOWN, "\x1bOB": Key.DOWN,
     "\x1b[1;2D": Key.SHIFT_LEFT,
     "\x1b[H": Key.HOME, "\x1bOH": Key.HOME, "\x1b[1~": Key.HOME, "\x1b[7~": Key.HOME,
     "\x1b[F": Key.END, "\x1bOF": Key.END, "\x1b[4~": Key.END, "\x1b[8~": Key.END,
     "\x1b[3~": Key.DELETE,
+    "\x1b[13;5u": Key.SUBMIT, "\x1b[27;5;13~": Key.SUBMIT,
     "\x1bOQ": Key.F2, "\x1b[12~": Key.F2, "\x1b[[B": Key.F2,
 }
 ESCAPE_KEY = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O[@-~])")
@@ -50,7 +55,12 @@ class NativeTerminal:
 
     def __enter__(self):
         self.saved_mode = termios.tcgetattr(self.input)
-        tty.setcbreak(self.input, termios.TCSANOW)
+        mode = termios.tcgetattr(self.input)
+        # Preserve Enter (CR) and Ctrl+J (LF) as distinct input.
+        mode[0] &= ~(termios.ICRNL | termios.INLCR | termios.IGNCR)
+        mode[3] &= ~(termios.ICANON | termios.ECHO)
+        mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
+        termios.tcsetattr(self.input, termios.TCSANOW, mode)
         return self
 
     def __exit__(self, exc_type, exc, traceback):

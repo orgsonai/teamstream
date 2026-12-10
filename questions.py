@@ -2,6 +2,53 @@ from dataclasses import dataclass
 import re
 
 
+QUESTION_MARKER = re.compile(r"^ {0,3}\[\[question:[ \t]*(.+?)\]\][ \t]*$")
+QUESTION_SECTION = re.compile(
+    r"^ {0,3}(?:#{1,6}[ \t]+)?(?:\*\*)?"
+    r"(?:決めてほしいこと|判断してほしいこと|確認したいこと|質問(?:事項)?|Questions)"
+    r"(?=$|[ \t:：()（）*])", re.IGNORECASE,
+)
+QUESTION_ITEM = re.compile(r"^ {0,3}(?:[0-9]{1,2}[.)]|[-+*])[ \t]+(\S.*)")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def text_questions(text):
+    markers, items = [], []
+    fence = ""
+    in_section = False
+    continuing = False
+    for line in text.splitlines():
+        marker = FENCE.match(line)
+        if marker:
+            delimiter, suffix = marker.groups()
+            if not fence:
+                fence = delimiter
+            elif delimiter.startswith(fence) and not suffix.strip():
+                fence = ""
+            in_section = continuing = False
+            continue
+        if fence:
+            continue
+        if question := QUESTION_MARKER.fullmatch(line):
+            markers.append(question[1].strip())
+        elif QUESTION_SECTION.match(line):
+            items.clear()
+            in_section = True
+            continuing = False
+        elif in_section:
+            if item := QUESTION_ITEM.match(line):
+                items.append(item[1].strip())
+                continuing = True
+            elif not line.strip():
+                continuing = False
+            elif continuing and not line.lstrip().startswith("#"):
+                items[-1] += " " + line.strip()
+            else:
+                in_section = False
+    questions = dict.fromkeys(question for question in (markers or items) if question)
+    return tuple(Question(str(i), question, ()) for i, question in enumerate(questions, 1))
+
+
 @dataclass(frozen=True)
 class Question:
     key: str

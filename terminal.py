@@ -7,12 +7,13 @@ import sys
 import unicodedata
 
 from native_terminal import NativeTerminal
+from questions import FENCE, QUESTION_MARKER
 
 
 TERMINAL_ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 VIEW_LABELS = {"chat": "会話", "all": "全体", "notes": "共有メモ", "history": "履歴"}
 MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(?=\S)")
-MARKDOWN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+INLINE = re.compile(r"\\[\\`*]|(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)|(?P<strong>(?<!\*)\*\*(?!\*))")
 
 
 def visible(text):
@@ -67,8 +68,47 @@ def wrap_model(text, width, color=0, model=None):
         offset += 1
 
 
+def strong_spans(text):
+    parts, spans = [], []
+    opening = None
+    start = length = 0
+    for token in INLINE.finditer(text):
+        if not token["strong"]:
+            continue
+        if opening is not None and not text[token.start() - 1].isspace():
+            before = text[start:opening - 2]
+            bold = text[opening:token.start()]
+            parts.extend((before, bold))
+            first = length + len(before)
+            length = first + len(bold)
+            spans.append((first, length))
+            start = token.end()
+            opening = None
+        elif opening is None and token.end() < len(text) and not text[token.end()].isspace():
+            opening = token.end()
+    return "".join((*parts, text[start:])), spans
+
+
+def bold_rows(text, columns, full_line=False):
+    for paragraph in visible(text).expandtabs(4).split("\n"):
+        plain, spans = strong_spans(paragraph)
+        offset = 0
+        for row in wrap(plain, columns):
+            if full_line:
+                yield "\x1b[1m" + row + "\x1b[0m"
+            else:
+                parts, last = [], 0
+                for start, end in spans:
+                    first, stop = max(0, start - offset), min(len(row), end - offset)
+                    if first < stop:
+                        parts.extend((row[last:first], "\x1b[1m", row[first:stop], "\x1b[22m"))
+                        last = stop
+                yield "".join((*parts, row[last:]))
+            offset += len(row)
+
+
 def response_line(text, fence):
-    marker = MARKDOWN_FENCE.match(text)
+    marker = FENCE.match(text)
     if marker:
         delimiter, suffix = marker.groups()
         if not fence:
@@ -76,7 +116,9 @@ def response_line(text, fence):
         elif delimiter.startswith(fence) and not suffix.strip():
             fence = ""
     title = MARKDOWN_HEADING.match(text) if not fence else None
-    return Line(text[title.end():] if title else text, style="1" if title else ""), fence
+    if not fence and (question := QUESTION_MARKER.fullmatch(text)):
+        return Line("質問 " + question[1], markdown=True), fence
+    return Line(text[title.end():] if title else text, style="1" if title else "", markdown=not fence), fence
 
 
 ANSI_COLORS = {1: 36, 2: 35, 3: 32, 4: 34}
@@ -88,15 +130,39 @@ class Line:
     color: int = 0
     model: str | None = None
     style: str = ""
+    markdown: bool = False
+    fill: bool = False
 
     def rows(self, columns):
+        if self.markdown:
+            yield from bold_rows(self.text, columns, self.style == "1")
+            return
         for line, span in wrap_model(self.text, columns, self.color, self.model):
             prefix = f"\x1b[{self.style}m" if self.style else ""
+            if self.fill:
+                line += " " * max(0, columns - text_width(line))
             if span:
                 first, last, color = span
                 line = (line[:first] + f"\x1b[{ANSI_COLORS[color]}m" + line[first:last]
                         + "\x1b[39m" + line[last:])
             yield prefix + line + ("\x1b[0m" if prefix else "")
+
+
+def editor_rows(text, cursor, columns, prompt, limit):
+    indent = " " * text_width(prompt)
+    width = max(1, columns - len(indent))
+    rows = []
+    row = column = offset = 0
+    for paragraph in text.split("\n"):
+        for segment in wrap(paragraph, width):
+            if offset <= cursor <= offset + len(segment):
+                row = len(rows)
+                column = min(columns, len(indent) + text_width(segment[:cursor - offset]))
+            rows.append((prompt if not rows else indent) + segment)
+            offset += len(segment)
+        offset += 1
+    start = min(max(0, row - limit + 1), max(0, len(rows) - limit))
+    return rows[start:start + limit], row - start, column
 
 
 @dataclass
@@ -110,6 +176,8 @@ class Entry:
     shown: int | None = None
 
     def header(self):
+        if self.kind in {"instruction", "answer"}:
+            return Line(self.heading, style="1;97;100", fill=True)
         return Line(self.heading, self.color, self.model, "1" if self.kind != "activity" else "")
 
     def lines(self, start=0):
@@ -122,6 +190,8 @@ class Entry:
             for paragraph in self.text[start:].rstrip("\n").split("\n"):
                 row, fence = response_line(paragraph, fence)
                 yield row
+        elif self.kind in {"instruction", "answer"}:
+            yield Line(self.text[start:], style="97;100", fill=True)
         else:
             yield Line(self.text[start:], 0 if self.heading else self.color, self.model)
         if self.heading and self.kind != "activity":
@@ -151,7 +221,7 @@ class Display:
 
     def shows(self, entry):
         if self.view == "history":
-            return entry.kind in {"instruction", "message", "note", "excerpt"}
+            return entry.kind in {"instruction", "answer", "message", "note", "excerpt"}
         return (self.view == "all" or entry.kind == "system"
                 or (self.view == "chat" and entry.kind not in {"activity", "excerpt"})
                 or (self.view == "notes" and entry.kind in {"note", "excerpt"})
@@ -249,20 +319,36 @@ class Display:
         self.pending.clear()
         return rows
 
-    def paint(self, status, input_text, cursor, approvals=(), question=()):
+    def reset_session(self):
+        self.finish_live()
+        self.entries.clear()
+        self.streaming.clear()
+        self.view = "chat"
+        self.footer_view = 0
+        self.last_status = None
+
+    def paint(self, status, input_text, cursor, approvals=(), question=(), menu=()):
         height, width = self.terminal.size()
         columns = width - 1
-        signature = (tuple(status), input_text, cursor, self.footer_view, height, width, approvals, question,
+        signature = (tuple(status), input_text, cursor, self.footer_view, height, width, approvals, question, menu,
                      self.partial, self.live is not None)
         if not self.pending and signature == self.last_status:
             return
         self.last_status = signature
 
-        # The last row always holds the editable prompt. Leave room for transcript above it.
-        available = max(0, height - 2)
+        prompt = "> "
+        if columns >= 8:
+            if menu:
+                prompt = "再開> "
+            elif question:
+                prompt = "回答> "
+        editor, row, column = editor_rows(input_text, cursor, columns, prompt, min(6, max(1, height // 3)))
+        available = max(0, height - len(editor) - 1)
         header, *members = status
-        pinned = list(islice((row for text in question or approvals for row in Line(text, style="1").rows(columns)),
-                             min(available, max(4, height // 2) if question else 4)))
+        pinned_lines = (Line(text, style="1" if i == 0 or not (question or menu) else "", markdown=bool(question))
+                        for i, text in enumerate(menu or question or approvals))
+        pinned = list(islice((line for text in pinned_lines for line in text.rows(columns)),
+                             min(available, max(4, height // 2) if question or menu else 4)))
         limit = min(available - len(pinned), max(1, height // 2))
         footer = list(islice(Line(header[0], style="7").rows(columns), min(2, limit)))
         if members:
@@ -280,15 +366,8 @@ class Display:
             room = min(4, available - len(pinned) - len(footer))
             if room:
                 preview = list(line.rows(columns))[-room:]
-        prompt = "回答> " if question and columns >= 8 else "> "
-        prompt_width = text_width(prompt)
-        first = cursor
-        while first and text_width(input_text[first - 1:cursor]) + prompt_width < columns:
-            first -= 1
-        input_line = next(wrap(input_text[first:], columns - prompt_width))
-        overlay = [*preview, *pinned, *footer, prompt + input_line]
-        x = min(columns, prompt_width + text_width(input_text[first:cursor]))
-        self.terminal.update(self.drain(columns), overlay, (len(overlay) - 1, x), height)
+        overlay = [*preview, *pinned, *footer, *editor]
+        self.terminal.update(self.drain(columns), overlay, (len(overlay) - len(editor) + row, column), height)
 
     def execute(self, callback, plain=False):
         if plain or not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("TERM", "") in {"dumb", ""}:

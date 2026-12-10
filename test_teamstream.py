@@ -10,10 +10,11 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from agents import Acp, Agy, Claude, Codex, ProtocolError
-from chat_history import ChatHistory, PROMPT_PREAMBLE, recover_messages
+from chat_history import ChatHistory, Message, PROMPT_PREAMBLE, TEAM_RULES_CONTEXT, recover_messages, user_text
+from console_input import InputRecall, MentionCompletion
 from quotas import agy_quota, claude_quota, codex_quota
-from questions import parse_questions
-from terminal import Display, Line, visible, wrap, wrap_model
+from questions import parse_questions, text_questions
+from terminal import Display, Line, editor_rows, visible, wrap, wrap_model
 from teamstream import NOTES_PER_TURN, Notebook, Team, claude_flags, model_overrides, participants
 from workspace import Workspace
 
@@ -141,6 +142,77 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.command("/answer 1 Python")
         respond.assert_not_called()
         self.assertFalse(self.team.questions)
+
+    async def test_secret_answers_stay_out_of_answer_history(self):
+        self.team.history = ChatHistory(self.path / "memo.md")
+        editor = self.team.members["editor"]
+        questions = parse_questions([
+            {"id": "ordinary", "question": "項目は？"},
+            {"id": "hidden", "question": "非表示の項目は？", "isSecret": True},
+        ], "id")
+        respond = Mock()
+        self.team.add_question(editor, questions, respond, "question")
+        self.team.answer_question(1, "表示してよい値", from_panel=True)
+        self.team.answer_question(1, "非表示の値", from_panel=True)
+        self.assertEqual(respond.call_args.args[0]["hidden"], ["非表示の値"])
+        self.assertNotIn("非表示の値", self.team.answer_history)
+        self.assertEqual(self.team.history.recent()[0].text, "表示してよい値")
+
+    async def test_project_rules_are_sent_to_all_providers_once_per_revision(self):
+        self.team.command("/rules init")
+        path = self.path / "TEAMSTREAM.md"
+        self.assertIn("完了条件", path.read_text(encoding="utf-8"))
+        path.write_text("担当範囲は設定のみ", encoding="utf-8")
+        self.team.command("/rules init")
+        self.team.toggle(False)
+        for member in self.team.members.values():
+            member.agent.prompt = AsyncMock()
+            await member.work("初回の依頼")
+            first = member.agent.prompt.call_args.args[0]
+            self.assertIn(f"{TEAM_RULES_CONTEXT}\n", first)
+            self.assertIn("担当範囲は設定のみ", first)
+            self.assertEqual(user_text(first), "初回の依頼")
+            await member.work("次の依頼")
+            self.assertEqual(member.agent.prompt.call_args.args[0], "次の依頼")
+        path.write_text("新しい共通ルール", encoding="utf-8")
+        member = self.team.members["design"]
+        await member.work("続けてください")
+        self.assertIn("新しい共通ルール", member.agent.prompt.call_args.args[0])
+
+    async def test_public_questions_survive_turn_completion_and_only_the_author_gets_the_answers(self):
+        editor = self.team.members["editor"]
+        public = ("決めてほしいこと（推奨は太字）\n\n"
+                  "1. **CPU:** **x86_64** か aarch64 か。\n"
+                  "2. **命令変換:** 初期は対象外にするか。\n\n次に進めます。")
+
+        async def prompt(_):
+            editor.emit("text", ("reply", public))
+
+        editor.agent.prompt = prompt
+        await editor.work("確認してください")
+        self.assertIn("Shift+左", self.team.question_banner()[0])
+        self.team.answer_question(1, "x86_64\nまず手元で確認")
+        self.assertTrue(editor.prompts.empty())
+        self.assertIn("命令変換", self.team.question_lines(1)[1])
+        self.team.answer_question(1, "対象外")
+        self.assertFalse(self.team.questions)
+        follow_up = editor.prompts.get_nowait()
+        self.assertIn("回答 x86_64\nまず手元で確認", follow_up)
+        self.assertIn("回答 対象外", follow_up)
+        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+
+    async def test_resume_restores_only_unanswered_text_questions(self):
+        self.team.history = ChatHistory(self.path / "memo.md")
+        self.book.recent = []
+        self.team.history.append([
+            Message.now("editor", "[[question: 通常の質問]]"),
+            Message.now("利用者", "回答しました", targets=["editor"]),
+            Message.now("design", "## 質問\n1. **次に調べる範囲は？**"),
+        ])
+        self.team.restore_history()
+        request, = self.team.questions.values()
+        self.assertEqual(request.member.name, "design")
+        self.assertEqual(request.current().text, "**次に調べる範囲は？**")
 
     async def test_context_uses_current_window_and_not_cumulative_totals(self):
         editor, review, design, _ = self.team.members.values()
@@ -469,6 +541,21 @@ class StatusAndResume(unittest.TestCase):
         row, = Line("[claude · sonnet] 文章", 2, "sonnet", "1").rows(50)
         self.assertEqual(row, "\x1b[1m[claude · \x1b[35msonnet\x1b[39m] 文章\x1b[0m")
 
+    def test_markdown_bold_wraps_and_ignores_inline_code(self):
+        rows = list(Line("**x86_64** `**文字**` と **推奨です**", markdown=True).rows(8))
+        self.assertTrue(rows[0].startswith("\x1b[1mx86_64\x1b[22m"))
+        self.assertEqual("".join(visible(line) for line in rows), "x86_64 `**文字**` と 推奨です")
+        self.assertEqual(sum(line.count("\x1b[1m") for line in rows), 3)
+
+    def test_editor_wraps_and_positions_the_cursor_in_a_multiline_draft(self):
+        rows, row, col = editor_rows("最初\n次の行", 4, 12, "> ", 3)
+        self.assertEqual(rows, ["> 最初", "  次の行"])
+        self.assertEqual((row, col), (1, 4))
+
+    def test_question_markers_and_headings_inside_fences_are_ignored(self):
+        questions = text_questions("~~~\n[[question: 記入例]]\n## 質問\n1. 記入例\n~~~\n[[question: 実際の質問]]")
+        self.assertEqual([question.text for question in questions], ["実際の質問"])
+
     def test_approval_actions_stay_below_scrolling_output(self):
         terminal = Mock()
         terminal.size.return_value = (16, 42)
@@ -526,6 +613,29 @@ class LaunchSelection(unittest.TestCase):
         flags = claude_flags(socket, "test")
         self.assertEqual(flags[flags.index("--permission-mode") + 1], "auto")
         self.assertNotIn("--permission-mode", claude_flags(socket, "test", auto=False))
+
+    def test_mention_cycles_and_history_restores_the_draft(self):
+        completion = MentionCompletion()
+        names = ["review", "research", "claude"]
+        text, cursor = completion.complete("@re", 3, names)
+        self.assertEqual((text, cursor), ("@review ", 8))
+        self.assertEqual(completion.complete(text, cursor, names), ("@research ", 10))
+        recall = InputRecall()
+        history = ["前回", "今回\n二行目"]
+        self.assertEqual(recall.move(history, -1, "下書き", 2), (history[-1], len(history[-1])))
+        self.assertEqual(recall.move(history, 1, history[-1], 1), ("下書き", 2))
+
+    def test_resume_list_keeps_custom_notebook_paths(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder, patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+            cwd = Path(folder)
+            paths = [cwd / "custom.md", cwd / "other.md"]
+            for path in paths:
+                workspace = Workspace(cwd, notebook=path)
+                path.touch()
+                workspace.begin([("claude", Claude, ["claude"])], False)
+            self.assertEqual(set(workspace.resume_notebooks()), set(paths))
+            workspace.latest.unlink()
+            self.assertIn(Workspace(cwd, resume=None).notebook, paths)
 
     def test_terminal_picker_only_adds_selected_providers(self):
         workspace = SimpleNamespace(data={"participants": {}}, resume=False, cwd=Path("/tmp"))
