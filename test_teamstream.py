@@ -42,16 +42,134 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         with suppress(asyncio.CancelledError):
             await pump
 
-    async def test_plain_input_requests_work_and_note_does_not_start_a_turn(self):
+    async def test_plain_input_with_one_ai_requests_work_and_note_does_not_start_a_turn(self):
+        editor = self.team.members["editor"]
+        self.team.members = {editor.name: editor}
         instruction = "プロジェクトの確認お願いします"
         self.team.command(instruction)
-        for member in self.team.members.values():
-            self.assertEqual(member.prompts.get_nowait(), instruction)
+        self.assertEqual(editor.prompts.get_nowait(), instruction)
         self.book.record.assert_not_called()
 
         self.team.command("/note 確認範囲は設定だけ")
         self.assertEqual(self.book.record.call_args.args[0].text, "確認範囲は設定だけ")
-        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+        self.assertTrue(editor.prompts.empty())
+
+    def connect(self, name, prompt, *, close=None):
+        member = self.team.members[name]
+        member.agent.open = AsyncMock()
+        member.agent.close = AsyncMock(side_effect=close)
+        member.agent.prompt = AsyncMock(side_effect=prompt)
+        self.team.start_member(member)
+        self.addAsyncCleanup(self.team.close)
+        return member
+
+    async def test_teamwork_passes_plan_to_reviewers_and_both_opinions_to_the_owner(self):
+        calls = []
+        self.team.enabled = False
+        self.team.members.pop("extra")
+
+        def reply_as(name, *replies):
+            answers = iter(replies)
+
+            async def prompt(text):
+                calls.append((name, text))
+                self.team.members[name].emit("final_text", ("reply", next(answers)))
+
+            return prompt
+
+        self.connect("design", reply_as("design", "互換レイヤーを使う計画", "レビューを反映して完了"))
+        self.connect("editor", reply_as("editor", "旧設定の読み込みを確認"))
+        self.connect("review", reply_as("review", "新しい設定の手順を更新"))
+
+        self.team.command("/team @design 設定を変更してください")
+        await asyncio.wait_for(self.team.teamwork_task, 1)
+
+        self.assertEqual([name for name, _ in calls], ["design", "editor", "review", "design"])
+        for _, prompt in calls[1:3]:
+            self.assertIn("担当 @design の計画\n互換レイヤーを使う計画", prompt)
+            self.assertIn("読み取りのみ", prompt)
+        self.assertIn("@editor のレビュー\n旧設定の読み込みを確認", calls[-1][1])
+        self.assertIn("@review のレビュー\n新しい設定の手順を更新", calls[-1][1])
+        self.assertIn("設定を変更してください", calls[-1][1])
+        self.assertIsNone(self.team.teamwork_task)
+
+    async def test_teamwork_waits_for_a_text_question_and_continues_with_the_answer(self):
+        self.team.enabled = False
+        self.team.members = {name: self.team.members[name] for name in ("editor", "design")}
+        question_shown = asyncio.Event()
+        calls = []
+
+        async def edit(prompt):
+            calls.append(prompt)
+            text = ["[[question: 旧設定を残しますか？]]", "旧設定を残す計画", "完了しました"][len(calls) - 1]
+            editor.emit("final_text", ("reply", text))
+            question_shown.set()
+
+        async def review(prompt):
+            design.emit("final_text", ("reply", "旧形式の読込を確認してください"))
+
+        editor = self.connect("editor", edit)
+        design = self.connect("design", review)
+        self.team.command("設定の変更をお願いします")
+        task = self.team.teamwork_task
+        await asyncio.wait_for(question_shown.wait(), 1)
+        self.assertEqual(len(self.team.questions), 1)
+        design.agent.prompt.assert_not_called()
+        self.team.command("/decide 既存ユーザーの移行は行わない")
+        self.team.command("/answer 1 残してください")
+        await asyncio.wait_for(task, 1)
+
+        self.assertIn("回答 残してください", calls[1])
+        self.assertIn("既存ユーザーの移行は行わない", calls[1])
+        self.assertIn("旧設定を残す計画", design.agent.prompt.call_args.args[0])
+        self.assertIn("旧形式の読込を確認してください", calls[-1])
+
+    async def test_teamwork_does_not_implement_when_reviews_fail(self):
+        self.team.members = {name: self.team.members[name] for name in ("editor", "design")}
+
+        async def plan(_):
+            editor.emit("final_text", ("reply", "設定を維持する計画"))
+
+        async def review(_):
+            raise ProtocolError("レビューを続けられません")
+
+        editor = self.connect("editor", plan)
+        self.connect("design", review)
+        self.team.command("/all 変更を相談してください")
+        await asyncio.wait_for(self.team.teamwork_task, 1)
+        editor.agent.prompt.assert_awaited_once()
+
+    async def test_direct_work_waits_until_a_kicked_agent_finishes_closing(self):
+        entered = asyncio.Event()
+        closing = asyncio.Event()
+        closed = asyncio.Event()
+        next_started = asyncio.Event()
+
+        async def first(_):
+            entered.set()
+            await asyncio.Future()
+
+        async def close():
+            closing.set()
+            await closed.wait()
+
+        async def second(_):
+            next_started.set()
+
+        self.connect("editor", first, close=close)
+        self.connect("design", second)
+        try:
+            self.team.command("@editor 一つ目の変更")
+            await asyncio.wait_for(entered.wait(), 1)
+            self.team.command("@design 二つ目の変更")
+            await asyncio.sleep(0)
+            self.assertIn("作業順待ち", self.team.members["design"].status())
+            self.team.kick("editor")
+            await asyncio.wait_for(closing.wait(), 1)
+            self.assertFalse(next_started.is_set())
+        finally:
+            closed.set()
+        await asyncio.wait_for(next_started.wait(), 1)
 
     async def test_finished_public_text_and_instruction_are_saved_outside_the_notebook(self):
         history = ChatHistory(self.path / "memo.md")
@@ -165,7 +283,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         second.assert_called_once_with({"lang": ["Rust"]})
         self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
         overlays = [tuple(map(visible, call.args[1])) for call in terminal.update.call_args_list]
-        self.assertTrue(any("全員への依頼は /all" in "".join(panel) for panel in overlays))
+        self.assertTrue(any("チームへの依頼は /all" in "".join(panel) for panel in overlays))
         self.assertTrue(any("質問 #2 · design（1/1）" in panel and "回答> " in panel for panel in overlays))
         self.assertEqual(overlays[-1][-1], "依頼> 下書き")
         transcript = [visible(row) for call in terminal.update.call_args_list for row in call.args[0]]
