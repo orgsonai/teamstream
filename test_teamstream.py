@@ -9,13 +9,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from agents import Acp, Agy, Claude, Codex, ProtocolError
+from agents import Acp, Agy, Claude, Codex, ProtocolError, TurnInterrupted
 from chat_history import ChatHistory, Message, PROMPT_PREAMBLE, TEAM_RULES_CONTEXT, recover_messages, user_text
 from console_input import InputRecall, MentionCompletion
 from quotas import agy_quota, claude_quota, codex_quota
 from questions import parse_questions, text_questions
 from terminal import Display, Line, editor_rows, visible, wrap, wrap_model
-from teamstream import NOTES_PER_TURN, Notebook, Team, claude_flags, model_overrides, participants
+from teamstream import COMPACT, NOTES_PER_TURN, Notebook, Team, claude_flags, model_overrides, participants
 from workspace import Workspace
 
 
@@ -237,6 +237,99 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             "sonnet": {"contextWindow": 200000, "inputTokens": 999999},
         }})
         self.assertIn("Ctx 7.4k/200k", design.status("|"))
+
+    async def test_stop_and_compact_target_a_single_member(self):
+        editor = self.team.members["editor"]
+        design = self.team.members["design"]
+        editor.ready = editor.active = True
+        design.ready = design.active = True
+        editor.agent.interrupt = AsyncMock(return_value=True)
+        design.agent.interrupt = AsyncMock(return_value=True)
+        self.team.command("/stop @editor")
+        await editor.stop_task
+        editor.agent.interrupt.assert_awaited_once()
+        design.agent.interrupt.assert_not_called()
+        self.assertIn("中断処理中", editor.status())
+        self.assertIn("作業中", design.status())
+        editor.finish_work()
+
+        self.team.command("/compact @editor")
+        self.assertIs(editor.prompts.get_nowait(), COMPACT)
+        editor.agent.compact = AsyncMock()
+        self.team.command("/decide 旧形式も維持する")
+        await editor.compact()
+        self.assertTrue(editor.reapply_context)
+        editor.agent.prompt = AsyncMock()
+        await editor.work("続けてください")
+        self.assertIn("旧形式も維持する", editor.agent.prompt.call_args.args[0])
+        self.assertFalse(editor.reapply_context)
+
+    async def test_review_sends_instructions_to_the_selected_ai(self):
+        editor = self.team.members["editor"]
+        self.team.command("/review @editor 互換性")
+        self.assertIn("追加の観点 互換性", editor.prompts.get_nowait())
+        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+
+    async def test_claude_interrupt_and_compact_use_distinct_protocol_messages(self):
+        agent = self.team.members["design"].agent
+
+        def write(message):
+            if message["type"] == "control_request":
+                self.assertEqual(message["request"]["subtype"], "interrupt")
+                agent.receive({"type": "control_response", "response": {
+                    "subtype": "success", "request_id": message["request_id"], "response": {},
+                }})
+                agent.receive({"type": "result", "subtype": "success"})
+            elif message["message"]["content"].startswith("/compact "):
+                agent.receive({"type": "system", "subtype": "compact_boundary"})
+                agent.receive({"type": "result", "subtype": "success"})
+
+        agent.write = Mock(side_effect=write)
+        task = asyncio.create_task(agent.prompt("通常の依頼"))
+        await asyncio.sleep(0)
+        self.assertTrue(await agent.interrupt())
+        with self.assertRaises(TurnInterrupted):
+            await task
+        await agent.compact()
+        self.assertTrue(agent.compacted)
+
+    async def test_acp_stop_cancels_permissions_and_compacts_only_when_advertised(self):
+        member = self.team.members["extra"]
+        agent = member.agent
+        agent.session = "acp"
+        agent.write = Mock()
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def send(method, params, timeout=None):
+            self.assertEqual(method, "session/prompt")
+            started.set()
+            if params["prompt"][0]["text"] == "/compact":
+                return {"stopReason": "end_turn"}
+            await cancelled.wait()
+            return {"stopReason": "cancelled"}
+
+        agent.request = AsyncMock(side_effect=send)
+        with self.assertRaisesRegex(ProtocolError, "公開"):
+            await agent.compact()
+        task = asyncio.create_task(agent.prompt("通常の依頼"))
+        await started.wait()
+        agent.server_request({"id": "permission", "method": "session/request_permission", "params": {
+            "options": [], "toolCall": {"title": "操作"},
+        }})
+        self.assertTrue(self.team.approvals)
+        self.assertTrue(await agent.interrupt())
+        self.assertEqual(agent.write.call_args_list[0].args[0]["method"], "session/cancel")
+        self.assertEqual(agent.write.call_args_list[1].args[0]["result"], {"outcome": {"outcome": "cancelled"}})
+        self.assertFalse(self.team.approvals)
+        cancelled.set()
+        with self.assertRaises(TurnInterrupted):
+            await task
+        agent.notification("session/update", {"sessionId": "acp", "update": {
+            "sessionUpdate": "available_commands_update", "availableCommands": [{"name": "compact"}],
+        }})
+        await agent.compact()
+        self.assertEqual(agent.request.call_args.args[1]["prompt"][0]["text"], "/compact")
 
     async def test_streamed_note_arrives_before_the_sending_turn_finishes(self):
         editor, review, design, extra = self.team.members.values()
@@ -636,6 +729,16 @@ class LaunchSelection(unittest.TestCase):
             self.assertEqual(set(workspace.resume_notebooks()), set(paths))
             workspace.latest.unlink()
             self.assertIn(Workspace(cwd, resume=None).notebook, paths)
+
+    def test_rename_survives_resume(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder, patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+            cwd = Path(folder)
+            workspace = Workspace(cwd)
+            workspace.begin([], False)
+            workspace.notebook.touch()
+            workspace.rename("作業計画の見直し")
+            self.assertEqual(Workspace.title_for(workspace.notebook), "作業計画の見直し")
+            self.assertEqual(Workspace(cwd, resume=None).data["title"], "作業計画の見直し")
 
     def test_terminal_picker_only_adds_selected_providers(self):
         workspace = SimpleNamespace(data={"participants": {}}, resume=False, cwd=Path("/tmp"))

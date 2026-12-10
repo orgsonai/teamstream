@@ -18,12 +18,13 @@ import sys
 import tempfile
 import threading
 
-from agents import Acp, Agy, Claude, Codex, ProtocolError
+from agents import Acp, Agy, Claude, Codex, ProtocolError, TurnInterrupted
 from chat_history import (
     ChatHistory, Message, PROMPT_PREAMBLE, SHARED_CONTEXT, TEAM_RULES_CONTEXT, VISIBLE_HISTORY_LIMIT,
     recover_messages,
 )
 from console_input import InputRecall, MentionCompletion
+from git_changes import working_diff
 from native_terminal import Key
 from quotas import agy_groups, agy_quota
 from questions import Question, text_questions
@@ -42,6 +43,7 @@ COLORS = {"codex": 1, "claude": 2, "agy": 3, "acp": 4}
 ADAPTERS = {"codex": (Codex, ["codex", "app-server"]), "claude": (Claude, ["claude"]),
             "agy": (Agy, ["agy", "acp"])}
 WORK_FRAMES = "|/-\\"
+COMPACT = object()
 OUTPUT = Display()
 RULES = f"""{PROMPT_PREAMBLE}
 他の担当に影響する発見・仮説・判断待ちが出たら、作業中に公開テキストで [[memo: 要点と根拠の参照先]] を1行出してください。特定の担当宛ては [[memo @名前: 要点]] です。
@@ -62,6 +64,11 @@ HELP = """Teamstream 共有メモ
   /view notes | 名前               共有メモ、指定AIの作業ログを表示する
   /history                         保存した指示・公開応答・共有メモを表示する
   左（未入力） / /resume             再開する会話を選ぶ
+  /rename 会話名                   再開一覧に表示する名前を付ける
+  /stop @名前                       指定したAIの実行中の作業を中断する
+  /compact @名前                    指定したAIの会話を圧縮する
+  /diff [パス]                     作業先のGit差分と未追跡ファイルを表示する
+  /review @名前 [観点]              指定したAIに変更のレビューを依頼する
   /status                          作業中のAIと保留を表示する
   /approvals                       承認待ちの操作内容を表示する
   Shift+左 / /questions            AIからの質問に回答する
@@ -199,14 +206,20 @@ class Member:
         self.sent_rules = ""
         self.turn_questions = ()
         self.native_question = False
+        self.reapply_context = False
         if team.workspace:
             saved = team.workspace.data["participants"].get(name, {})
             self.agent.previous_session = saved.get("session")
             self.agent.requested_model = saved.get("requested_model")
             self.model = self.agent.requested_model or saved.get("model")
+            self.reapply_context = saved.get("compact_context") == "yes"
         self.ready = False
         self.turn = 0
         self.active = False
+        self.compacting = False
+        self.interrupt_requested = False
+        self.work_token = None
+        self.stop_task = None
         self.steer_task = None
         self.inbox = deque()
         self.used = 0
@@ -216,6 +229,7 @@ class Member:
         self.steer_idle = asyncio.Event()
         self.steer_idle.set()
         self.steer_blocked = False
+        self.steer_interrupted = False
         self.dropped = 0
 
     async def run(self):
@@ -227,13 +241,19 @@ class Member:
             while not self.agent.closed:
                 prompt = await self.prompts.get()
                 await self.steer_idle.wait()
-                await self.work(prompt)
+                if prompt is COMPACT:
+                    await self.compact()
+                else:
+                    await self.work(prompt)
         except (OSError, TimeoutError, ProtocolError, KeyError, TypeError, ValueError) as error:
             self.say(f"接続できません: {error or '応答なし'}", "system")
         finally:
             self.ready = False
             self.agent.closed = True
             self.team.quota_changed.set()
+            if self.stop_task is not None:
+                self.stop_task.cancel()
+                await asyncio.gather(self.stop_task, return_exceptions=True)
             await self.agent.close()
 
     async def work(self, prompt):
@@ -242,20 +262,25 @@ class Member:
         self.turn += 1
         self.used = 0
         self.active = True
+        self.work_token = object()
         self.steer_blocked = False
+        self.steer_interrupted = False
         self.posted = False
         self.digest = ""
         self.digest_key = None
         self.streamed.clear()
         self.turn_questions = ()
         self.native_question = False
-        parts = [prompt, context(self.take())]
+        notes = self.take()
+        if self.reapply_context and self.team.enabled:
+            notes = list(dict.fromkeys([*self.team.compaction_notes(self.name), *notes]))
+        parts = [prompt, context(notes)]
         rules = self.team.project_rules()
-        if rules is not None and rules != self.sent_rules:
+        if rules is not None and (rules != self.sent_rules or self.reapply_context and rules):
             update = rules or "共通ルールファイルは空、または削除されました。従来の共通ルールの適用を終了します。"
             parts.insert(1, f"{TEAM_RULES_CONTEXT}\n"
                          f"利用者の最新の指示と作業先の既存ルールに従って適用してください。\n{update}")
-        if self.turn == 1:
+        if self.turn == 1 or self.reapply_context:
             names = "、".join(name for name in self.team.members if name != self.name)
             guidance = f"{RULES}\nあなたの名前は {self.name}。他の参加者は {names}。"
             if self.agent.provider == "claude":
@@ -266,8 +291,14 @@ class Member:
             await self.agent.prompt("\n\n".join(part for part in parts if part))
             if rules is not None:
                 self.sent_rules = rules
+            if self.reapply_context:
+                self.reapply_context = False
+                if self.team.workspace:
+                    self.remember("compact_context", "no")
             # agy may acknowledge the original request before the steered reply streams.
             await self.steer_idle.wait()
+            if self.steer_interrupted:
+                raise TurnInterrupted()
             self.boundary()
             if self.turn_questions and not self.native_question:
                 self.team.add_text_questions(self, self.turn_questions)
@@ -278,13 +309,64 @@ class Member:
                     self.team.publish(self.name, "応答抜粋", None,
                                       text + ("…" if len(excerpt) > 216 else ""))
             self.say("作業終了")
+        except TurnInterrupted:
+            self.say("作業を中断しました", "system")
         except (OSError, TimeoutError, ProtocolError) as error:
             self.say(f"作業を終了しました: {error or '応答なし'}", "system")
         finally:
-            self.active = False
-            self.boundary()
-            OUTPUT.boundary(self.name)
-            self.team.remove_interactions(self, keep_text=True)
+            self.finish_work()
+
+    async def compact(self):
+        self.active = self.compacting = True
+        self.work_token = object()
+        self.streamed.clear()
+        prior_usage, self.context_used = self.context_used, None
+        compacted = False
+        self.say("会話を圧縮しています", "system")
+        try:
+            await self.agent.compact()
+            compacted = True
+            self.reapply_context = True
+            if self.team.workspace:
+                self.remember("compact_context", "yes")
+            self.say("会話を圧縮しました", "system")
+        except TurnInterrupted:
+            self.say("会話の圧縮を中断しました", "system")
+        except (OSError, TimeoutError, ProtocolError) as error:
+            self.say(f"圧縮できませんでした: {error or '応答なし'}", "system")
+        finally:
+            if not compacted and self.context_used is None:
+                self.context_used = prior_usage
+            self.finish_work()
+
+    def finish_work(self):
+        self.active = self.compacting = self.interrupt_requested = False
+        self.work_token = None
+        self.boundary()
+        OUTPUT.boundary(self.name)
+        self.team.remove_interactions(self, keep_text=True)
+
+    def request_stop(self):
+        if not self.active:
+            raise ValueError("実行中の作業はありません")
+        if self.interrupt_requested:
+            raise ValueError("すでに中断を依頼しています")
+        self.interrupt_requested = True
+        self.stop_task = asyncio.create_task(self.interrupt(self.work_token))
+
+    async def interrupt(self, token):
+        if self.work_token is not token:
+            return
+        try:
+            if await self.agent.interrupt():
+                if self.work_token is token:
+                    self.say("中断を依頼しました", "system")
+                return
+            self.say("対象の作業はすでに終了しています", "system")
+        except (OSError, TimeoutError, ProtocolError) as error:
+            self.say(f"中断を依頼できませんでした: {error or '応答なし'}", "system")
+        if self.work_token is token:
+            self.interrupt_requested = False
 
     def enqueue_prompt(self, text):
         if self.agent.closed:
@@ -309,13 +391,17 @@ class Member:
                                if request.member is self), None)
         if not self.ready:
             state = "終了" if self.agent.closed else "接続中"
+        elif self.interrupt_requested:
+            state = "中断処理中"
+        elif self.compacting:
+            state = "圧縮中"
         elif first_question is not None:
             state = f"回答待ち #{first_question}"
         elif first_request is not None:
             state = f"承認待ち #{first_request}"
         else:
             state = "作業中" if self.active else "待機"
-        marker = f"{frame if state == '作業中' else ' '} " if frame else ""
+        marker = f"{frame if state in {'作業中', '圧縮中', '中断処理中'} else ' '} " if frame else ""
         limits = "  ".join(
             f"{window} {self.quota[window]:.0f}%" if window in self.quota else f"{window} —"
             for window in ("5h", "週")
@@ -338,7 +424,7 @@ class Member:
         self.inbox.append(note)
 
     def take(self):
-        if not self.active or not self.team.enabled:
+        if not self.active or self.compacting or self.interrupt_requested or not self.team.enabled:
             return []
         decisions = [note for note in self.inbox if note.kind == "判断"][:NOTES_PER_BATCH]
         count = min(NOTES_PER_BATCH - len(decisions), NOTES_PER_TURN - self.used)
@@ -356,7 +442,7 @@ class Member:
                     self.inbox.extendleft(reversed(notes))
                 return
             await self.agent.steer(context(notes))
-        except (OSError, TimeoutError, ProtocolError) as error:
+        except (OSError, TimeoutError, ProtocolError, TurnInterrupted) as error:
             if self.team.generation == generation and not isinstance(error, TimeoutError):
                 if self.turn == turn:
                     self.used -= sum(note.kind != "判断" for note in notes)
@@ -365,7 +451,11 @@ class Member:
                 while len(self.inbox) > MAX_INBOX:
                     self.inbox.pop()
                     self.dropped += 1
-            self.say(f"メモの途中配信: {error or '到達確認がタイムアウト'}")
+            if isinstance(error, TurnInterrupted):
+                if self.turn == turn:
+                    self.steer_interrupted = True
+            else:
+                self.say(f"メモの途中配信: {error or '到達確認がタイムアウト'}")
         finally:
             self.steer_idle.set()
 
@@ -441,11 +531,12 @@ class Member:
         OUTPUT.delta(self.name, ("text", key), f"{self.label()} 返信", chunk, self.color, self.model,
                      kind="message")
         pending = self.fragments.get(key, "") + chunk
-        for marker in MARKER.finditer(pending):
-            target, body = marker.groups()
-            if self.team.publish(self.name, "AIメモ", target, body):
-                self.posted = True
-        pending = MARKER.sub("", pending)
+        if not self.compacting:
+            for marker in MARKER.finditer(pending):
+                target, body = marker.groups()
+                if self.team.publish(self.name, "AIメモ", target, body):
+                    self.posted = True
+            pending = MARKER.sub("", pending)
         complete, newline, tail = pending.rpartition("\n")
         if newline and complete.strip() and not OUTPUT.interactive:
             self.say(complete)
@@ -493,6 +584,7 @@ class Team:
         self.answer_history = deque(maxlen=VISIBLE_HISTORY_LIMIT)
         self.members = {}
         self.member_tasks = {}
+        self.command_tasks = set()
         self.stopping = set()
         self.quota_changed = asyncio.Event()
         for name, adapter, command in configuration:
@@ -544,7 +636,10 @@ class Team:
         running = self.member_tasks.copy()
         for name in running:
             self.stop_member(name)
-        await asyncio.gather(*running.values(), return_exceptions=True)
+        commands = tuple(self.command_tasks)
+        for task in commands:
+            task.cancel()
+        await asyncio.gather(*running.values(), *commands, return_exceptions=True)
 
     def join(self, name, adapter, command, model=None):
         if not re.fullmatch(NAME, name):
@@ -652,9 +747,17 @@ class Team:
 
     def status_lines(self, frame=None):
         share = "ON" if self.enabled else "OFF"
-        header = f"{self.cwd.name or '/'} · 共有 {share} · {OUTPUT.view_label}  {self.cwd}"
+        title = self.workspace.data.get("title") if self.workspace else None
+        label = f" · {title}" if isinstance(title, str) and title.isprintable() else ""
+        header = f"{self.cwd.name or '/'}{label} · 共有 {share} · {OUTPUT.view_label}  {self.cwd}"
         return [(header, 0, None),
                 *((member.status(frame), member.color, member.model) for member in self.members.values())]
+
+    def compaction_notes(self, name):
+        visible_notes = [note for note in self.recent_notes if note.target in (None, name)]
+        decisions = [note for note in visible_notes if note.kind == "判断"][-4:]
+        handoffs = [note for note in visible_notes if note.kind in {"AIメモ", "メモ"}][-2:]
+        return decisions + handoffs
 
     def replay(self, lines):
         for line in lines:
@@ -989,6 +1092,42 @@ class Team:
         except (OSError, ValueError) as error:
             show(str(error))
 
+    def member_command(self, command, text):
+        name, focus = (text.split(maxsplit=1) + ["", ""])[:2]
+        member = self.members.get(name.removeprefix("@"))
+        if member is None:
+            show(f"{command} @名前 で参加中のAIを指定してください")
+            return
+        if focus and command != "/review":
+            show(f"{command} @名前")
+            return
+        try:
+            if command == "/stop":
+                member.request_stop()
+            elif command == "/compact":
+                if member.compacting:
+                    raise ValueError("すでに会話を圧縮しています")
+                member.enqueue_prompt(COMPACT)
+                member.say("圧縮を予約しました", "system")
+            else:
+                instruction = (
+                    "現在の作業ディレクトリの Git 未コミット変更をレビューしてください。"
+                    "対象範囲は作業ディレクトリ以下です。ステージ済みと未ステージの差分を読み、"
+                    "未追跡ファイルのうち変更に関係するものも確認してください。"
+                    "ファイルには変更を加えず、重要な問題からファイル名・行番号、影響、根拠を示してください。"
+                )
+                if focus:
+                    instruction += f"\n\n追加の観点 {focus}"
+                self.submit([member], instruction, raw_input=f"{command} {text}")
+        except ValueError as error:
+            member.say(str(error), "system")
+
+    async def show_diff(self, path):
+        try:
+            show(await working_diff(self.cwd, path))
+        except (OSError, TimeoutError, ValueError) as error:
+            show(f"差分を表示できませんでした: {error or 'Git から応答がありません'}")
+
     def command(self, line):
         line = line.strip()
         command, text = (line.split(maxsplit=1) + ["", ""])[:2]
@@ -1036,6 +1175,27 @@ class Team:
                     show(str(error))
             case "/history":
                 self.view_history()
+            case "/rename":
+                try:
+                    if self.workspace is None:
+                        raise ValueError("保存先のある会話で名前を設定できます")
+                    self.workspace.rename(text)
+                    show(f"会話名を変更しました   {text}")
+                except (OSError, ValueError) as error:
+                    show(str(error))
+            case "/stop" | "/compact" | "/review":
+                self.member_command(command, text)
+            case "/diff":
+                try:
+                    paths = shlex.split(text)
+                    if len(paths) > 1 or paths and not paths[0]:
+                        raise ValueError("/diff [パス] の形で指定してください")
+                except ValueError as error:
+                    show(str(error))
+                else:
+                    task = asyncio.create_task(self.show_diff(paths[0] if paths else "."))
+                    self.command_tasks.add(task)
+                    task.add_done_callback(self.command_tasks.discard)
             case "/resume":
                 show("会話一覧は端末画面で開けます。起動時の --resume でも再開できます")
             case "/view" if text in {"chat", "all", "notes"} or text in self.members:
@@ -1130,9 +1290,9 @@ def resume_panel(choices, selected, size, current, busy):
     if busy and choices[selected][0] != current:
         panel.append("切り替えると現在の作業を停止します")
     for index in range(start, min(len(choices), start + count)):
-        path, summary = choices[index]
+        path, title, summary = choices[index]
         marker = "> " if index == selected else "  "
-        label = path.name.removesuffix(".md")
+        label = title or path.name.removesuffix(".md")
         if path == current:
             label += "（現在）"
         panel.append(marker + next(wrap(f"{label}  {summary}".rstrip(), max(1, width - 3))))
@@ -1182,7 +1342,7 @@ async def screen_console(team, args):
                 case "\x1b":
                     choices = []
                 case "\r" | Key.SUBMIT:
-                    path, _ = choices[selected]
+                    path, _, _ = choices[selected]
                     choices = []
                     if path != team.notebook.path:
                         try:
@@ -1206,7 +1366,7 @@ async def screen_console(team, args):
             mention.reset()
         if question is None and ((key == Key.LEFT and not text)
                                  or (key in {"\r", Key.SUBMIT} and text.strip() == "/resume")):
-            choices = [(path, visible(ChatHistory(path).last_instruction()))
+            choices = [(path, Workspace.title_for(path), visible(ChatHistory(path).last_instruction()))
                        for path in team.workspace.resume_notebooks()]
             selected = 0
             text, cursor = "", 0

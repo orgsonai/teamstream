@@ -93,6 +93,21 @@ class Workspace:
     def metadata(self):
         return notebook_metadata(self.notebook)
 
+    @staticmethod
+    def title_for(notebook):
+        with suppress(OSError, ValueError, AttributeError):
+            title = json.loads(notebook_metadata(notebook).read_text(encoding="utf-8")).get("title")
+            if isinstance(title, str) and title.isprintable():
+                return title[:80]
+        return ""
+
+    def rename(self, title):
+        if not title.isprintable() or len(title) > 80:
+            raise ValueError("会話名は1〜80文字の1行で指定してください")
+        updated = {**self.data, "title": title}
+        atomic_json(self.metadata, updated)
+        self.data = updated
+
     def indexed_notebook(self, cwd):
         try:
             note = Path(json.loads(self.latest.read_text(encoding="utf-8"))["notebook"])

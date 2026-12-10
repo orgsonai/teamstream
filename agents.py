@@ -18,6 +18,10 @@ class ProtocolError(Exception):
     pass
 
 
+class TurnInterrupted(Exception):
+    pass
+
+
 class Agent:
     can_steer = False
     provider = ""
@@ -46,6 +50,12 @@ class Agent:
 
     async def initialize(self):
         pass
+
+    async def interrupt(self):
+        raise ProtocolError("この接続は作業の中断に対応していません")
+
+    async def compact(self):
+        raise ProtocolError("この接続は会話の圧縮に対応していません")
 
     def write(self, message):
         if self.closed or self.process.stdin.is_closing():
@@ -87,7 +97,9 @@ class Agent:
     def finish(self, error=None):
         if self.turn_result is None or self.turn_result.done():
             return
-        if error:
+        if isinstance(error, TurnInterrupted):
+            self.turn_result.set_exception(error)
+        elif error:
             self.turn_result.set_exception(ProtocolError(error))
         else:
             self.turn_result.set_result(None)
@@ -178,6 +190,7 @@ class Codex(RpcAgent):
     provider = "codex"
     thread = None
     turn = None
+    turn_ready = None
 
     async def initialize(self):
         await self.request("initialize", {"clientInfo": CLIENT}, timeout=20)
@@ -201,21 +214,41 @@ class Codex(RpcAgent):
         return [{"type": "text", "text": text, "text_elements": []}]
 
     async def prompt(self, text):
+        await self.run_turn("turn/start", {"threadId": self.thread, "input": self.input(text)})
+
+    async def compact(self):
+        await self.run_turn("thread/compact/start", {"threadId": self.thread})
+
+    async def run_turn(self, method, params):
         self.turn_result = asyncio.get_running_loop().create_future()
+        self.turn_ready = asyncio.Event()
         try:
-            result = await self.request(
-                "turn/start", {"threadId": self.thread, "input": self.input(text)}, timeout=30,
-            )
-            if not self.turn_result.done():
-                self.turn = result["turn"]["id"]
+            result = await self.request(method, params, timeout=30)
+            if not self.turn_result.done() and result.get("turn"):
+                self.begin_turn(result["turn"]["id"])
             self.emit("session", self.thread)
             await self.turn_result
         finally:
+            self.turn_ready.set()
             if self.turn_result.done() and not self.turn_result.cancelled():
                 self.turn_result.exception()
             self.turn_result.cancel()
             self.turn_result = None
             self.turn = None
+
+    def begin_turn(self, turn_id):
+        self.turn = turn_id
+        self.turn_ready.set()
+
+    async def interrupt(self):
+        pending = self.turn_result
+        if pending is None or pending.done():
+            return False
+        await asyncio.wait_for(self.turn_ready.wait(), 10)
+        if self.turn_result is not pending or pending.done() or self.turn is None:
+            return False
+        await self.request("turn/interrupt", {"threadId": self.thread, "turnId": self.turn}, timeout=12)
+        return True
 
     async def steer(self, text):
         if self.turn is None:
@@ -252,13 +285,16 @@ class Codex(RpcAgent):
                 self.item(params["item"], method == "item/completed")
             case "model/rerouted":
                 self.emit("model", params.get("toModel"))
-            case "turn/started" if self.turn_result is not None:
-                self.turn = params["turn"]["id"]
+            case "turn/started" if self.turn_result is not None and not self.turn_result.done():
+                self.begin_turn(params["turn"]["id"])
             case "turn/completed" if params["turn"]["id"] == self.turn:
                 self.turn = None
                 turn = params["turn"]
                 error = (turn.get("error") or {}).get("message") or f"Codex: {turn['status']}"
-                self.finish(None if turn["status"] == "completed" else error)
+                if turn["status"] == "interrupted":
+                    self.finish(TurnInterrupted())
+                else:
+                    self.finish(None if turn["status"] == "completed" else error)
             case "error":
                 error = (params.get("error") or {}).get("message")
                 if error:
@@ -306,6 +342,13 @@ class Acp(RpcAgent):
     provider = "acp"
     session = None
     model_ids = ()
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.available_commands = set()
+        self.permission_requests = set()
+        self.active_prompts = 0
+        self.cancelling = False
 
     async def initialize(self):
         result = await self.request("initialize", {
@@ -372,20 +415,54 @@ class Acp(RpcAgent):
         self.emit("model", model)
 
     async def send_prompt(self, text, timeout=None):
-        return await self.request("session/prompt", {
-            "sessionId": self.session, "prompt": [{"type": "text", "text": text}],
-        }, timeout=timeout)
+        if not self.active_prompts:
+            self.cancelling = False
+        self.active_prompts += 1
+        try:
+            return await self.request("session/prompt", {
+                "sessionId": self.session, "prompt": [{"type": "text", "text": text}],
+            }, timeout=timeout)
+        finally:
+            self.active_prompts -= 1
+            if not self.active_prompts:
+                self.permission_requests.clear()
 
     async def prompt(self, text):
         result = await self.send_prompt(text)
+        if result.get("stopReason") == "cancelled":
+            raise TurnInterrupted()
         if result.get("stopReason") != "end_turn":
             raise ProtocolError(f"ACP: {result.get('stopReason', 'unknown')}")
         self.emit("session", self.session)
 
+    async def interrupt(self):
+        if not self.active_prompts:
+            return False
+        self.notify("session/cancel", {"sessionId": self.session})
+        self.cancelling = True
+        for request_id in tuple(self.permission_requests):
+            self.cancel_permission(request_id)
+        return True
+
+    def cancel_permission(self, request_id):
+        self.respond(request_id, {"outcome": {"outcome": "cancelled"}})
+        self.permission_requests.discard(request_id)
+        self.emit("interaction_cancel", request_id)
+
+    async def compact(self):
+        if "compact" not in self.available_commands:
+            raise ProtocolError("この ACP 接続先は /compact を公開していません")
+        await self.prompt("/compact")
+
     def notification(self, method, params):
-        if method != "session/update" or params.get("sessionId") != self.session:
+        if method != "session/update":
             return
         update = params["update"]
+        if update["sessionUpdate"] == "available_commands_update" and self.session in (None, params.get("sessionId")):
+            self.available_commands = {item["name"] for item in update.get("availableCommands", [])}
+            return
+        if params.get("sessionId") != self.session:
+            return
         match update["sessionUpdate"]:
             case "usage_update":
                 self.emit("context", (update.get("used"), update.get("size")))
@@ -418,6 +495,9 @@ class Acp(RpcAgent):
             return super().server_request(message)
         request_id = message["id"]
         params = message["params"]
+        if self.cancelling:
+            self.cancel_permission(request_id)
+            return
         options = {option["kind"]: option["optionId"] for option in params["options"]}
 
         def respond(allow):
@@ -428,7 +508,9 @@ class Acp(RpcAgent):
             if option is not None:
                 outcome = {"outcome": "selected", "optionId": option}
             self.respond(request_id, {"outcome": outcome})
+            self.permission_requests.discard(request_id)
 
+        self.permission_requests.add(request_id)
         self.emit("approval", (str(params["toolCall"]), respond, request_id, "ツール操作"))
 
 
@@ -448,16 +530,23 @@ class Agy(Acp):
     async def steer(self, text):
         # Sending a second session/prompt during a turn is an agy extension.
         result = await self.send_prompt(text)
-        if result.get("stopReason") in {"cancelled", "refusal"}:
+        if result.get("stopReason") == "cancelled":
+            raise TurnInterrupted()
+        if result.get("stopReason") == "refusal":
             raise ProtocolError(f"agy: {result['stopReason']}")
 
 
 class Claude(Agent):
     provider = "claude"
-    initialization = None
-    initialization_id = None
     streamed = False
     model = None
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.controls = {}
+        self.interrupted_turn = None
+        self.compacted = False
+        self.last_result = ""
 
     def active_model(self, model):
         if isinstance(model, str) and model and model != "<synthetic>":
@@ -479,22 +568,30 @@ class Claude(Agent):
         await super().open()
 
     async def initialize(self):
-        self.initialization = asyncio.get_running_loop().create_future()
-        self.initialization_id = str(uuid.uuid4())
-        self.write({
-            "type": "control_request", "request_id": self.initialization_id,
-            "request": {"subtype": "initialize"},
-        })
-        await asyncio.wait_for(self.initialization, 20)
+        result = await self.control("initialize", timeout=20)
+        self.emit("permission_mode", result.get("current_permission_mode"))
+
+    async def control(self, subtype, *, timeout, stop_turn=None):
+        future = asyncio.get_running_loop().create_future()
+        request_id = str(uuid.uuid4())
+        self.controls[request_id] = future, stop_turn
+        try:
+            self.write({"type": "control_request", "request_id": request_id, "request": {"subtype": subtype}})
+            return await asyncio.wait_for(future, timeout)
+        finally:
+            self.controls.pop(request_id, None)
 
     def connection_lost(self):
-        if self.initialization is not None and not self.initialization.done():
-            self.initialization.set_exception(ProtocolError("Claude の初期化中に接続が終了しました"))
+        for future, _ in self.controls.values():
+            if not future.done():
+                future.set_exception(ProtocolError("Claude との接続が終了しました"))
         super().connection_lost()
 
     async def prompt(self, text):
         self.turn_result = asyncio.get_running_loop().create_future()
         self.streamed = False
+        self.compacted = False
+        self.last_result = ""
         try:
             self.write({
                 "type": "user", "message": {"role": "user", "content": text},
@@ -503,6 +600,19 @@ class Claude(Agent):
             await self.turn_result
         finally:
             self.turn_result = None
+            self.interrupted_turn = None
+
+    async def interrupt(self):
+        pending = self.turn_result
+        if pending is None or pending.done():
+            return False
+        await self.control("interrupt", timeout=12, stop_turn=pending)
+        return True
+
+    async def compact(self):
+        await self.prompt("/compact 利用者の判断、未完了の作業、重要なファイルの参照を残してください")
+        if not self.compacted:
+            raise ProtocolError(self.last_result or "Claude から圧縮の完了通知がありませんでした")
 
     def receive(self, message):
         match message.get("type"):
@@ -511,6 +621,8 @@ class Claude(Agent):
                     self.active_model(message.get("model"))
                     self.emit("permission_mode", message.get("permissionMode"))
                     self.emit("session", message.get("session_id"))
+                elif message.get("subtype") == "compact_boundary":
+                    self.compacted = True
             case "rate_limit_event":
                 self.emit("quota", claude_quota(message.get("rate_limit_info") or {}))
             case "stream_event" if not message.get("parent_tool_use_id"):
@@ -549,6 +661,10 @@ class Claude(Agent):
                         if block.get("type") == "tool_result":
                             self.activity("ツール結果", block.get("content") or "")
             case "result":
+                self.last_result = message.get("result") or ""
+                if self.turn_result is not None and self.turn_result is self.interrupted_turn:
+                    self.finish(TurnInterrupted())
+                    return
                 usage = message.get("modelUsage") or {}
                 model_usage = usage.get(self.model)
                 if model_usage is None and self.model:
@@ -565,13 +681,15 @@ class Claude(Agent):
                 self.control_request(message)
             case "control_response":
                 response = message["response"]
-                if (response["request_id"] == self.initialization_id
-                        and not self.initialization.done()):
+                pending = self.controls.get(response["request_id"])
+                if pending and not pending[0].done():
+                    future, stop_turn = pending
                     if response["subtype"] == "success":
-                        self.emit("permission_mode", (response.get("response") or {}).get("current_permission_mode"))
-                        self.initialization.set_result(None)
+                        if stop_turn is not None and not stop_turn.done():
+                            self.interrupted_turn = stop_turn
+                        future.set_result(response.get("response") or {})
                     else:
-                        self.initialization.set_exception(ProtocolError(str(response.get("error"))))
+                        future.set_exception(ProtocolError(str(response.get("error"))))
             case "control_cancel_request":
                 if message.get("request_id") is not None:
                     self.emit("interaction_cancel", message["request_id"])
