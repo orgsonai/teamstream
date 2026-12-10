@@ -221,6 +221,8 @@ class Display:
         return VIEW_LABELS.get(self.view, self.view)
 
     def shows(self, entry):
+        if entry.kind == "help":
+            return True
         if entry.kind == "thought":
             return self.thoughts and (self.view in {"chat", "all"} or self.view == entry.author)
         if self.view == "history":
@@ -237,7 +239,8 @@ class Display:
             print(f"{heading} {text}" if heading else text, flush=True)
             return
         entry = Entry(text, author, kind, color, model, heading)
-        self.entries.append(entry)
+        if kind != "help":
+            self.entries.append(entry)
         if self.shows(entry):
             self.finish_live()
             self.pending.extend(entry.lines())

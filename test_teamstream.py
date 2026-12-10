@@ -377,6 +377,32 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             await screen_console(self.team, SimpleNamespace())
         respond.assert_called_once_with({"choices": ["青", "赤"]})
 
+    async def test_shortcut_list_keeps_the_input_draft_even_in_history_view(self):
+        terminal = Mock()
+        terminal.size.return_value = (26, 70)
+        terminal.read_key.side_effect = ["下書き", Key.F1, None, Key.EOF]
+        display = Display(terminal)
+        display.set_view("history")
+        with patch("teamstream.OUTPUT", display), patch("teamstream.show", wraps=show):
+            await screen_console(self.team, SimpleNamespace())
+        transcript = [visible(row) for call in terminal.update.call_args_list for row in call.args[0]]
+        self.assertIn("ショートカット一覧", transcript)
+        self.assertTrue(any("F3" in row and "/thoughts" in row for row in transcript))
+        self.assertEqual(terminal.update.call_args.args[1][-1], "依頼> 下書き")
+
+    async def test_thoughts_use_f3_and_command_independently_of_sharing(self):
+        terminal = Mock()
+        terminal.size.return_value = (26, 70)
+        terminal.read_key.side_effect = ["\x0f", Key.F3, None, Key.EOF]
+        display = Display(terminal)
+        with patch("teamstream.OUTPUT", display):
+            await screen_console(self.team, SimpleNamespace())
+            self.assertTrue(display.thoughts)
+            self.assertTrue(self.team.enabled)
+            self.team.command("/thoughts")
+        self.assertFalse(display.thoughts)
+        self.assertTrue(self.team.enabled)
+
     async def test_new_instruction_reports_when_a_question_blocks_the_target(self):
         claude = self.team.members["design"]
         claude.ready = claude.active = True

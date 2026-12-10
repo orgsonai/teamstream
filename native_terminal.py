@@ -18,7 +18,9 @@ class Key(Enum):
     END = auto()
     DELETE = auto()
     SUBMIT = auto()
+    F1 = auto()
     F2 = auto()
+    F3 = auto()
     EOF = auto()
 
 
@@ -32,7 +34,9 @@ KEYS = {
     "\x1b[F": Key.END, "\x1bOF": Key.END, "\x1b[4~": Key.END, "\x1b[8~": Key.END,
     "\x1b[3~": Key.DELETE,
     "\x1b[13;5u": Key.SUBMIT, "\x1b[27;5;13~": Key.SUBMIT,
+    "\x1bOP": Key.F1, "\x1b[11~": Key.F1, "\x1b[[A": Key.F1,
     "\x1bOQ": Key.F2, "\x1b[12~": Key.F2, "\x1b[[B": Key.F2,
+    "\x1bOR": Key.F3, "\x1b[13~": Key.F3, "\x1b[[C": Key.F3,
 }
 ESCAPE_KEY = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O[@-~])")
 
