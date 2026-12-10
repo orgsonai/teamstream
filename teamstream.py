@@ -71,6 +71,21 @@ HELP = """Teamstream 共有メモ
   /allow [番号] | /deny [番号]      操作を一度だけ許可、または拒否する
   /quit                            終了する"""
 
+STARTUP_HELP = """起動例
+  python3 teamstream.py --cwd /path/to/project --share
+  python3 teamstream.py --agent claude --agent reviewer=codex --model claude=sonnet
+  python3 teamstream.py --agent codex --acp extra "opencode acp"
+  python3 teamstream.py --cwd /path/to/project --resume
+
+AI選択
+  端末から起動し、参加するAIを番号か名前で選びます（例 2 または 1 3）。
+  a で標準AIの別名や ACP v1 対応AIを追加できます。Enter で一覧の全員、q で終了します。
+  続くモデル入力で Enter を押すと、各CLIの既定モデルを使います。
+  --agent、--all、--acp で参加者を指定した場合は、起動時の選択を省略します。
+
+起動後は /help で以下の操作を確認できます。
+""" + HELP
+
 
 def show(text, author=None, kind="system", color=0, model=None, *, heading=None):
     OUTPUT.write(text, author, kind, color, model, heading=heading)
@@ -542,6 +557,8 @@ class Team:
             saved = self.workspace.data["participants"].get(name)
             if saved and saved["type"] != adapter.provider:
                 raise ValueError(f"{name} の会話は別の種類の AI に紐づいています。別名を指定してください")
+            if adapter is Acp:
+                self.workspace.save_acp_launches({name: command})
             self.workspace.set_roster(
                 [*self.members, name], {name: adapter.provider}, {name: model} if model else None,
             )
@@ -1170,7 +1187,12 @@ async def screen_console(team, args):
                     if path != team.notebook.path:
                         try:
                             workspace = Workspace(team.cwd, resume=path)
-                            options = argparse.Namespace(agent=[], all=False, acp=args.acp)
+                            saved_acp = workspace.acp_launches()
+                            selected_names = workspace.data.get("selected", workspace.data["participants"])
+                            legacy_acp = [(name, command) for name, command in args.acp
+                                          if name in selected_names and name not in saved_acp
+                                          and workspace.data["participants"][name]["type"] == "acp"]
+                            options = argparse.Namespace(agent=[], all=False, acp=legacy_acp)
                             configuration = participants(options, workspace, {})
                             notebook = Notebook(path, resume=True)
                         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -1319,21 +1341,30 @@ def model_overrides(specs):
 
 def choose_participants(cwd, models):
     print(f"Teamstream  作業先 {cwd}")
-    choices = dict(enumerate(ADAPTERS, start=1))
-    for number, name in choices.items():
-        print(f"  {number}  {name}")
-    keys = {str(number): name for number, name in choices.items()}
-    keys.update({name: name for name in ADAPTERS})
-
+    choices = {name: builtin_participant(name) for name in ADAPTERS}
     while True:
-        selection = input("起動するAI（例 1 3、Enterで全員、qで終了）> ").strip()
+        keys = {}
+        for number, (name, adapter, _) in enumerate(choices.values(), 1):
+            suffix = f" ({adapter.provider})" if name != adapter.provider else ""
+            print(f"  {number}  {name}{suffix}")
+            keys[str(number)] = keys[name] = name
+        print("  a  AIを追加")
+        selection = input("起動するAI（例 1 3、Enterで一覧の全員、qで終了）> ").strip()
         if selection.lower() == "q":
             return []
+        if selection.lower() == "a":
+            try:
+                added = choose_additional_participant(choices)
+                if added:
+                    choices[added[0]] = added
+            except ValueError as error:
+                print(error)
+            continue
         values = selection.replace(",", " ").split()
         if any(value not in keys for value in values):
             print("表示された番号か名前をスペースで区切って指定してください")
             continue
-        names = list(dict.fromkeys(keys[value] for value in values)) if values else list(ADAPTERS)
+        names = list(dict.fromkeys(keys[value] for value in values)) if values else list(choices)
         break
 
     for name in names:
@@ -1345,7 +1376,27 @@ def choose_participants(cwd, models):
                 models.update(model_overrides([f"{name}={model}"]))
             except ValueError as error:
                 print(error)
-    return names
+    return [choices[name] for name in names]
+
+
+def choose_additional_participant(choices):
+    provider = input("種類（codex / claude / agy / acp、Enterで戻る）> ").strip().lower()
+    if not provider:
+        return None
+    if provider not in (*ADAPTERS, "acp"):
+        raise ValueError("種類は codex、claude、agy、acp から指定してください")
+    name = input("参加名（例 reviewer、Enterで戻る）> ").strip()
+    if not name:
+        return None
+    reserved = name.isdecimal() or name.lower() in {"a", "q"}
+    if reserved or not re.fullmatch(NAME, name):
+        raise ValueError("参加名は英数字で始め、英数字・_・- を1〜24文字使ってください。番号のみ、a、q は選択用です")
+    if name in choices:
+        raise ValueError(f"すでに一覧にある名前です: {name}")
+    if provider == "acp":
+        command = input("ACP v1 の起動コマンド（例 opencode acp、Enterで戻る）> ").strip()
+        return acp_participant(name, command) if command else None
+    return builtin_participant(f"{name}={provider}")
 
 
 def builtin_participant(spec):
@@ -1359,7 +1410,7 @@ def builtin_participant(spec):
 
 def acp_participant(name, command):
     argv = shlex.split(command)
-    if not argv:
+    if not argv or not argv[0] or "\0" in command:
         raise ValueError("ACP エージェントの起動コマンドを指定してください")
     return name, Acp, argv
 
@@ -1367,27 +1418,35 @@ def acp_participant(name, command):
 def participants(args, workspace, models):
     saved = workspace.data["participants"]
     specs = args.agent
+    chosen = []
+    last = []
+    acp = [acp_participant(name, command) for name, command in args.acp]
     if args.all:
         specs = list(ADAPTERS)
     elif workspace.resume and not getattr(workspace, "legacy", False) and not specs:
         last = workspace.data.get("selected", list(saved))
         specs = [f"{name}={saved[name]['type']}" for name in last if saved[name]["type"] != "acp"]
-        provided = {name for name, _ in args.acp}
-        missing = [name for name in last if saved[name]["type"] == "acp" and name not in provided]
+        provided = {name for name, _, _ in acp}
+        stored = workspace.acp_launches()
+        needed = [name for name in last if saved[name]["type"] == "acp" and name not in provided]
+        missing = [name for name in needed if name not in stored]
         if missing:
-            raise ValueError(f"追加の ACP には元の --acp 引数が必要です: {', '.join(missing)}")
+            raise ValueError(f"この端末に ACP 起動コマンドの記録がありません。元の --acp を指定してください: {', '.join(missing)}")
+        acp.extend((name, Acp, stored[name]) for name in needed)
     elif not specs and not args.acp:
         if models:
             specs = list(models)
         elif sys.stdin.isatty() and sys.stdout.isatty():
-            specs = choose_participants(workspace.cwd, models)
-            if not specs:
+            chosen = choose_participants(workspace.cwd, models)
+            if not chosen:
                 return None
         else:
             specs = list(ADAPTERS)
 
-    configuration = [builtin_participant(spec) for spec in specs]
-    configuration.extend(acp_participant(name, command) for name, command in args.acp)
+    configuration = chosen + [builtin_participant(spec) for spec in specs] + acp
+    if last:
+        order = {name: index for index, name in enumerate(last)}
+        configuration.sort(key=lambda member: order.get(member[0], len(order)))
     names = [name for name, _, _ in configuration]
     if any(not re.fullmatch(NAME, name) for name in names) or len(names) != len(set(names)):
         raise ValueError("名前は重複不可。英数字で始め、英数字、_、- の1〜24文字で指定してください")
@@ -1404,7 +1463,8 @@ def main():
         print_hook(*sys.argv[2:])
         return
 
-    parser = argparse.ArgumentParser(description="複数のAIと作業中に使う共有メモ")
+    parser = argparse.ArgumentParser(description="複数のAIと作業中に使う共有メモ",
+                                     epilog=STARTUP_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cwd", type=Path, help="AIが作業するディレクトリ")
     notebook_args = parser.add_mutually_exclusive_group()
     notebook_args.add_argument("--notebook", type=Path, help="新規作成するメモの保存先")

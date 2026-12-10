@@ -125,11 +125,31 @@ class Workspace:
     def begin(self, configuration, sharing, models=None):
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         providers = {name: adapter.provider for name, adapter, _ in configuration}
+        self.save_acp_launches({name: command for name, adapter, command in configuration if adapter.provider == "acp"})
         self.set_roster(providers, providers, models, share=sharing)
         if self.notebook.parent != self.directory:
             identifier = hashlib.sha256(os.fsencode(self.notebook)).hexdigest()[:20]
             atomic_json(self.directory / f"external-{identifier}.json", {"notebook": str(self.notebook)})
         atomic_json(self.latest, {"notebook": str(self.notebook)})
+
+    @property
+    def acp_launch_path(self):
+        identifier = hashlib.sha256(os.fsencode(self.notebook)).hexdigest()[:20]
+        return self.directory / f"acp-{identifier}.json"
+
+    def acp_launches(self):
+        # Only the local startup state supplies executable arguments on resume.
+        with suppress(OSError, ValueError):
+            data = json.loads(self.acp_launch_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {name: argv for name, argv in data.items()
+                        if isinstance(argv, list) and argv and argv[0]
+                        and all(isinstance(arg, str) and "\0" not in arg for arg in argv)}
+        return {}
+
+    def save_acp_launches(self, commands):
+        if commands:
+            atomic_json(self.acp_launch_path, {**self.acp_launches(), **commands})
 
     def set_roster(self, selected, providers=None, models=None, **settings):
         participants = self.data["participants"].copy()

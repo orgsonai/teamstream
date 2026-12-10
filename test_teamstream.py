@@ -648,6 +648,37 @@ class LaunchSelection(unittest.TestCase):
         self.assertEqual([name for name, _, _ in chosen], ["claude", "agy"])
         self.assertEqual(models, {"claude": "sonnet"})
 
+    def test_terminal_picker_adds_named_and_acp_participants(self):
+        workspace = SimpleNamespace(data={"participants": {}}, resume=False, cwd=Path("/tmp"))
+        args = SimpleNamespace(agent=[], all=False, acp=[])
+        answers = ["a", "claude", "reviewer", "a", "acp", "external",
+                   'example acp --config "two words"', "5 4", "remote-model", "opus"]
+        models = {}
+        with patch("teamstream.sys.stdin.isatty", return_value=True), \
+                patch("teamstream.sys.stdout.isatty", return_value=True), \
+                patch("builtins.input", side_effect=answers), patch("builtins.print"):
+            chosen = participants(args, workspace, models)
+        self.assertEqual(chosen, [
+            ("external", Acp, ["example", "acp", "--config", "two words"]), ("reviewer", Claude, ["claude"]),
+        ])
+        self.assertEqual(models, {"external": "remote-model", "reviewer": "opus"})
+
+    def test_acp_resume_uses_local_arguments_and_refuses_unregistered_launcher(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder, patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+            cwd = Path(folder)
+            first = Workspace(cwd)
+            mixed = [("external", Acp, ["example", "acp", "two words"]), ("editor", Codex, ["codex", "app-server"])]
+            first.begin(mixed, False, {"external": "remote-model"})
+            first.notebook.touch()
+            resumed = Workspace(cwd, resume=None)
+            args = SimpleNamespace(agent=[], all=False, acp=[])
+            self.assertEqual(participants(args, resumed, {}), mixed)
+            self.assertNotIn("two words", resumed.metadata.read_text())
+            resumed.acp_launch_path.unlink()
+            resumed.data["participants"]["external"]["command"] = ["unregistered"]
+            with self.assertRaisesRegex(ValueError, "--acp"):
+                participants(args, resumed, {})
+
     def test_launch_and_resume_keep_explicit_participants_and_models(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:
             cwd = Path(folder)

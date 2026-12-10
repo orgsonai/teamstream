@@ -6,6 +6,8 @@ Claude Code、Codex、Google Antigravity CLI（agy）を同じ作業ディレク
 
 Python 3.10 以降と、利用するAIのログイン済みCLIが必要です。通常の Linux 端末と Android の z2term で使えます。Pythonの追加パッケージは不要です。
 
+`-h` または `--help` で、起動例、AIの選び方、起動後のコマンドとキー操作を確認できます。起動後は `/help` で開けます。
+
 リポジトリ直下から起動します。作業対象とメモの保存先を指定できます。
 
 ~~~sh
@@ -13,6 +15,8 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project --share
 ~~~
 
 端末から新規起動すると、最初に参加AIを選べます。`2` なら Claude Code だけ、`1 3` なら Codex と agy です。選んだAIごとにモデルIDを入力し、CLIの既定モデルを使う場合は Enter を押します。Claude Code には `sonnet` や `opus` の別名も使えます。
+
+選択画面で `a` を入力すると参加者を追加できます。別名で同じ種類のAIを起動するには種類と参加名を指定します。ほかの ACP v1 対応AIを使うには種類 `acp` と参加名を選び、`opencode acp` のような起動コマンドを入力します。追加後は一覧に番号が付きます。番号か名前で選ぶか、Enter で一覧の全員を起動します。
 
 コマンドで直接指定する場合は、`--agent` にAIの種類、`--model` に参加名とモデルIDを渡します。`--all` は標準の3種類を起動します。
 
@@ -47,7 +51,7 @@ Teamstream で起動する Claude Code は、既定で Claude Code 標準の自�
 python3 26_teamstream/teamstream.py --cwd /path/to/project --resume
 ~~~
 
-特定の回を選ぶ場合は `--resume /path/to/team-notes.md` で開きます。メモの隣にある `.teamstream.json` を使って、作業先・共有設定・各AIの会話を復元します。前回の指示・公開応答と共有メモは画面に読み込まれ、`/history` でも表示できます。`/view chat` で会話画面に戻れます。追加の ACP を使った回は、元の `--acp` 引数も指定します。
+特定の回を選ぶ場合は `--resume /path/to/team-notes.md` で開きます。メモの隣にある `.teamstream.json` を使って、作業先・共有設定・各AIの会話を復元します。前回の指示・公開応答と共有メモは画面に読み込まれ、`/history` でも表示できます。`/view chat` で会話画面に戻れます。追加の ACP の起動コマンドは端末内の Teamstream 状態ディレクトリに保存され、同じ端末での再開時に使います。旧版のセッションや別の端末から移したセッションで記録がなければ、元の `--acp` 引数を指定してください。
 
 再開時は前回終了時の参加AIとモデル指定を使います。参加AIやモデルを変えて続ける場合は、`--resume` に `--agent` や `--model` を追加します。
 
