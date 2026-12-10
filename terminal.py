@@ -327,11 +327,11 @@ class Display:
         self.footer_view = 0
         self.last_status = None
 
-    def paint(self, status, input_text, cursor, approvals=(), question=(), menu=()):
+    def paint(self, status, input_text, cursor, approvals=(), question=(), menu=(), *, waiting=(), notice=""):
         height, width = self.terminal.size()
         columns = width - 1
         signature = (tuple(status), input_text, cursor, self.footer_view, height, width, approvals, question, menu,
-                     self.partial, self.live is not None)
+                     waiting, notice, self.partial, self.live is not None)
         if not self.pending and signature == self.last_status:
             return
         self.last_status = signature
@@ -340,16 +340,27 @@ class Display:
         if columns >= 8:
             if menu:
                 prompt = "再開> "
-            elif question:
-                prompt = "回答> "
+            else:
+                prompt = "回答> " if question else "依頼> "
         editor, row, column = editor_rows(input_text, cursor, columns, prompt, min(6, max(1, height // 3)))
         available = max(0, height - len(editor) - 1)
         header, *members = status
-        pinned_lines = (Line(text, style="1" if i == 0 or not (question or menu) else "", markdown=bool(question))
-                        for i, text in enumerate(menu or question or approvals))
-        pinned = list(islice((line for text in pinned_lines for line in text.rows(columns)),
-                             min(available, max(4, height // 2) if question or menu else 4)))
-        limit = min(available - len(pinned), max(1, height // 2))
+        panel = menu or question or waiting
+        panel_limit = min(available, max(4, height // 2) if question or menu else 4)
+        controls = []
+        if (question or waiting) and not menu:
+            *panel, actions = panel
+            controls = list(islice(Line(notice or actions, style="1").rows(columns),
+                                   min(2, max(0, panel_limit - 1))))
+        elif notice and not menu:
+            controls = list(islice(Line(notice, style="1").rows(columns), min(2, panel_limit)))
+        panel_lines = (Line(text, style="1" if i == 0 else "", markdown=not menu)
+                       for i, text in enumerate(panel))
+        panel_rows = list(islice((row for line in panel_lines for row in line.rows(columns)),
+                                  panel_limit - len(controls))) + controls
+        approval_lines = (row for text in approvals for row in Line(text, style="1").rows(columns))
+        pinned = [] if question or menu else list(islice(approval_lines, min(4, available - len(panel_rows))))
+        limit = min(available - len(pinned) - len(panel_rows), max(1, height // 2))
         footer = list(islice(Line(header[0], style="7").rows(columns), min(2, limit)))
         if members:
             first = self.footer_view % len(members)
@@ -363,10 +374,10 @@ class Display:
         preview = []
         if self.live is not None and self.partial:
             line = response_line(self.partial, self.fence)[0] if self.live.kind == "message" else Line(self.partial)
-            room = min(4, available - len(pinned) - len(footer))
+            room = min(4, available - len(pinned) - len(footer) - len(panel_rows))
             if room:
                 preview = list(line.rows(columns))[-room:]
-        overlay = [*preview, *pinned, *footer, *editor]
+        overlay = [*preview, *pinned, *footer, *panel_rows, *editor]
         self.terminal.update(self.drain(columns), overlay, (len(overlay) - len(editor) + row, column), height)
 
     def execute(self, callback, plain=False):

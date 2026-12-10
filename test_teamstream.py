@@ -12,10 +12,13 @@ from unittest.mock import AsyncMock, Mock, patch
 from agents import Acp, Agy, Claude, Codex, ProtocolError, TurnInterrupted
 from chat_history import ChatHistory, Message, PROMPT_PREAMBLE, TEAM_RULES_CONTEXT, recover_messages, user_text
 from console_input import InputRecall, MentionCompletion
+from native_terminal import Key
 from quotas import agy_quota, claude_quota, codex_quota
 from questions import parse_questions, text_questions
 from terminal import Display, Line, editor_rows, visible, wrap, wrap_model
-from teamstream import COMPACT, NOTES_PER_TURN, Notebook, Team, claude_flags, model_overrides, participants
+from teamstream import (
+    COMPACT, NOTES_PER_TURN, Notebook, Team, claude_flags, model_overrides, participants, screen_console, show,
+)
 from workspace import Workspace
 
 
@@ -123,7 +126,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             },
         })
         self.assertFalse(self.team.approvals)
-        self.assertIn("Shift+左", self.team.question_banner()[0])
+        self.assertIn("Shift+左", self.team.question_banner()[-1])
         self.team.command("/answer 1 2")
         claude.agent.write.assert_not_called()
         self.team.command("/answer 1 1,2")
@@ -142,6 +145,52 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.command("/answer 1 Python")
         respond.assert_not_called()
         self.assertFalse(self.team.questions)
+
+    async def test_screen_keeps_a_draft_and_routes_an_answer_to_the_selected_ai(self):
+        editor, claude = self.team.members["editor"], self.team.members["design"]
+        first, second = Mock(), Mock()
+        questions = parse_questions([{
+            "id": "lang", "question": "言語は？", "options": [{"label": "Python"}, {"label": "Rust"}],
+        }], "id")
+        self.team.add_question(editor, questions, first, "editor-question")
+        self.team.add_question(claude, questions, second, "claude-question")
+        terminal = Mock()
+        terminal.size.return_value = (16, 48)
+        keys = ["下書き", "\r", Key.SHIFT_LEFT, Key.SHIFT_LEFT, "2", "\r"]
+        terminal.read_key.side_effect = [value for key in keys for value in (key, None)] + [Key.EOF]
+        with patch("teamstream.OUTPUT", Display(terminal)), patch("teamstream.show", wraps=show):
+            await screen_console(self.team, SimpleNamespace())
+
+        first.assert_not_called()
+        second.assert_called_once_with({"lang": ["Rust"]})
+        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+        overlays = [tuple(map(visible, call.args[1])) for call in terminal.update.call_args_list]
+        self.assertTrue(any("全員への依頼は /all" in "".join(panel) for panel in overlays))
+        self.assertTrue(any("質問 #2 · design（1/1）" in panel and "回答> " in panel for panel in overlays))
+        self.assertEqual(overlays[-1][-1], "依頼> 下書き")
+        transcript = [visible(row) for call in terminal.update.call_args_list for row in call.args[0]]
+        self.assertTrue(any("[利用者 → design] 回答" in row for row in transcript))
+
+    async def test_shift_left_with_no_questions_cannot_send_an_instruction(self):
+        terminal = Mock()
+        terminal.size.return_value = (16, 48)
+        terminal.read_key.side_effect = [Key.SHIFT_LEFT, None, "回答のつもり", "\r", None, Key.EOF]
+        with patch("teamstream.OUTPUT", Display(terminal)):
+            await screen_console(self.team, SimpleNamespace())
+
+        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+        self.assertIn("回答待ちの質問はありません", [visible(row) for row in terminal.update.call_args.args[1]])
+
+    async def test_new_instruction_reports_when_a_question_blocks_the_target(self):
+        claude = self.team.members["design"]
+        claude.ready = claude.active = True
+        questions = parse_questions([{"id": "scope", "question": "対象範囲は？"}], "id")
+        self.team.add_question(claude, questions, Mock(), "claude-question")
+        with patch("teamstream.show") as display:
+            self.team.command("@design 確認してください")
+        self.assertEqual(display.call_args.args[0], "依頼を保留 design（回答待ち #1）")
+        self.assertIn("依頼保留 1件", claude.status("/"))
+        self.assertEqual(claude.prompts.get_nowait(), "確認してください")
 
     async def test_secret_answers_stay_out_of_answer_history(self):
         self.team.history = ChatHistory(self.path / "memo.md")
@@ -190,7 +239,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         editor.agent.prompt = prompt
         await editor.work("確認してください")
-        self.assertIn("Shift+左", self.team.question_banner()[0])
+        self.assertIn("Shift+左", self.team.question_banner()[-1])
         self.team.answer_question(1, "x86_64\nまず手元で確認")
         self.assertTrue(editor.prompts.empty())
         self.assertIn("命令変換", self.team.question_lines(1)[1])
@@ -224,6 +273,9 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         })
         self.assertIn("Ctx 82.3k/200k", editor.status("|"))
         self.assertIn("Ctx 82,300/200,000", editor.status())
+        editor.quota = {"5h": 0, "週": 75}
+        self.assertIn("5h使用率 0%  週次使用率 75%", editor.status("|"))
+        self.assertIn("5h使用率 —  週次使用率 —", review.status())
         review.agent.session = "a"
         review.agent.notification("session/update", {
             "sessionId": "a", "update": {"sessionUpdate": "usage_update", "used": 1200, "size": 1000000},
@@ -663,7 +715,7 @@ class StatusAndResume(unittest.TestCase):
         self.assertEqual(log, [f"作業ログ {i}" for i in range(30)])
         self.assertEqual([visible(row) for row in footer[:2]],
                          ["承認待ち #2 claude Bash", "/allow 2  /deny 2  /approvals"])
-        self.assertEqual(footer[cursor[0]], "> ")
+        self.assertEqual(footer[cursor[0]], "依頼> ")
 
     def test_streaming_appends_lines_once_and_keeps_the_partial_in_the_overlay(self):
         terminal = Mock()
@@ -675,7 +727,7 @@ class StatusAndResume(unittest.TestCase):
         log, overlay, *_ = terminal.update.call_args.args
         self.assertEqual([visible(row) for row in log], ["[editor]", "first"])
         self.assertEqual(overlay[0], "sec")
-        self.assertEqual(overlay[-1], "> draft")
+        self.assertEqual(overlay[-1], "依頼> draft")
         display.delta("editor", "reply", "[editor]", "ond\nthird", 0, kind="message")
         display.boundary("editor")
         display.paint(status, "draft", 5)
