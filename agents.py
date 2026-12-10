@@ -274,7 +274,7 @@ class Codex(RpcAgent):
             case "item/agentMessage/delta":
                 self.emit("text", (params["itemId"], params["delta"]))
             case "item/reasoning/summaryTextDelta":
-                self.emit("activity_delta", (
+                self.emit("thought_delta", (
                     (params["itemId"], params.get("summaryIndex")), "要約", params["delta"],
                 ))
             case "item/plan/delta":
@@ -470,12 +470,12 @@ class Acp(RpcAgent):
                 self.emit("session", self.session)
                 self.emit("text", (update.get("messageId") or "acp", update["content"]["text"]))
             case "agent_thought_chunk" if update["content"]["type"] == "text":
-                self.emit("activity_delta", (
+                self.emit("thought_delta", (
                     "acp-thought", "進捗", update["content"]["text"],
                 ))
             case "tool_call":
                 self.emit("boundary", None)
-                self.emit("activity_boundary", "acp-thought")
+                self.emit("thought_boundary", "acp-thought")
                 self.activity("ツール", update.get("title") or update.get("kind") or "実行")
             case "tool_call_update":
                 detail = [item["content"].get("text", "") for item in update.get("content") or []
@@ -636,7 +636,7 @@ class Claude(Agent):
                         self.usage(current.get("usage") or {})
                 if (event["type"] == "content_block_start" and
                         event.get("content_block", {}).get("type") == "thinking"):
-                    self.activity("進捗", "応答を検討中")
+                    self.emit("thought", "応答を検討中")
                 if event["type"] == "content_block_delta" and delta.get("type") == "text_delta":
                     self.streamed = True
                     self.emit("text", (event["index"], delta["text"]))

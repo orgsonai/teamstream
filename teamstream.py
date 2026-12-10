@@ -27,9 +27,10 @@ from console_input import InputRecall, MentionCompletion
 from git_changes import working_diff
 from native_terminal import Key
 from quotas import agy_groups, agy_quota
-from questions import Question, text_questions
+from questions import Question, QuestionPicker, text_questions
 from terminal import Display, visible, wrap
 from workspace import TEAM_RULES_NAME, Workspace, init_team_rules, read_team_rules
+from work_scopes import WorkGate, WorkScope
 
 
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,23}"
@@ -54,6 +55,8 @@ RULES = f"""{PROMPT_PREAMBLE}
 HELP = """Teamstream 共有メモ
   そのまま入力、または /all 指示    チームで一つの依頼を進める（回答待ちの間は /all を付ける）
   /team @名前 指示                 実装担当を指定し、ほかのAIが計画をレビューする
+  /parallel @名前 --read-only 指示 並行で読み取り専用の調査を依頼する
+  /parallel @名前 パス -- 指示     担当パスを指定し、重ならない分担を並行実行する
   /note 内容                       共有メモに書く
   /decide 内容                     利用者の判断を記録する
   @名前 指示                       指定したAIに作業を依頼する
@@ -67,13 +70,15 @@ HELP = """Teamstream 共有メモ
   /history                         保存した指示・公開応答・共有メモを表示する
   左（未入力・回答待ちなし） / /resume    再開する会話を選ぶ
   /rename 会話名                   再開一覧に表示する名前を付ける
+  Esc / /stop all                  全AIの作業を中断し、保留の依頼を取り消す
   /stop @名前                       指定したAIの実行中の作業を中断する
   /compact @名前                    指定したAIの会話を圧縮する
   /diff [パス]                     作業先のGit差分と未追跡ファイルを表示する
   /review @名前 [観点]              指定したAIに変更のレビューを依頼する
   /status                          作業中のAIと保留を表示する
   /approvals                       承認待ちの操作内容を表示する
-  Shift+左 / /questions            AIの質問と回答欄を開く（Enter で回答）
+  Shift+左 / /questions            質問を開く（↑↓ で選択、Space で複数選択、Enter で回答）
+  Ctrl+G / Ctrl+O                  回答欄を閉じる、または公開された思考・進捗を切り替える
   /answer 番号 回答                 質問に直接回答する
   Ctrl+J / Enter                  入力欄で改行、または確定する
   上下 / @名前の後に Tab           入力履歴を呼ぶ、または参加名を補完する
@@ -125,6 +130,7 @@ class TeamTurn:
     instruction: str
     result: asyncio.Future
     reply: bytes = b""
+    scope: WorkScope = WorkScope()
 
     def capture(self, text):
         self.reply = (self.reply + b"\n\n" + text.encode("utf-8"))[-HANDOFF_BYTES:]
@@ -132,6 +138,19 @@ class TeamTurn:
     def finish(self, successful):
         if not self.result.done():
             self.result.set_result(self.reply.decode("utf-8", errors="ignore").strip() if successful else "")
+
+
+@dataclass(frozen=True)
+class QueuedRequest:
+    members: tuple["Member", ...]
+    instruction: str
+    teamwork: bool = False
+
+
+@dataclass(frozen=True)
+class ParallelTurn:
+    instruction: str
+    scope: WorkScope
 
 
 @dataclass
@@ -252,7 +271,7 @@ class Member:
         self.dropped = 0
 
     async def run(self):
-        holds_workspace = False
+        ticket = None
         try:
             await self.agent.open()
             self.ready = True
@@ -260,20 +279,31 @@ class Member:
             self.say("会話を再開しました" if self.agent.previous_session else "接続しました")
             while not self.agent.closed:
                 prompt = await self.prompts.get()
+                generation = self.team.stop_generation
                 self.waiting_for_workspace = True
-                await self.team.turn_lock.acquire()
-                holds_workspace = True
+                scope = prompt.scope if isinstance(prompt, (TeamTurn, ParallelTurn)) else WorkScope()
+                is_current = lambda: generation == self.team.stop_generation
+                ticket = await self.team.turn_lock.acquire(scope, is_current)
                 self.waiting_for_workspace = False
+                if ticket is None:
+                    if isinstance(prompt, TeamTurn):
+                        prompt.finish(False)
+                    continue
                 await self.steer_idle.wait()
-                if prompt is COMPACT:
+                if generation != self.team.stop_generation:
+                    if isinstance(prompt, TeamTurn):
+                        prompt.finish(False)
+                elif prompt is COMPACT:
                     await self.compact()
                 elif isinstance(prompt, TeamTurn):
                     if not prompt.result.done():
                         await self.work(prompt.instruction, team_turn=prompt)
+                elif isinstance(prompt, ParallelTurn):
+                    await self.work(prompt.instruction, scope=prompt.scope)
                 else:
                     await self.work(prompt)
-                self.team.turn_lock.release()
-                holds_workspace = False
+                self.team.turn_lock.release(ticket)
+                ticket = None
         except (OSError, TimeoutError, ProtocolError, KeyError, TypeError, ValueError) as error:
             action = "接続を終了しました" if self.ready else "接続できません"
             self.say(f"{action}: {error or '応答なし'}", "system")
@@ -288,11 +318,11 @@ class Member:
                     await asyncio.gather(self.stop_task, return_exceptions=True)
                 await self.agent.close()
             finally:
-                if holds_workspace:
+                if ticket is not None:
                     # A cancelled turn can still have a CLI process until close() returns.
-                    self.team.turn_lock.release()
+                    self.team.turn_lock.release(ticket)
 
-    async def work(self, prompt, *, team_turn=None):
+    async def work(self, prompt, *, team_turn=None, scope=None):
         if self.agent.closed:
             if team_turn:
                 team_turn.finish(False)
@@ -341,7 +371,7 @@ class Member:
                 raise TurnInterrupted()
             self.boundary()
             if self.turn_questions and not self.native_question:
-                self.team.add_text_questions(self, self.turn_questions, team_turn=team_turn)
+                self.team.add_text_questions(self, self.turn_questions, team_turn=team_turn, scope=scope)
                 waiting_for_answer = True
             if not self.posted and self.digest:
                 excerpt = " ".join(MARKER.sub("", self.digest).split()).encode("utf-8")
@@ -527,11 +557,15 @@ class Member:
                     self.streamed.discard(value)
             case "activity":
                 self.say(f"{value[0]} {value[1]}")
-            case "activity_delta":
+            case "thought":
+                self.say(value, "thought")
+            case "activity_delta" | "thought_delta":
                 key, label, chunk = value
-                OUTPUT.delta(self.name, ("activity", key), f"{self.label()} {label}", chunk, self.color, self.model)
-            case "activity_boundary":
-                OUTPUT.boundary(self.name, ("activity", value))
+                kind = "thought" if event == "thought_delta" else "activity"
+                OUTPUT.delta(self.name, (kind, key), f"{self.label()} {label}", chunk, self.color, self.model, kind=kind)
+            case "activity_boundary" | "thought_boundary":
+                kind = "thought" if event == "thought_boundary" else "activity"
+                OUTPUT.boundary(self.name, (kind, value))
             case "model" if isinstance(value, str) and value:
                 if self.model != value:
                     self.context_size = self.context_used = None
@@ -638,7 +672,9 @@ class Team:
         self.member_tasks = {}
         self.command_tasks = set()
         self.stopping = set()
-        self.turn_lock = asyncio.Lock()
+        self.stop_generation = 0
+        self.turn_lock = WorkGate()
+        self.deferred = deque()
         self.teamwork_task = None
         self.teamwork_status = ""
         self.teamwork_decisions = deque(maxlen=MAX_INBOX)
@@ -689,6 +725,7 @@ class Team:
             task.cancel()
 
     async def close(self):
+        self.deferred.clear()
         running = self.member_tasks.copy()
         for name in running:
             self.stop_member(name)
@@ -937,6 +974,7 @@ class Team:
         try:
             while True:
                 await asyncio.sleep(0.4)
+                self.dispatch_deferred()
                 for member in self.members.values():
                     if (not member.ready or not member.agent.can_steer or not member.steer_idle.is_set()
                             or any(request.member is member for request in self.questions.values())
@@ -1015,7 +1053,7 @@ class Team:
             if request.member is member and request.protocol_id is None:
                 self.discard_question(key)
 
-    def add_text_questions(self, member, questions, *, team_turn=None):
+    def add_text_questions(self, member, questions, *, team_turn=None, scope=None):
         self.remove_text_questions(member)
 
         def respond(answers):
@@ -1024,7 +1062,10 @@ class Team:
             prompt = "利用者があなたの質問に回答しました。\n\n" + "\n\n".join(lines)
             if team_turn is not None:
                 prompt += "\n\n回答を踏まえてチーム作業の現在の段階を続け、引き継ぎに必要な結果を返信にまとめてください。"
-                member.enqueue_prompt(TeamTurn(self.with_teamwork_decisions(prompt), team_turn.result))
+                member.enqueue_prompt(TeamTurn(self.with_teamwork_decisions(prompt), team_turn.result,
+                                               scope=team_turn.scope))
+            elif scope is not None:
+                member.enqueue_prompt(ParallelTurn(scope.prompt(self.cwd) + "\n\n" + prompt, scope))
             else:
                 member.enqueue_prompt(prompt)
             self.record_instruction([member.name], "\n".join(
@@ -1117,15 +1158,23 @@ class Team:
             show(str(error))
 
     def submit(self, targets, instruction, *, raw_input=None):
-        if self.teamwork_task is not None:
-            show("チーム作業中です。進行状況は /status、追加の判断は /decide")
-            return
         if not instruction or len(instruction.encode("utf-8")) > 8_000:
             show("指示は1〜8000 UTF-8バイトで入力してください")
             return
         if not targets:
             show("参加中の AI がいません。/join で参加できます")
             return
+        if self.teamwork_task is not None or self.deferred:
+            available = tuple(member for member in targets if not member.agent.closed)
+            if not available:
+                show("依頼先の接続は終了しました")
+                return
+            job = QueuedRequest(available, instruction)
+            self.defer_request(job, raw_input)
+            return
+        self.send_individual(targets, instruction, raw_input=raw_input)
+
+    def send_individual(self, targets, instruction, *, raw_input=None, recorded=False):
         accepted = []
         delayed = []
         for member in targets:
@@ -1134,7 +1183,6 @@ class Team:
             except ValueError as error:
                 member.say(str(error), "system")
                 continue
-            self.remove_text_questions(member)
             accepted.append(member.name)
             if not member.ready:
                 delayed.append(f"{member.name}（接続待ち）")
@@ -1142,7 +1190,8 @@ class Team:
                 reason = member.wait_reason(include_text=False) or "先の依頼が終了するまで"
                 delayed.append(f"{member.name}（{reason}）")
         if accepted:
-            self.record_instruction(accepted, instruction, raw_input=raw_input)
+            if not recorded:
+                self.record_instruction(accepted, instruction, raw_input=raw_input)
             show(f"依頼先 {'、'.join(accepted)}")
         if delayed:
             show(f"依頼を保留 {'、'.join(delayed)}")
@@ -1150,9 +1199,6 @@ class Team:
     def start_teamwork(self, instruction, *, raw_input, owner=None):
         if not instruction or len(instruction.encode("utf-8")) > 8_000:
             show("指示は1〜8000 UTF-8バイトで入力してください")
-            return
-        if self.teamwork_task is not None:
-            show(f"すでにチーム作業を受け付けています。{self.teamwork_status}  /status")
             return
         available = [member for member in self.members.values() if not member.agent.closed]
         if owner is not None and owner not in available:
@@ -1162,15 +1208,79 @@ class Team:
             self.submit(available, instruction, raw_input=raw_input)
             return
         owner = owner or available[0]
-        reviewers = [member for member in available if member is not owner]
-        self.record_instruction([owner.name, *(member.name for member in reviewers)], instruction,
-                                kind="teamwork", raw_input=raw_input)
+        members = (owner, *(member for member in available if member is not owner))
+        job = QueuedRequest(members, instruction, teamwork=True)
+        if self.teamwork_task is not None or self.deferred:
+            self.defer_request(job, raw_input)
+            return
+        self.record_instruction([member.name for member in members], instruction, kind="teamwork", raw_input=raw_input)
+        self.launch_teamwork(job)
+
+    def defer_request(self, job, raw_input):
+        names = [member.name for member in job.members]
+        kind = "teamwork" if job.teamwork else "message"
+        self.record_instruction(names, job.instruction, kind=kind, raw_input=raw_input)
+        self.deferred.append(job)
+        show(f"依頼を保留 {'、'.join(names)}（チームの順番待ち {len(self.deferred)}件）")
+
+    def dispatch_deferred(self):
+        while self.teamwork_task is None and self.deferred:
+            job = self.deferred[0]
+            available = tuple(member for member in job.members
+                              if self.members.get(member.name) is member and not member.agent.closed)
+            if any(member.prompts.full() for member in available):
+                return
+            self.deferred.popleft()
+            if job.teamwork:
+                if not available or available[0] is not job.members[0] or len(available) < 2:
+                    show("保留していたチーム依頼は担当者またはレビュー役の接続が終了しました")
+                else:
+                    self.launch_teamwork(QueuedRequest(available, job.instruction, teamwork=True))
+            elif available:
+                self.send_individual(available, job.instruction, recorded=True)
+            else:
+                show("保留していた依頼は宛先の接続が終了しました")
+
+    def launch_teamwork(self, job):
+        owner, *reviewers = job.members
         self.teamwork_status = f"チーム作業 順番待ち @{owner.name}"
         show(self.teamwork_status)
-        task = asyncio.create_task(self.coordinate(owner, reviewers, instruction))
+        task = asyncio.create_task(self.coordinate(owner, reviewers, job.instruction))
         self.teamwork_task = task
         self.command_tasks.add(task)
-        task.add_done_callback(self.command_tasks.discard)
+        task.add_done_callback(self.teamwork_finished)
+
+    def teamwork_finished(self, task):
+        self.command_tasks.discard(task)
+        if self.teamwork_task is task:
+            self.teamwork_status = ""
+            self.teamwork_task = None
+        self.dispatch_deferred()
+
+    def stop_all(self):
+        self.stop_generation += 1
+        self.turn_lock.notify()
+        queued = len(self.deferred)
+        self.deferred.clear()
+        teamwork = self.teamwork_task
+        if teamwork is not None:
+            teamwork.cancel()
+        stopped = []
+        for member in self.members.values():
+            queued += member.waiting_for_workspace
+            while not member.prompts.empty():
+                prompt = member.prompts.get_nowait()
+                if isinstance(prompt, TeamTurn):
+                    prompt.finish(False)
+                else:
+                    queued += 1
+            self.remove_text_questions(member)
+            if member.active and not member.interrupt_requested:
+                member.request_stop()
+                stopped.append(member.name)
+        if stopped or queued or teamwork is not None:
+            names = f" · {'、'.join(stopped)}" if stopped else ""
+            show(f"全体の中断を依頼しました{names} · 保留の取り消し {queued}件")
 
     def with_teamwork_decisions(self, prompt):
         if not self.teamwork_decisions:
@@ -1185,7 +1295,8 @@ class Team:
         show(self.teamwork_status)
         result = asyncio.get_running_loop().create_future()
         try:
-            member.enqueue_prompt(TeamTurn(self.with_teamwork_decisions(prompt), result))
+            scope = WorkScope(read_only=phase in {"計画", "計画レビュー"})
+            member.enqueue_prompt(TeamTurn(self.with_teamwork_decisions(prompt), result, scope=scope))
             done, _ = await asyncio.wait((result, worker), return_when=asyncio.FIRST_COMPLETED)
             return result.result() if result in done else ""
         except ValueError as error:
@@ -1200,8 +1311,7 @@ class Team:
         read_only = ("調査は読み取りのみで行い、ファイルや Git の状態に変更を加えないでください。"
                      "引き継ぐ文章には秘密情報や非表示の回答を含めないでください。")
         try:
-            while (self.turn_lock.locked() or any(member.has_work() for member in self.members.values())
-                   or self.questions or self.approvals):
+            while self.turn_lock.locked() or any(member.has_work() for member in self.members.values()):
                 await asyncio.sleep(0.1)
             plan = await self.work_stage(owner, "計画", f"{request}\n\n{read_only}\n"
                                          "実装担当として、目的・変更範囲・確認方法をレビュー役向けに整理してください。"
@@ -1315,6 +1425,31 @@ class Team:
         except (OSError, TimeoutError, ValueError) as error:
             show(f"差分を表示できませんでした: {error or 'Git から応答がありません'}")
 
+    def submit_parallel(self, text, raw_input):
+        name, remainder = (text.split(maxsplit=1) + ["", ""])[:2]
+        member = self.members.get(name[1:]) if name.startswith("@") else None
+        parts = re.split(r"\s+--\s+", remainder, maxsplit=1)
+        try:
+            if len(parts) == 2:
+                paths = shlex.split(parts[0])
+                read_only = bool(paths and paths[0] == "--read-only")
+                if read_only:
+                    paths.pop(0)
+                instruction = parts[1]
+            elif remainder.startswith("--read-only "):
+                paths, read_only = [], True
+                instruction = remainder.removeprefix("--read-only ").strip()
+            else:
+                raise ValueError("/parallel @名前 --read-only 指示 または /parallel @名前 パス -- 指示")
+            if member is None or not (read_only or paths) or not instruction or len(instruction.encode("utf-8")) > 8_000:
+                raise ValueError("参加中のAIと担当パス（または --read-only）、1〜8000バイトの指示を指定してください")
+            scope = WorkScope.from_paths(self.cwd, paths, read_only=read_only)
+            member.enqueue_prompt(ParallelTurn(scope.prompt(self.cwd) + "\n\n" + instruction, scope))
+            self.record_instruction([member.name], instruction, raw_input=raw_input)
+            show(f"並行依頼 @{member.name} · 担当範囲が空き次第開始します")
+        except (OSError, RuntimeError, ValueError) as error:
+            show(str(error))
+
     def command(self, line):
         line = line.strip()
         command, text = (line.split(maxsplit=1) + ["", ""])[:2]
@@ -1338,6 +1473,8 @@ class Team:
                 show(f"共有メモ {self.notebook.path}")
                 if self.history is not None:
                     show(f"会話履歴 {self.history.path}")
+                if self.deferred:
+                    show(f"チームの順番待ち {len(self.deferred)}件")
                 for member in self.members.values():
                     show(f"{member.status()} / メモ保留 {len(member.inbox)} 件"
                          f" / 受信枠超過 {member.dropped} 件 / 指示保留 {member.prompts.qsize()} 件",
@@ -1370,6 +1507,8 @@ class Team:
                     show(f"会話名を変更しました   {text}")
                 except (OSError, ValueError) as error:
                     show(str(error))
+            case "/stop" if text == "all":
+                self.stop_all()
             case "/stop" | "/compact" | "/review":
                 self.member_command(command, text)
             case "/diff":
@@ -1404,6 +1543,8 @@ class Team:
                     show("/team @名前 依頼 で参加中の実装担当を指定してください")
                 else:
                     self.start_teamwork(instruction, raw_input=line, owner=member)
+            case "/parallel":
+                self.submit_parallel(text, line)
             case "/all":
                 self.start_teamwork(text, raw_input=line)
             case "/join" | "/join-acp" | "/kick":
@@ -1480,7 +1621,7 @@ def resume_panel(choices, selected, size, current, busy):
     height, width = size
     count = min(8, max(1, height // 2 - 2))
     start = min(max(0, selected - count // 2), max(0, len(choices) - count))
-    panel = [f"会話を再開  {selected + 1}/{len(choices)}  ↑↓ 選択 · Enter · Esc"]
+    panel = [f"会話を再開  {selected + 1}/{len(choices)}  ↑↓ 選択 · Enter · Ctrl+G"]
     if busy and choices[selected][0] != current:
         panel.append("切り替えると現在の作業を停止します")
     for index in range(start, min(len(choices), start + count)):
@@ -1493,6 +1634,34 @@ def resume_panel(choices, selected, size, current, busy):
     return tuple(panel)
 
 
+def answer_panel(team, number, picker, size):
+    request = team.questions[number]
+    question = picker.question
+    height, width = size
+    heading = next(wrap(team.question_lines(number)[0], max(1, width - 1)))
+    description = next(wrap(" ".join(question.text.split()), max(1, width - 1)))
+    switch = " · Shift+← 次の質問" if len(team.questions) > 1 else ""
+    action = "送信" if len(request.answers) + 1 == len(request.questions) else "次の項目"
+    if picker.editing:
+        secret = "（非表示）" if question.secret else ""
+        return heading, question.text, f"自由入力{secret} · Enter {action} · Ctrl+G 閉じる{switch}"
+    labels = [label for label, _ in question.options] + ["自由入力"]
+    count = max(1, height // 2 - 4)
+    start = min(max(0, picker.focus - count // 2), max(0, len(labels) - count))
+    rows = []
+    for index in range(start, min(start + count, len(labels))):
+        cursor = "› " if index == picker.focus else "  "
+        check = ("[x] " if index in picker.checked else "[ ] ") if question.multi and index < len(question.options) else ""
+        label = f"{index + 1}. {labels[index]}" if index < len(question.options) else labels[index]
+        rows.append(next(wrap(cursor + check + label, max(1, width - 1))))
+    if picker.focus < len(question.options) and height >= 18:
+        detail = question.options[picker.focus][1]
+        if detail:
+            rows.append(next(wrap(detail, max(1, width - 1))))
+    multi = " · Space 選択" if question.multi else ""
+    return heading, description, *rows, f"↑↓ 移動{multi} · Enter {action} · Ctrl+G 閉じる{switch}"
+
+
 async def screen_console(team, args):
     terminal = OUTPUT.terminal
     loop = asyncio.get_running_loop()
@@ -1500,6 +1669,7 @@ async def screen_console(team, args):
     cursor = 0
     answering = False
     question = None
+    picker = None
     draft = ("", 0)
     notice = ""
     recall = InputRecall()
@@ -1509,29 +1679,25 @@ async def screen_console(team, args):
     refresh_at = 0.0
     while True:
         request = team.questions.get(question) if answering else None
+        if answering and request is None and team.questions:
+            question, request = next(iter(team.questions.items()))
+            picker = None
+            text, cursor = "", 0
         current = request.current() if request is not None else None
+        if current is not None and (picker is None or picker.question is not current):
+            picker = QuestionPicker(current)
         if answering and current is None:
             text, cursor = "", 0
         now = loop.time()
         if now >= refresh_at:
             panel = ()
             if answering:
-                switch = " · Shift+左 次の質問" if len(team.questions) > 1 else ""
                 if current is not None:
-                    action = "送信" if len(request.answers) + 1 == len(request.questions) else "次の項目へ"
-                    input_help = "自由入力"
-                    if current.options:
-                        input_help = "番号か自由入力"
-                        if current.multi:
-                            input_help += "（複数は 1,3）"
-                    if current.secret:
-                        input_help += "（非表示）"
-                    controls = f"Enter {action} · Esc 依頼欄{switch}  {input_help}"
-                    panel = (*team.question_lines(question), controls)
+                    panel = answer_panel(team, question, picker, terminal.size())
                 else:
                     heading = ("回答待ちの質問はありません" if question is None
                                else f"質問 #{question} の受付は終了しました")
-                    controls = "Esc 依頼欄"
+                    controls = "Ctrl+G 依頼欄 · Esc 全体停止"
                     if team.questions:
                         controls += " · Shift+左 質問を開く"
                     panel = (heading, controls)
@@ -1548,14 +1714,25 @@ async def screen_console(team, args):
         if key is None:
             await asyncio.sleep(1 / 60)
             continue
+        if key == "\x0f":
+            OUTPUT.toggle_thoughts()
+            continue
+        if key == "\x1b":
+            team.stop_all()
+            choices = []
+            if answering:
+                answering = False
+                question = picker = None
+                text, cursor = draft
+            continue
         if choices:
             match key:
+                case "\x07":
+                    choices = []
                 case Key.UP:
                     selected = max(0, selected - 1)
                 case Key.DOWN:
                     selected = min(len(choices) - 1, selected + 1)
-                case "\x1b":
-                    choices = []
                 case "\r" | Key.SUBMIT:
                     path, _, _ = choices[selected]
                     choices = []
@@ -1596,31 +1773,44 @@ async def screen_console(team, args):
                 elif current is not None and len(numbers) < 2:
                     continue
                 elif text:
-                    notice = "入力中の回答があります。Enter で確定、Esc で依頼欄へ"
+                    notice = "入力中の回答があります。Enter で確定、Ctrl+G で依頼欄へ"
                     continue
                 if numbers:
                     question = (numbers[(numbers.index(question) + 1) % len(numbers)]
                                 if current is not None else numbers[0])
+                picker = None
                 text, cursor = "", 0
-            case "\x1b" if answering:
+            case "\x07" if answering:
                 answering = False
-                question = None
+                question = picker = None
                 text, cursor = draft
             case "\r" | Key.SUBMIT if current is not None:
                 try:
-                    team.answer_question(question, text, from_panel=True)
+                    answer = text if picker.editing else picker.answer()
+                    if answer is None:
+                        continue
+                    team.answer_question(question, answer, from_panel=True)
                 except (OSError, ProtocolError, ValueError) as error:
                     notice = str(error)
                 else:
                     if question in team.questions:
+                        picker = None
                         text, cursor = "", 0
                     else:
                         answering = False
-                        question = None
+                        question = picker = None
                         text, cursor = draft
             case Key.EOF:
                 return
             case _ if answering and current is None:
+                continue
+            case Key.UP | Key.DOWN | "\t" if picker is not None and not picker.editing:
+                picker.move(-1 if key == Key.UP else 1)
+            case " " if picker is not None and not picker.editing and current.multi:
+                picker.toggle()
+            case "," if picker is not None and not picker.editing and current.multi:
+                continue
+            case _ if picker is not None and not picker.editing and isinstance(key, str) and picker.shortcut(key):
                 continue
             case "\r" | Key.SUBMIT:
                 line = text.strip()
@@ -1628,12 +1818,11 @@ async def screen_console(team, args):
                     answering = True
                     draft = "", 0
                     question = next(iter(team.questions), None)
+                    picker = None
                     text, cursor = "", 0
                     continue
                 if line and team.questions and not line.startswith(("/", "@")):
-                    notice = "回答は Shift+左 または /questions"
-                    if team.teamwork_task is None:
-                        notice += "。チームへの依頼は /all"
+                    notice = "回答は Shift+左 または /questions。チームへの依頼は /all"
                     continue
                 if not team.command(text):
                     return
@@ -1681,6 +1870,8 @@ async def screen_console(team, args):
                 else:
                     OUTPUT.footer_view += 1
             case _ if isinstance(key, str) and (key.isprintable() or key == "\n") and len(text) < 8000:
+                if picker is not None:
+                    picker.editing = True
                 text = text[:cursor] + key + text[cursor:]
                 cursor += len(key)
 

@@ -5,16 +5,18 @@ import re
 QUESTION_MARKER = re.compile(r"^ {0,3}\[\[question:[ \t]*(.+?)\]\][ \t]*$")
 QUESTION_SECTION = re.compile(
     r"^ {0,3}(?:#{1,6}[ \t]+)?(?:\*\*)?"
-    r"(?:決めてほしいこと|判断してほしいこと|確認したいこと|質問(?:事項)?|Questions)"
+    r"(?:決めてほしいこと|判断してほしいこと|確認したいこと|利用者への質問|ユーザーへの質問|質問(?:事項)?|Questions)"
     r"(?=$|[ \t:：()（）*])", re.IGNORECASE,
 )
 QUESTION_ITEM = re.compile(r"^ {0,3}(?:[0-9]{1,2}[.)]|[-+*])[ \t]+(\S.*)")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+DIRECT_QUESTION = re.compile(r"(?:どちら|どれ|いずれ|ご希望|よいですか|いいですか|よろしいですか|しますか|でしょうか)")
 
 
 def text_questions(text):
     markers, items = [], []
     fence = ""
+    last = ""
     in_section = False
     continuing = False
     for line in text.splitlines():
@@ -29,6 +31,8 @@ def text_questions(text):
             continue
         if fence:
             continue
+        if line.strip():
+            last = line.strip()
         if question := QUESTION_MARKER.fullmatch(line):
             markers.append(question[1].strip())
         elif QUESTION_SECTION.match(line):
@@ -45,6 +49,8 @@ def text_questions(text):
                 items[-1] += " " + line.strip()
             else:
                 in_section = False
+    if not markers and not items and not fence and last.endswith(("?", "？")) and DIRECT_QUESTION.search(last):
+        items.append(last)
     questions = dict.fromkeys(question for question in (markers or items) if question)
     return tuple(Question(str(i), question, ()) for i, question in enumerate(questions, 1))
 
@@ -69,6 +75,38 @@ class Question:
                 raise ValueError("この質問は選択肢を1つだけ選べます")
             return [self.options[value - 1][0] for value in numbers]
         return [text]
+
+
+class QuestionPicker:
+    def __init__(self, question):
+        self.question = question
+        self.focus = 0
+        self.checked = set()
+        self.editing = question.secret or not question.options
+
+    def move(self, step):
+        self.focus = (self.focus + step) % (len(self.question.options) + 1)
+
+    def shortcut(self, key):
+        if not (len(key) == 1 and key in "123456789" and int(key) <= len(self.question.options)):
+            return False
+        self.focus = int(key) - 1
+        if self.question.multi:
+            self.toggle()
+        return True
+
+    def toggle(self):
+        if self.focus < len(self.question.options):
+            self.checked.symmetric_difference_update({self.focus})
+
+    def answer(self):
+        if self.focus == len(self.question.options):
+            self.editing = True
+            return None
+        if self.question.multi and not self.checked:
+            raise ValueError("Space または番号で選択してください")
+        selected = sorted(self.checked) if self.question.multi else [self.focus]
+        return ",".join(str(index + 1) for index in selected)
 
 
 def parse_questions(items, key_field):

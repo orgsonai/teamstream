@@ -171,6 +171,63 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             closed.set()
         await asyncio.wait_for(next_started.wait(), 1)
 
+    async def test_requests_sent_during_teamwork_are_delivered_after_that_job(self):
+        self.team.members = {name: self.team.members[name] for name in ("editor", "design")}
+        planned = asyncio.Event()
+        release = asyncio.Event()
+        continued = asyncio.Event()
+
+        async def edit(prompt):
+            if "実装担当として、目的" in prompt:
+                planned.set()
+                await release.wait()
+            editor.emit("final_text", ("reply", "作業結果"))
+
+        async def review(prompt):
+            if "別の依頼" in prompt:
+                continued.set()
+            reviewer.emit("final_text", ("reply", "レビュー結果"))
+
+        editor = self.connect("editor", edit)
+        reviewer = self.connect("design", review)
+        self.team.command("最初の依頼")
+        await asyncio.wait_for(planned.wait(), 1)
+        self.team.command("@design 作業中に送った別の依頼")
+        self.assertEqual(len(self.team.deferred), 1)
+        self.assertFalse(continued.is_set())
+        release.set()
+        await asyncio.wait_for(continued.wait(), 1)
+        self.assertFalse(self.team.deferred)
+
+    async def test_parallel_scopes_overlap_only_when_paths_are_disjoint_and_stop_all_clears_the_queue(self):
+        concurrent = {name: asyncio.Event() for name in ("editor", "design", "review")}
+        ended = asyncio.Event()
+
+        def hold(name):
+            async def prompt(_):
+                concurrent[name].set()
+                await ended.wait()
+                raise TurnInterrupted()
+            return prompt
+
+        for name in concurrent:
+            member = self.connect(name, hold(name))
+            member.agent.interrupt = AsyncMock(return_value=True)
+        self.team.command("/parallel @editor src -- 作業1")
+        self.team.command("/parallel @design tests -- 作業2")
+        self.team.command("/parallel @review src/settings.py -- 作業3")
+        await asyncio.wait_for(asyncio.gather(concurrent["editor"].wait(), concurrent["design"].wait()), 1)
+        self.assertFalse(concurrent["review"].is_set())
+        self.team.stop_all()
+        await self.team.members["editor"].stop_task
+        await self.team.members["design"].stop_task
+        self.team.members["editor"].agent.interrupt.assert_awaited_once()
+        self.team.members["design"].agent.interrupt.assert_awaited_once()
+        self.team.members["review"].agent.interrupt.assert_not_called()
+        ended.set()
+        await asyncio.sleep(0)
+        self.assertFalse(concurrent["review"].is_set())
+
     async def test_finished_public_text_and_instruction_are_saved_outside_the_notebook(self):
         history = ChatHistory(self.path / "memo.md")
         self.team.history = history
@@ -298,6 +355,27 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
         self.assertIn("回答待ちの質問はありません", [visible(row) for row in terminal.update.call_args.args[1]])
+
+    async def test_shift_left_waits_for_questions_then_selects_multiple_choices(self):
+        terminal = Mock()
+        terminal.size.return_value = (22, 68)
+        member = self.team.members["design"]
+        respond = Mock()
+        questions = parse_questions([{"id": "choices", "question": "どれを使いますか？", "multiSelect": True,
+                                    "options": [{"label": "青"}, {"label": "緑"}, {"label": "赤"}]}], "id")
+        keys = iter([Key.SHIFT_LEFT, None, "new", None, " ", Key.DOWN, Key.DOWN, " ", "\r", None, Key.EOF])
+
+        def key():
+            value = next(keys)
+            if value == "new":
+                self.team.add_question(member, questions, respond, "request")
+                return None
+            return value
+
+        terminal.read_key.side_effect = key
+        with patch("teamstream.OUTPUT", Display(terminal)), patch("teamstream.show", wraps=show):
+            await screen_console(self.team, SimpleNamespace())
+        respond.assert_called_once_with({"choices": ["青", "赤"]})
 
     async def test_new_instruction_reports_when_a_question_blocks_the_target(self):
         claude = self.team.members["design"]
@@ -868,6 +946,19 @@ class StatusAndResume(unittest.TestCase):
         self.assertIn("\x1b[35msonnet\x1b[39m", rows[3])
         display.set_view("all")
         self.assertEqual([visible(row) for row in display.drain(50)], ["── 全体 ──", "ツールの出力"])
+
+    def test_thoughts_can_be_toggled_separately_from_tool_logs(self):
+        display = Display(Mock())
+        display.write("CLIの思考要約", "codex", "thought")
+        display.write("ツールの出力", "codex", "activity")
+        self.assertEqual(display.drain(50), [])
+        display.toggle_thoughts()
+        rows = [visible(row) for row in display.drain(50)]
+        self.assertIn("CLIの思考要約", rows)
+        self.assertNotIn("ツールの出力", rows)
+        display.toggle_thoughts()
+        display.write("次の要約", "codex", "thought")
+        self.assertNotIn("次の要約", display.drain(50))
 
 
 class LaunchSelection(unittest.TestCase):

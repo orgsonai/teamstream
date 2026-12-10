@@ -178,7 +178,7 @@ class Entry:
     def header(self):
         if self.kind in {"instruction", "answer"}:
             return Line(self.heading, style="1;97;100", fill=True)
-        return Line(self.heading, self.color, self.model, "1" if self.kind != "activity" else "")
+        return Line(self.heading, self.color, self.model, "1" if self.kind not in {"activity", "thought"} else "")
 
     def lines(self, start=0):
         if self.heading:
@@ -194,7 +194,7 @@ class Entry:
             yield Line(self.text[start:], style="97;100", fill=True)
         else:
             yield Line(self.text[start:], 0 if self.heading else self.color, self.model)
-        if self.heading and self.kind != "activity":
+        if self.heading and self.kind not in {"activity", "thought"}:
             yield Line("")
 
 
@@ -208,6 +208,7 @@ class Display:
         self.partial = ""
         self.fence = ""
         self.view = "chat" if self.interactive else "all"
+        self.thoughts = False
         self.last_status = None
         self.footer_view = 0
 
@@ -220,6 +221,8 @@ class Display:
         return VIEW_LABELS.get(self.view, self.view)
 
     def shows(self, entry):
+        if entry.kind == "thought":
+            return self.thoughts and (self.view in {"chat", "all"} or self.view == entry.author)
         if self.view == "history":
             return entry.kind in {"instruction", "answer", "message", "note", "excerpt"}
         return (self.view == "all" or entry.kind == "system"
@@ -313,6 +316,16 @@ class Display:
                 start = 0
             self.pending.extend(entry.lines(start))
             entry.shown = len(entry.text)
+
+    def toggle_thoughts(self):
+        self.finish_live()
+        self.thoughts = not self.thoughts
+        self.pending.append(Line(f"公開思考・進捗 {'ON' if self.thoughts else 'OFF'}", style="1"))
+        if self.thoughts:
+            for entry in self.entries:
+                if entry.kind == "thought" and self.shows(entry) and entry.shown != len(entry.text):
+                    self.pending.extend(entry.lines(entry.shown or 0))
+                    entry.shown = len(entry.text)
 
     def drain(self, columns):
         rows = [row for line in self.pending for row in line.rows(columns)]

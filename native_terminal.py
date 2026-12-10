@@ -27,7 +27,7 @@ KEYS = {
     "\x1b[C": Key.RIGHT, "\x1bOC": Key.RIGHT,
     "\x1b[A": Key.UP, "\x1bOA": Key.UP,
     "\x1b[B": Key.DOWN, "\x1bOB": Key.DOWN,
-    "\x1b[1;2D": Key.SHIFT_LEFT,
+    "\x1b[1;2D": Key.SHIFT_LEFT, "\x1b[2D": Key.SHIFT_LEFT,
     "\x1b[H": Key.HOME, "\x1bOH": Key.HOME, "\x1b[1~": Key.HOME, "\x1b[7~": Key.HOME,
     "\x1b[F": Key.END, "\x1bOF": Key.END, "\x1b[4~": Key.END, "\x1b[8~": Key.END,
     "\x1b[3~": Key.DELETE,
@@ -58,7 +58,7 @@ class NativeTerminal:
         mode = termios.tcgetattr(self.input)
         # Preserve Enter (CR) and Ctrl+J (LF) as distinct input.
         mode[0] &= ~(termios.ICRNL | termios.INLCR | termios.IGNCR)
-        mode[3] &= ~(termios.ICANON | termios.ECHO)
+        mode[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN)
         mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
         termios.tcsetattr(self.input, termios.TCSANOW, mode)
         return self
@@ -90,9 +90,12 @@ class NativeTerminal:
         if match and not any(code.startswith(self.keys) for code in KEYS):
             self.keys = self.keys[match.end():]
         elif len(self.keys) > 1 and self.keys[1] not in "[O":
-            self.keys = self.keys[1:]
-            self.escape_since = None
-            return "\x1b"
+            if self.keys[1] == "\x1b":
+                self.keys = self.keys[1:]
+                self.escape_since = None
+                return "\x1b"
+            # Keep Alt chords distinct from a standalone Esc.
+            self.keys = self.keys[2:]
         else:
             now = time.monotonic()
             if self.escape_since is None:
