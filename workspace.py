@@ -87,7 +87,7 @@ class Workspace:
             timestamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
             self.notebook = (notebook.expanduser().resolve() if notebook is not None
                              else self.directory / f"{timestamp}.md")
-            self.data = {"cwd": str(cwd), "participants": {}, "share": False}
+            self.data = {"cwd": str(cwd), "participants": {}, "share": True}
 
     @property
     def metadata(self):

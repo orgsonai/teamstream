@@ -47,12 +47,12 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.members = {editor.name: editor}
         instruction = "プロジェクトの確認お願いします"
         self.team.command(instruction)
-        self.assertEqual(editor.prompts.get_nowait(), instruction)
+        self.assertEqual(editor.prompts.popleft(), instruction)
         self.book.record.assert_not_called()
 
         self.team.command("/note 確認範囲は設定だけ")
         self.assertEqual(self.book.record.call_args.args[0].text, "確認範囲は設定だけ")
-        self.assertTrue(editor.prompts.empty())
+        self.assertFalse(editor.prompts)
 
     def connect(self, name, prompt, *, close=None):
         member = self.team.members[name]
@@ -62,6 +62,115 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.start_member(member)
         self.addAsyncCleanup(self.team.close)
         return member
+
+    async def test_addressed_memo_starts_an_idle_agent_once_and_leaves_its_report_passive(self):
+        sending = asyncio.Event()
+        release = asyncio.Event()
+        completed = asyncio.Event()
+
+        async def delegate(_):
+            for chunk in ("```\n[[memo @editor: 書式例]]\n```\n", "[[memo @editor: 二本指の\n",
+                          "調査をお願いします]", "]\n[[memo @editor: 二本指の 調査をお願いします]]"):
+                design.emit("text", ("reply", chunk))
+            sending.set()
+            await release.wait()
+
+        async def investigate(prompt):
+            self.assertIn("参加者 @design", prompt)
+            self.assertIn("二本指の 調査をお願いします", prompt)
+            editor.emit("final_text", ("result", "[[memo @design: 調査結果]]"))
+            completed.set()
+
+        design = self.connect("design", delegate)
+        editor = self.connect("editor", investigate)
+        self.team.command("@design editor に原因を調べてもらってください")
+        await asyncio.wait_for(sending.wait(), 1)
+        self.assertEqual(len(editor.prompts), 1)
+        editor.agent.prompt.assert_not_awaited()
+        release.set()
+        await asyncio.wait_for(completed.wait(), 1)
+        design.agent.prompt.assert_awaited_once()
+        editor.agent.prompt.assert_awaited_once()
+        self.assertEqual([call.args[0].kind for call in self.book.record.call_args_list], ["AI依頼", "AIメモ"])
+        self.assertEqual(design.inbox[-1].text, "調査結果")
+
+    async def test_disabling_sharing_cancels_queued_ai_work_and_keeps_user_work(self):
+        sending = asyncio.Event()
+        release = asyncio.Event()
+        invoked = asyncio.Event()
+
+        async def delegate(_):
+            design.emit("final_text", ("reply", "[[memo @editor: 調査してください]]"))
+            sending.set()
+            await release.wait()
+
+        async def investigate(prompt):
+            self.assertIn("利用者の別の依頼", prompt)
+            invoked.set()
+
+        design = self.connect("design", delegate)
+        editor = self.connect("editor", investigate)
+        self.team.command("@design 代理で依頼してください")
+        await asyncio.wait_for(sending.wait(), 1)
+        self.team.command("@editor 利用者の別の依頼")
+        self.team.command("/share off")
+        self.team.command("/share on")
+        self.assertEqual(list(editor.prompts), ["利用者の別の依頼"])
+        release.set()
+        await asyncio.wait_for(invoked.wait(), 1)
+        editor.agent.prompt.assert_awaited_once()
+
+    async def test_user_priority_interrupts_the_target_and_leaves_pending_requests(self):
+        started, interrupted, finished = (asyncio.Event() for _ in range(3))
+        calls = []
+
+        async def prompt(text):
+            calls.append(text.split("\n\n")[-1])
+            if len(calls) == 1:
+                started.set()
+                await interrupted.wait()
+                raise TurnInterrupted()
+            if len(calls) == 3:
+                finished.set()
+
+        async def interrupt():
+            interrupted.set()
+            return True
+
+        editor = self.connect("editor", prompt)
+        editor.agent.interrupt = AsyncMock(side_effect=interrupt)
+        self.team.command("@editor 実行中の依頼")
+        await asyncio.wait_for(started.wait(), 1)
+        self.team.command("@editor 先に保留した依頼")
+        self.team.command("/interrupt @editor 至急の依頼")
+        await asyncio.wait_for(finished.wait(), 1)
+        editor.agent.interrupt.assert_awaited_once()
+        self.assertEqual(calls, ["実行中の依頼", "至急の依頼", "先に保留した依頼"])
+
+    async def test_user_priority_passes_a_request_already_waiting_for_the_workspace(self):
+        held, release, finished = (asyncio.Event() for _ in range(3))
+        calls = []
+
+        async def hold(_):
+            held.set()
+            await release.wait()
+
+        async def prompt(text):
+            calls.append(text.split("\n\n")[-1])
+            if len(calls) == 2:
+                finished.set()
+
+        self.connect("design", hold)
+        editor = self.connect("editor", prompt)
+        self.team.command("@design 作業先を使用中")
+        await asyncio.wait_for(held.wait(), 1)
+        self.team.command("@editor 先に保留した依頼")
+        await asyncio.sleep(0)
+        self.assertTrue(editor.waiting_for_workspace)
+        self.team.command("/interrupt @editor 至急の依頼")
+        release.set()
+        await asyncio.wait_for(finished.wait(), 1)
+        self.assertEqual(calls, ["至急の依頼", "先に保留した依頼"])
 
     async def test_teamwork_passes_plan_to_reviewers_and_both_opinions_to_the_owner(self):
         calls = []
@@ -309,7 +418,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         response = claude.agent.write.call_args.args[0]["response"]
         self.assertEqual(response["request_id"], "tool-1")
         self.assertEqual(response["response"]["updatedInput"]["answers"], {"色は？": "緑", "項目は？": "A, B"})
-        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+        self.assertFalse(any(member.prompts for member in self.team.members.values()))
 
     async def test_question_cancel_does_not_submit_an_answer(self):
         editor = self.team.members["editor"]
@@ -338,7 +447,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         first.assert_not_called()
         second.assert_called_once_with({"lang": ["Rust"]})
-        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+        self.assertFalse(any(member.prompts for member in self.team.members.values()))
         overlays = [tuple(map(visible, call.args[1])) for call in terminal.update.call_args_list]
         self.assertTrue(any("チームへの依頼は /all" in "".join(panel) for panel in overlays))
         self.assertTrue(any("質問 #2 · design（1/1）" in panel and "回答> " in panel for panel in overlays))
@@ -353,7 +462,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         with patch("teamstream.OUTPUT", Display(terminal)):
             await screen_console(self.team, SimpleNamespace())
 
-        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+        self.assertFalse(any(member.prompts for member in self.team.members.values()))
         self.assertIn("回答待ちの質問はありません", [visible(row) for row in terminal.update.call_args.args[1]])
 
     async def test_shift_left_waits_for_questions_then_selects_multiple_choices(self):
@@ -415,7 +524,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             self.team.command("@design 確認してください")
         self.assertEqual(display.call_args.args[0], "依頼を保留 design（回答待ち #1）")
         self.assertIn("依頼保留 1件", claude.status("/"))
-        self.assertEqual(claude.prompts.get_nowait(), "確認してください")
+        self.assertEqual(claude.prompts.popleft(), "確認してください")
 
     async def test_secret_answers_stay_out_of_answer_history(self):
         self.team.history = ChatHistory(self.path / "memo.md")
@@ -466,14 +575,14 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         await editor.work("確認してください")
         self.assertIn("Shift+左", self.team.question_banner()[-1])
         self.team.answer_question(1, "x86_64\nまず手元で確認")
-        self.assertTrue(editor.prompts.empty())
+        self.assertFalse(editor.prompts)
         self.assertIn("命令変換", self.team.question_lines(1)[1])
         self.team.answer_question(1, "対象外")
         self.assertFalse(self.team.questions)
-        follow_up = editor.prompts.get_nowait()
+        follow_up = editor.prompts.popleft()
         self.assertIn("回答 x86_64\nまず手元で確認", follow_up)
         self.assertIn("回答 対象外", follow_up)
-        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+        self.assertFalse(any(member.prompts for member in self.team.members.values()))
 
     async def test_resume_restores_only_unanswered_text_questions(self):
         self.team.history = ChatHistory(self.path / "memo.md")
@@ -531,7 +640,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         editor.finish_work()
 
         self.team.command("/compact @editor")
-        self.assertIs(editor.prompts.get_nowait(), COMPACT)
+        self.assertIs(editor.prompts.popleft(), COMPACT)
         editor.agent.compact = AsyncMock()
         self.team.command("/decide 旧形式も維持する")
         await editor.compact()
@@ -544,8 +653,8 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
     async def test_review_sends_instructions_to_the_selected_ai(self):
         editor = self.team.members["editor"]
         self.team.command("/review @editor 互換性")
-        self.assertIn("追加の観点 互換性", editor.prompts.get_nowait())
-        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+        self.assertIn("追加の観点 互換性", editor.prompts.popleft())
+        self.assertFalse(any(member.prompts for member in self.team.members.values()))
 
     async def test_claude_interrupt_and_compact_use_distinct_protocol_messages(self):
         agent = self.team.members["design"].agent
