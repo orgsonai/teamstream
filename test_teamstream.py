@@ -390,18 +390,21 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("F3" in row and "/thoughts" in row for row in transcript))
         self.assertEqual(terminal.update.call_args.args[1][-1], "依頼> 下書き")
 
-    async def test_thoughts_use_f3_and_command_independently_of_sharing(self):
+    async def test_sharing_and_thoughts_shortcuts_toggle_independently(self):
         terminal = Mock()
         terminal.size.return_value = (26, 70)
-        terminal.read_key.side_effect = ["\x0f", Key.F3, None, Key.EOF]
+        terminal.read_key.side_effect = ["\x0f", "\x19", None, Key.EOF]
         display = Display(terminal)
         with patch("teamstream.OUTPUT", display):
             await screen_console(self.team, SimpleNamespace())
             self.assertTrue(display.thoughts)
-            self.assertTrue(self.team.enabled)
+            self.assertFalse(self.team.enabled)
             self.team.command("/thoughts")
-        self.assertFalse(display.thoughts)
-        self.assertTrue(self.team.enabled)
+            self.assertFalse(display.thoughts)
+            self.assertFalse(self.team.enabled)
+            self.team.command("/share toggle")
+            self.assertTrue(self.team.enabled)
+            self.assertFalse(display.thoughts)
 
     async def test_new_instruction_reports_when_a_question_blocks_the_target(self):
         claude = self.team.members["design"]
@@ -914,6 +917,44 @@ class StatusAndResume(unittest.TestCase):
         self.assertEqual("".join(visible(line) for line in rows), "x86_64 `**文字**` と 推奨です")
         self.assertEqual(sum(line.count("\x1b[1m") for line in rows), 3)
 
+    def test_table_rows_render_as_labeled_blocks_in_live_and_history_views(self):
+        url = "https://example.com/a/long/reference/file.html"
+        content = ("| 操作 | 扱い | 資料 |\n| --- | --- | --- |\n"
+                   f"| 開く | **専用領域に反映** | [API資料]({url}) |\n"
+                   "| `a|b` | 終了時に反映 | — |")
+        display = Display(Mock())
+        first, rest = content.split("専用", 1)
+        display.delta("editor", "reply", "[editor]", first + "専用", 0, kind="message")
+        display.delta("editor", "reply", "[editor]", rest, 0, kind="message")
+        display.boundary("editor")
+        live = display.drain(36)
+        display.set_view("history")
+        history = display.drain(36)
+        for rows in (live, history):
+            pretty = [visible(row) for row in rows]
+            self.assertIn("開く", pretty)
+            self.assertIn("  扱い  専用領域に反映", pretty)
+            self.assertIn("  資料  API資料", pretty)
+            self.assertIn("`a|b`", pretty)
+            self.assertNotIn("---", "\n".join(pretty))
+            self.assertFalse(any("https://" in row for row in pretty))
+            self.assertTrue(any(f"\x1b]8;;{url}\x1b\\API資料\x1b]8;;\x1b\\" in row for row in rows))
+
+    def test_table_excerpt_can_start_at_the_divider(self):
+        display = Display(Mock())
+        display.write("| --- | --- |\n| 削除 | 終了時に記録します。 |\n| 書き込み | 変更時に記録します。 |",
+                      kind="message")
+        rows = display.drain(30)
+        self.assertEqual([visible(row) for row in rows], [
+            "削除", "  終了時に記録します。", "", "書き込み", "  変更時に記録します。", "",
+        ])
+        self.assertTrue(rows[0].startswith("\x1b[1m"))
+
+    def test_table_like_text_inside_code_is_literal(self):
+        display = Display(Mock())
+        display.write("~~~\n| a | b |\n| --- | --- |\n| x | y |\n~~~", kind="message")
+        self.assertEqual(display.drain(50), ["~~~", "| a | b |", "| --- | --- |", "| x | y |", "~~~"])
+
     def test_editor_wraps_and_positions_the_cursor_in_a_multiline_draft(self):
         rows, row, col = editor_rows("最初\n次の行", 4, 12, "> ", 3)
         self.assertEqual(rows, ["> 最初", "  次の行"])
@@ -985,6 +1026,17 @@ class StatusAndResume(unittest.TestCase):
         display.toggle_thoughts()
         display.write("次の要約", "codex", "thought")
         self.assertNotIn("次の要約", display.drain(50))
+
+    def test_opening_thoughts_shows_reasoning_in_other_views(self):
+        for view in ("notes", "history"):
+            with self.subTest(view=view):
+                display = Display(Mock())
+                display.set_view(view)
+                display.drain(50)
+                display.write("公開された要約", "codex", "thought")
+                self.assertEqual(display.drain(50), [])
+                display.toggle_thoughts()
+                self.assertIn("公開された要約", [visible(row) for row in display.drain(50)])
 
 
 class LaunchSelection(unittest.TestCase):

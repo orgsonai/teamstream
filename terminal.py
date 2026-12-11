@@ -13,7 +13,13 @@ from questions import FENCE, QUESTION_MARKER
 TERMINAL_ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 VIEW_LABELS = {"chat": "会話", "all": "全体", "notes": "共有メモ", "history": "履歴"}
 MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(?=\S)")
-INLINE = re.compile(r"\\[\\`*]|(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)|(?P<strong>(?<!\*)\*\*(?!\*))")
+INLINE_CODE = r"(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)"
+LINK_TARGET = r"https?://[^\s()<>{}]+"
+INLINE = re.compile(r"\\[\\`*]|" + INLINE_CODE + r"|\]\(" + LINK_TARGET
+                    + r"\)|(?P<strong>(?<!\*)\*\*(?!\*))")
+LINKS = re.compile(r"\\[\[`]|" + INLINE_CODE + r"|\[(?P<label>[^\]\n]+)\]\((?P<url>" + LINK_TARGET + r")\)")
+TABLE_TOKEN = re.compile(INLINE_CODE + r"|\\\||(?P<pipe>\|)")
+TABLE_RULE = re.compile(r":?-{3,}:?")
 
 
 def visible(text):
@@ -68,42 +74,65 @@ def wrap_model(text, width, color=0, model=None):
         offset += 1
 
 
-def strong_spans(text):
-    parts, spans = [], []
+def strong_ranges(text):
     opening = None
-    start = length = 0
     for token in INLINE.finditer(text):
         if not token["strong"]:
             continue
         if opening is not None and not text[token.start() - 1].isspace():
-            before = text[start:opening - 2]
-            bold = text[opening:token.start()]
-            parts.extend((before, bold))
-            first = length + len(before)
-            length = first + len(bold)
-            spans.append((first, length))
-            start = token.end()
+            yield opening, token.start()
             opening = None
         elif opening is None and token.end() < len(text) and not text[token.end()].isspace():
             opening = token.end()
-    return "".join((*parts, text[start:])), spans
 
 
-def bold_rows(text, columns, full_line=False):
+def inline_styles(text, full_line):
+    bold = list(strong_ranges(text))
+    links = [match for match in LINKS.finditer(text) if match["url"]]
+    if not bold and not links:
+        return text, []
+    hidden = bytearray(len(text))
+    for start, end in bold:
+        hidden[start - 2:start] = b"\1\1"
+        hidden[end:end + 2] = b"\1\1"
+    for link in links:
+        start, end = link.span("label")
+        hidden[link.start():start] = b"\1" * (start - link.start())
+        hidden[end:link.end()] = b"\1" * (link.end() - end)
+    positions = [0]
+    plain = []
+    for char, omit in zip(text, hidden):
+        if not omit:
+            plain.append(char)
+        positions.append(len(plain))
+    spans = [] if full_line else [(positions[start], positions[end], "\x1b[1m", "\x1b[22m") for start, end in bold]
+    for link in links:
+        start, end = link.span("label")
+        spans.append((positions[start], positions[end], f"\x1b]8;;{link['url']}\x1b\\", "\x1b]8;;\x1b\\"))
+    return "".join(plain), spans
+
+
+def markdown_rows(text, columns, full_line=False, indent=0):
+    prefix = " " * min(indent, max(0, columns - 2))
     for paragraph in visible(text).expandtabs(4).split("\n"):
-        plain, spans = strong_spans(paragraph)
+        plain, spans = inline_styles(paragraph, full_line)
         offset = 0
-        for row in wrap(plain, columns):
+        for row in wrap(plain, max(1, columns - len(prefix))):
+            events = {}
+            for start, end, opening, closing in spans:
+                first, stop = max(0, start - offset), min(len(row), end - offset)
+                if first < stop:
+                    events.setdefault(first, []).append(opening)
+                    events.setdefault(stop, []).append(closing)
+            parts = [prefix, "\x1b[1m" if full_line else ""]
+            last = 0
+            for position, codes in sorted(events.items()):
+                parts.extend((row[last:position], *codes))
+                last = position
+            parts.append(row[last:])
             if full_line:
-                yield "\x1b[1m" + row + "\x1b[0m"
-            else:
-                parts, last = [], 0
-                for start, end in spans:
-                    first, stop = max(0, start - offset), min(len(row), end - offset)
-                    if first < stop:
-                        parts.extend((row[last:first], "\x1b[1m", row[first:stop], "\x1b[22m"))
-                        last = stop
-                yield "".join((*parts, row[last:]))
+                parts.append("\x1b[0m")
+            yield "".join(parts)
             offset += len(row)
 
 
@@ -132,10 +161,11 @@ class Line:
     style: str = ""
     markdown: bool = False
     fill: bool = False
+    indent: int = 0
 
     def rows(self, columns):
         if self.markdown:
-            yield from bold_rows(self.text, columns, self.style == "1")
+            yield from markdown_rows(self.text, columns, self.style == "1", self.indent)
             return
         for line, span in wrap_model(self.text, columns, self.color, self.model):
             prefix = f"\x1b[{self.style}m" if self.style else ""
@@ -146,6 +176,76 @@ class Line:
                 line = (line[:first] + f"\x1b[{ANSI_COLORS[color]}m" + line[first:last]
                         + "\x1b[39m" + line[last:])
             yield prefix + line + ("\x1b[0m" if prefix else "")
+
+
+def table_cells(text):
+    cells = []
+    start = 0
+    for token in TABLE_TOKEN.finditer(text):
+        if token["pipe"]:
+            cells.append(text[start:token.start()].strip())
+            start = token.end()
+    if not cells:
+        return []
+    cells.append(text[start:].strip())
+    if text.lstrip().startswith("|"):
+        cells.pop(0)
+    if text.rstrip().endswith("|") and cells and not cells[-1]:
+        cells.pop()
+    return [cell.replace(r"\|", "|") for cell in cells]
+
+
+class ResponseFormat:
+    def __init__(self):
+        self.fence = ""
+        self.header = None
+        self.candidate = None
+
+    def table_row(self, cells):
+        lines = [Line(cells[0] or self.header[0] or "項目", style="1", markdown=True)]
+        for index, cell in enumerate(cells[1:len(self.header)], 1):
+            if cell:
+                label = f"{self.header[index]}  " if len(self.header) > 2 and self.header[index] else ""
+                lines.append(Line(label + cell, markdown=True, indent=2))
+        return (*lines, Line(""))
+
+    def feed(self, text):
+        row, self.fence = response_line(text, self.fence)
+        cells = table_cells(text) if not self.fence and not FENCE.match(text) else []
+        if self.candidate is not None:
+            pending, header = self.candidate
+            self.candidate = None
+            if len(cells) == len(header) and all(TABLE_RULE.fullmatch(cell) for cell in cells):
+                self.header = header
+                return
+            yield pending
+        if self.header is not None:
+            if cells:
+                yield from self.table_row(cells)
+                return
+            self.header = None
+        if len(cells) > 1:
+            if all(TABLE_RULE.fullmatch(cell) for cell in cells):
+                self.header = [""] * len(cells)
+            else:
+                self.candidate = row, cells
+        else:
+            yield row
+
+    def preview(self, text):
+        if self.header is not None and (cells := table_cells(text)):
+            return self.table_row(cells)[:-1]
+        return (response_line(text, self.fence)[0],)
+
+    def finish(self):
+        if self.candidate is not None:
+            row, _ = self.candidate
+            self.candidate = None
+            yield row
+
+    def skip(self, text):
+        for paragraph in text.splitlines():
+            tuple(self.feed(paragraph))
 
 
 def editor_rows(text, cursor, columns, prompt, limit):
@@ -184,12 +284,11 @@ class Entry:
         if self.heading:
             yield self.header()
         if self.kind == "message":
-            fence = ""
-            for paragraph in self.text[:start].splitlines():
-                _, fence = response_line(paragraph, fence)
+            formatter = ResponseFormat()
+            formatter.skip(self.text[:start])
             for paragraph in self.text[start:].rstrip("\n").split("\n"):
-                row, fence = response_line(paragraph, fence)
-                yield row
+                yield from formatter.feed(paragraph)
+            yield from formatter.finish()
         elif self.kind in {"instruction", "answer"}:
             yield Line(self.text[start:], style="97;100", fill=True)
         else:
@@ -206,7 +305,7 @@ class Display:
         self.pending = []
         self.live = None
         self.partial = ""
-        self.fence = ""
+        self.response = None
         self.view = "chat" if self.interactive else "all"
         self.thoughts = False
         self.last_status = None
@@ -224,7 +323,7 @@ class Display:
         if entry.kind == "help":
             return True
         if entry.kind == "thought":
-            return self.thoughts and (self.view in {"chat", "all"} or self.view == entry.author)
+            return self.thoughts and (self.view in VIEW_LABELS or self.view == entry.author)
         if self.view == "history":
             return entry.kind in {"instruction", "answer", "message", "note", "excerpt"}
         return (self.view == "all" or entry.kind == "system"
@@ -262,11 +361,12 @@ class Display:
                 self.live = entry
                 self.pending.append(entry.header())
                 if kind == "message":
-                    for paragraph in entry.text.splitlines():
-                        _, self.fence = response_line(paragraph, self.fence)
+                    self.response = ResponseFormat()
+                    self.response.skip(entry.text)
             parts = (self.partial + text).split("\n")
             self.partial = parts.pop()
-            self.pending.extend(self.live_line(paragraph) for paragraph in parts)
+            for paragraph in parts:
+                self.pending.extend(self.live_lines(paragraph))
             entry.shown = len(entry.text) + len(text)
         entry.text += text
         if len(entry.text) > 16_000:
@@ -275,21 +375,20 @@ class Display:
             if entry.shown is not None:
                 entry.shown = max(0, entry.shown - dropped + 1)
 
-    def live_line(self, text):
-        if self.live.kind == "message":
-            line, self.fence = response_line(text, self.fence)
-            return line
-        return Line(text)
+    def live_lines(self, text):
+        return self.response.feed(text) if self.response is not None else (Line(text),)
 
     def finish_live(self):
         if self.live is None:
             return
         if self.partial:
-            self.pending.append(self.live_line(self.partial))
-        if self.live.kind == "message":
+            self.pending.extend(self.live_lines(self.partial))
+        if self.response is not None:
+            self.pending.extend(self.response.finish())
             self.pending.append(Line(""))
         self.live = None
-        self.partial = self.fence = ""
+        self.partial = ""
+        self.response = None
 
     def boundary(self, author, channel=None):
         keys = [key for key in self.streaming if key[0] == author] if channel is None else [(author, channel)]
@@ -389,10 +488,10 @@ class Display:
                     break
         preview = []
         if self.live is not None and self.partial:
-            line = response_line(self.partial, self.fence)[0] if self.live.kind == "message" else Line(self.partial)
+            lines = self.response.preview(self.partial) if self.response is not None else (Line(self.partial),)
             room = min(4, available - len(pinned) - len(footer) - len(panel_rows))
             if room:
-                preview = list(line.rows(columns))[-room:]
+                preview = [row for line in lines for row in line.rows(columns)][-room:]
         overlay = [*preview, *pinned, *footer, *panel_rows, *editor]
         self.terminal.update(self.drain(columns), overlay, (len(overlay) - len(editor) + row, column), height)
 
