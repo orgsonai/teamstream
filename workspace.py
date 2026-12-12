@@ -180,6 +180,11 @@ class Workspace:
     def save(self):
         atomic_json(self.metadata, self.data)
 
+    def forget(self, name, *fields):
+        entry = self.data["participants"][name]
+        if any([entry.pop(field, None) is not None for field in fields]):
+            self.save()
+
     def remember(self, name, field, value):
         if not isinstance(value, str) or not value or "\0" in value:
             return

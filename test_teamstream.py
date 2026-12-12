@@ -11,14 +11,15 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from agents import Acp, Agy, Claude, Codex, ProtocolError, TurnInterrupted
 from chat_history import ChatHistory, Message, PROMPT_PREAMBLE, TEAM_RULES_CONTEXT, recover_messages, user_text
-from console_input import InputRecall, MentionCompletion, word_left, word_right
+from console_input import Completion, InputRecall, Menu, word_left, word_right
 from native_terminal import Key, NativeTerminal, Paste
+from project_tools import project_files, run_shell
 from quotas import agy_quota, claude_quota, codex_quota
 from questions import parse_questions, text_questions
 from tool_view import claude_tool, codex_approval, codex_tool
 from terminal import Display, Line, editor_rows, visible, wrap, wrap_model
 from teamstream import (
-    COMPACT, NOTES_PER_TURN, Notebook, Team, claude_flags, model_overrides, participants, screen_console, show,
+    COMPACT, NOTES_PER_TURN, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, screen_console, show,
 )
 from workspace import Workspace
 
@@ -265,7 +266,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.approval(design, "承認対象の操作", respond, "request-a", "Bash")
         self.team.approval(design, "重複", respond, "request-a", "Bash")
         self.assertEqual(self.team.approval_banner(), (
-            "承認待ち #1 design Bash", "承認対象の操作", "y 許可 · n 拒否（入力して Enter）  /approvals 全文",
+            "承認待ち #1 design Bash", "承認対象の操作", "y 許可 · n 拒否 + Enter · 別の指示を送ると実行せずに優先  /approvals 全文",
         ))
         with patch("teamstream.show") as display:
             self.team.command("/approvals")
@@ -970,6 +971,229 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resumed.data["participants"]["reviewer"]["requested_model"], "sonnet")
 
 
+    async def test_settings_apply_to_the_target_and_open_a_menu_without_a_value(self):
+        claude = self.team.members["design"]
+        claude.ready = True
+        claude.agent.catalog = [{"value": "haiku", "displayName": "Haiku"}, {"value": "opus"}]
+        claude.agent.control = AsyncMock(return_value={"model": "claude-opus"})
+        self.team.command("@design")
+        with patch("teamstream.OUTPUT", Display(Mock())):
+            self.team.command("/model")
+            await asyncio.gather(*self.team.command_tasks)
+        menu = self.team.menu
+        menu.type("op")
+        menu.select(menu.choose())
+        await asyncio.gather(*self.team.command_tasks)
+        claude.agent.control.assert_awaited_with("set_model", timeout=20, model="opus")
+        self.assertEqual(claude.model, "claude-opus")
+
+        claude.agent.control = AsyncMock(return_value={"mode": "plan"})
+        claude.permission_mode = "acceptEdits"
+        self.team.cycle_mode()
+        await asyncio.gather(*self.team.command_tasks)
+        claude.agent.control.assert_awaited_with("set_permission_mode", timeout=12, mode="plan")
+        self.assertIn("計画のみ", claude.status())
+
+    async def test_codex_modes_narrow_the_sandbox_and_default_restores_the_users_policy(self):
+        editor = self.team.members["editor"].agent
+        started = {"approvalPolicy": "never", "sandboxPolicy": {"type": "dangerFullAccess"}, "approvalsReviewer": "user"}
+        editor.permissions = started
+        editor.run_turn = AsyncMock()
+        await editor.set_mode("plan")
+        await editor.prompt("調べて")
+        params = editor.run_turn.call_args.args[1]
+        self.assertEqual(params["sandboxPolicy"], {"type": "readOnly"})
+        self.assertEqual(params["approvalsReviewer"], "user")
+        self.assertIn("計画モード", params["input"][0]["text"])
+        await editor.set_mode("auto")
+        self.assertEqual(editor.overrides["sandboxPolicy"], {"type": "workspaceWrite"})
+        await editor.set_mode("default")
+        self.assertEqual(editor.overrides, started)
+
+    async def test_instruction_after_a_mode_change_waits_for_a_turn_with_that_mode(self):
+        editor = self.team.members["editor"]
+        editor.ready = editor.active = True
+        editor.agent.permissions = {"sandboxPolicy": {"type": "workspaceWrite"}}
+        editor.agent.turn_result = Mock()
+        editor.agent.interject = AsyncMock()
+        await editor.agent.set_mode("plan")
+        self.team.command("@editor 調べて")
+        editor.agent.interject.assert_not_called()
+        self.assertEqual(editor.prompts.get_nowait(), "調べて")
+
+    async def test_waiting_work_can_start_now_and_clear_does_not_wait(self):
+        started, hold, second = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def first(_):
+            started.set()
+            await hold.wait()
+
+        async def other(_):
+            second.set()
+
+        self.connect("editor", first)
+        design = self.connect("design", other)
+        design.agent.clear = AsyncMock()
+        self.team.command("@editor 長い作業")
+        await asyncio.wait_for(started.wait(), 1)
+        self.team.command("/clear @design")
+        self.team.command("@design 別の作業")
+        while not design.waiting_for_workspace:
+            await asyncio.sleep(0)
+        design.agent.clear.assert_awaited_once()
+        self.assertFalse(second.is_set())
+        self.team.command("/now")
+        await asyncio.wait_for(second.wait(), 1)
+        hold.set()
+
+    async def test_acp_mode_and_effort_use_the_advertised_options(self):
+        agent = self.team.members["review"].agent
+        agent.session = "s"
+        agent.options = [{"id": "mode", "category": "mode", "options": [{"value": "accept-edits"}, {"value": "plan"}]},
+                         {"id": "level", "category": "thought_level", "options": [{"value": "low"}]}]
+        agent.request = AsyncMock(return_value={})
+        await agent.set_mode("acceptEdits")
+        self.assertEqual(agent.request.call_args.args[1]["value"], "accept-edits")
+        with self.assertRaises(ProtocolError):
+            await agent.set_mode("auto")
+        with self.assertRaises(ProtocolError):
+            await agent.set_effort("max")
+
+    async def test_clear_introduces_the_team_again_in_the_new_conversation(self):
+        claude = self.team.members["design"]
+        claude.agent.prompt = AsyncMock()
+        await claude.work("一つ目")
+        await claude.work("二つ目")
+        self.assertEqual(claude.agent.prompt.call_args.args[0], "二つ目")
+        self.team.command("@design /clear")
+        self.assertIsNotNone(claude.prompts.get_nowait())
+        await claude.clear()
+        claude.agent.prompt.assert_awaited_with("/clear")
+        await claude.work("三つ目")
+        self.assertIn("あなたの名前は design", claude.agent.prompt.call_args.args[0])
+
+    async def test_shell_output_is_added_to_the_next_instruction_once(self):
+        editor = self.team.members["editor"]
+        editor.agent.prompt = AsyncMock()
+        self.team.command("!echo marker; exit 3")
+        await asyncio.gather(*self.team.shell_tasks)
+        await editor.work("直して")
+        sent = editor.agent.prompt.call_args.args[0]
+        self.assertIn("$ echo marker; exit 3\nmarker\n終了コード 3", sent)
+        self.assertEqual(user_text(sent), "直して")
+        await editor.work("次")
+        self.assertNotIn("marker", editor.agent.prompt.call_args.args[0])
+
+    async def test_stop_kills_a_running_shell_command(self):
+        self.team.command("!sleep 30")
+        await asyncio.sleep(0.05)
+        task, = self.team.shell_tasks
+        self.team.stop_all()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
+        self.assertTrue(task.cancelled())
+
+    async def test_long_shell_output_keeps_both_ends(self):
+        code, output = await run_shell("echo first; seq 20000; echo last", self.path)
+        self.assertEqual(code, 0)
+        self.assertTrue(output.startswith("first") and output.endswith("last"))
+        self.assertIn("省略", output)
+        self.assertLess(len(output), 31_000)
+
+    async def test_plan_feedback_rejects_the_plan_after_delivering_the_feedback(self):
+        claude = self.team.members["design"]
+        claude.ready = claude.active = True
+        claude.agent.write = Mock()
+        claude.agent.interject = AsyncMock(side_effect=lambda _: claude.agent.write.assert_not_called())
+        claude.agent.control_request({"request_id": "plan", "request": {
+            "subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": {"plan": "1. 変更する"}}})
+        self.assertIn("1. 変更する", self.team.approval_banner()[1])
+        self.team.command("@design テストも計画に入れて")
+        await asyncio.gather(*claude.interjections)
+        self.assertEqual(claude.agent.write.call_args.args[0]["response"]["response"]["behavior"], "deny")
+        self.assertFalse(self.team.approvals)
+
+    async def test_pending_approval_yields_to_other_ais_and_to_a_new_instruction(self):
+        waiting, other_started, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def ask(_):
+            design.agent.control_request({"request_id": "write", "request": {
+                "subtype": "can_use_tool", "tool_name": "Write", "input": {"file_path": "a", "content": "x"}}})
+            waiting.set()
+            await finish.wait()
+
+        async def work(_):
+            other_started.set()
+
+        design = self.connect("design", ask)
+        design.agent.write = Mock()
+        design.agent.interject = AsyncMock(side_effect=lambda _: design.agent.write.assert_not_called())
+        self.connect("editor", work)
+        self.team.command("@design 書いて")
+        await asyncio.wait_for(waiting.wait(), 1)
+        self.team.command("@editor 別の作業")
+        await asyncio.wait_for(other_started.wait(), 1)
+        self.team.command("@design やめて別の方法で")
+        await asyncio.gather(*design.interjections)
+        self.assertEqual(design.agent.write.call_args.args[0]["response"]["response"]["behavior"], "deny")
+        self.assertFalse(self.team.approvals)
+        self.assertTrue(self.team.turn_lock.locked())
+        finish.set()
+
+    async def test_cli_commands_files_and_unknown_commands_are_told_apart(self):
+        claude = self.team.members["design"]
+        claude.agent.commands = {"context": "使用量"}
+        self.team.command("@design")
+        self.team.command("/context")
+        self.assertEqual(claude.prompts.get_nowait(), "/context")
+        self.team.command("/unknown")
+        self.assertTrue(claude.prompts.empty())
+        self.team.command("/etc/hosts を説明して")
+        self.assertEqual(claude.prompts.get_nowait(), "/etc/hosts を説明して")
+        (self.path / "a.py").touch()
+        self.team.command("@a.py を説明して")
+        self.assertEqual(claude.prompts.get_nowait(), "@a.py を説明して")
+        self.assertEqual(await project_files(self.path), ("a.py",))
+
+    async def test_tab_cycles_the_target_and_priority_changes_separately(self):
+        terminal = Mock()
+        terminal.size.return_value = (24, 70)
+        keys = iter(["下書き", None, "\t", None, "\t", None, Key.F4, None, Key.EOF])
+        terminal.read_key.side_effect = lambda: next(keys)
+        with patch("teamstream.OUTPUT", Display(terminal)):
+            await screen_console(self.team, SimpleNamespace())
+        prompts = [visible(call.args[1][-1]) for call in terminal.update.call_args_list]
+        self.assertEqual(list(dict.fromkeys(prompts))[-3:],
+                         ["editor> 下書き", "review> 下書き", "design> 下書き"])
+        self.assertEqual(list(self.team.members), ["review", "design", "extra", "editor"])
+        self.team.command("/order @extra @editor")
+        self.assertEqual(list(self.team.members), ["extra", "editor", "review", "design"])
+        self.assertEqual(self.team.input_target(), "design")
+        for _ in range(2):
+            self.team.cycle_target()
+        self.assertEqual(self.team.input_target(), "editor")
+
+    async def test_screen_completes_a_picked_command_and_searches_old_input(self):
+        terminal = Mock()
+        terminal.size.return_value = (24, 70)
+        self.team.input_history.extend(["古い依頼", "新しい依頼"])
+        keys = iter(["/", "s", "t", "a", None, None, Key.DOWN, "\r", None, None, "\r",
+                     "\x12", "古", "\r", None, None, "\r", None, Key.EOF])
+        terminal.read_key.side_effect = lambda: next(keys)
+        with patch("teamstream.OUTPUT", Display(terminal)), patch.object(self.team, "command", return_value=True) as command:
+            await screen_console(self.team, SimpleNamespace())
+        self.assertEqual([call.args[0] for call in command.call_args_list], ["/status ", "古い依頼"])
+
+    def test_input_history_is_kept_across_sessions(self):
+        path = self.path / "input.jsonl"
+        self.team.load_input_history(path)
+        self.team.command("@editor 次を直して")
+        self.team.keep_input("!true")
+        other = Team(self.path, self.book, False, [], self.socket)
+        other.load_input_history(path)
+        self.assertEqual(list(other.input_history), ["@editor 次を直して", "!true"])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+
 class StatusAndResume(unittest.TestCase):
     def test_only_reported_quota_windows_are_shown(self):
         self.assertEqual(codex_quota({"rateLimits": {
@@ -1257,11 +1481,14 @@ class LaunchSelection(unittest.TestCase):
         self.assertNotIn("--permission-mode", claude_flags(socket, "test", auto=False))
 
     def test_mention_cycles_and_history_restores_the_draft(self):
-        completion = MentionCompletion()
-        names = ["review", "research", "claude"]
-        text, cursor = completion.complete("@re", 3, names)
-        self.assertEqual((text, cursor), ("@review ", 8))
-        self.assertEqual(completion.complete(text, cursor, names), ("@research ", 10))
+        completion = Completion()
+        names = [("review", ""), ("research", ""), ("claude", "")]
+        completion.update("@re", 3, names)
+        self.assertEqual(completion.accept(), ("@review ", 8))
+        completion.update("@review ", 8, names)
+        self.assertEqual(completion.accept(), ("@research ", 10))
+        completion.update("@research x", 11, names)
+        self.assertIsNone(completion.accept())
         recall = InputRecall()
         history = ["前回", "今回\n二行目"]
         self.assertEqual(recall.move(history, -1, "下書き", 2), (history[-1], len(history[-1])))
@@ -1299,6 +1526,19 @@ class LaunchSelection(unittest.TestCase):
             chosen = participants(args, workspace, models)
         self.assertEqual([name for name, _, _ in chosen], ["claude", "agy"])
         self.assertEqual(models, {"claude": "sonnet"})
+
+    def test_terminal_picker_repeats_the_previous_session(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder, patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+            cwd = Path(folder)
+            self.assertEqual(last_participants(cwd), ([], {}))
+            workspace = Workspace(cwd)
+            workspace.begin([("reviewer", Claude, ["claude"])], False, {"reviewer": "haiku"})
+            workspace.notebook.touch()
+            models = {}
+            with patch("builtins.input", side_effect=[""]), patch("builtins.print"):
+                chosen = choose_participants(cwd, models, last_participants(cwd))
+            self.assertEqual([name for name, _, _ in chosen], ["reviewer"])
+            self.assertEqual(models, {"reviewer": "haiku"})
 
     def test_terminal_picker_adds_named_and_acp_participants(self):
         workspace = SimpleNamespace(data={"participants": {}}, resume=False, cwd=Path("/tmp"))

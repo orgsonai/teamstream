@@ -30,36 +30,111 @@ class InputRecall:
         return text, len(text)
 
 
-class MentionCompletion:
+SHOWN_SUGGESTIONS = 6
+MAX_MATCHES = 50
+
+
+def rank(query, value):
+    """Order candidates by how directly they match, or None when they do not."""
+    query, value = query.casefold(), value.casefold()
+    if value.startswith(query):
+        return 0
+    if value.rpartition("/")[2].startswith(query):
+        return 1
+    return 2 if query in value else None
+
+
+class Completion:
+    """Candidates for the /command or the @name / @file being typed."""
+
     def __init__(self):
         self.reset()
 
     def reset(self):
         self.matches = ()
-        self.selection = 0
-        self.previous = None
+        self.index = None
+        self.source = self.inserted = self.files = None
 
-    def complete(self, text, cursor, names, commands=()):
-        if self.previous == (text, cursor):
-            self.selection = (self.selection + 1) % len(self.matches)
+    def update(self, text, cursor, names=(), commands=(), files=()):
+        """Commands and names are (value, description) pairs. Files are plain paths."""
+        same_files = self.files is files or self.index is not None
+        if (text, cursor) == self.source and same_files or self.inserted is not None and (text, cursor) == self.inserted:
+            return
+        self.reset()
+        self.source = text, cursor
+        self.files = files
+        if command := re.match(r"/([\w:-]*)$", text[:cursor]):
+            self.prefix, start, query, groups = "/", 0, command[1], (commands,)
+        elif mention := re.search(r"(?<!\S)@([^\s@]*)$", text[:cursor]):
+            paths = ((path, "") for path in files)
+            self.prefix, start, query, groups = "@", mention.start(), mention[1], (names, paths)
         else:
-            self.reset()
-            mention = re.search(r"(?<!\S)@([A-Za-z0-9_-]*)$", text[:cursor])
-            self.prefix = "@"
-            if not mention:
-                mention = re.match(r"/([a-z-]*)$", text[:cursor])
-                self.prefix, names = "/", commands
-            if not mention:
-                return None
-            self.matches = tuple(name for name in names if name.casefold().startswith(mention[1].casefold()))
-            if not self.matches:
-                return None
-            end = re.match(r"[A-Za-z0-9_-]*", text[cursor:]).end() + cursor
-            self.before = text[:mention.start()]
-            self.after = text[end:]
-        completion = self.prefix + self.matches[self.selection]
+            return
+        found = []
+        for group in groups:
+            ranked = [(order, len(value), value, detail) for value, detail in group
+                      if (order := rank(query, value)) is not None]
+            found.extend((value, detail) for _, _, value, detail in sorted(ranked)[:MAX_MATCHES])
+        if len(found) == 1 and found[0][0] == query:
+            return
+        self.matches = tuple(found[:MAX_MATCHES])
+        end = re.match(r"\S*", text[cursor:]).end() + cursor
+        self.before, self.after = text[:start], text[end:]
+
+    def open(self):
+        return bool(self.matches) and self.inserted is None
+
+    def move(self, step):
+        self.index = (0 if step > 0 else len(self.matches) - 1) if self.index is None else (
+            (self.index + step) % len(self.matches))
+
+    def accept(self):
+        """Insert the selected candidate. Repeated calls replace it with the next one."""
+        if not self.matches:
+            return None
+        if self.inserted is not None:
+            self.move(1)
+        elif self.index is None:
+            self.index = 0
+        value = self.prefix + self.matches[self.index][0]
         separator = "" if self.after[:1].isspace() else " "
-        text = self.before + completion + separator + self.after
-        cursor = len(self.before) + len(completion) + 1
-        self.previous = text, cursor
-        return self.previous
+        self.inserted = self.before + value + separator + self.after, len(self.before) + len(value) + 1
+        return self.inserted
+
+    def rows(self):
+        start = min(max(0, (self.index or 0) - SHOWN_SUGGESTIONS + 1), max(0, len(self.matches) - SHOWN_SUGGESTIONS))
+        return tuple((f"{'›' if index == self.index else ' '} {self.prefix}{value}" + (f"  {' '.join(detail.split())}" if detail else ""),
+                      index == self.index)
+                     for index, (value, detail) in enumerate(self.matches[start:start + SHOWN_SUGGESTIONS], start))
+
+
+class Menu:
+    """A list to choose from, narrowed down by typing."""
+
+    def __init__(self, label, title, items, select):
+        self.label, self.title, self.items, self.select = label, title, list(items), select
+        self.query = ""
+        self.selected = 0
+
+    def matches(self):
+        return [item for item in self.items if self.query.casefold() in f"{item[0]} {item[1]}".casefold()]
+
+    def move(self, step):
+        self.selected = min(max(0, self.selected + step), max(0, len(self.matches()) - 1))
+
+    def type(self, query):
+        self.query = query
+        self.selected = 0
+
+    def rows(self, limit):
+        found = self.matches()
+        start = min(max(0, self.selected - limit // 2), max(0, len(found) - limit))
+        rows = [f"{self.title}  {self.selected + 1 if found else 0}/{len(found)}  ↑↓ 選択 · Enter 決定 · 入力で絞り込み · Esc"]
+        for index, (value, detail) in enumerate(found[start:start + limit], start):
+            rows.append(f"{'> ' if index == self.selected else '  '}{' '.join(value.split())}"
+                        + (f"  {' '.join(detail.split())}" if detail else ""))
+        return rows
+
+    def choose(self):
+        found = self.matches()
+        return found[self.selected][0] if found else None

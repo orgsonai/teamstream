@@ -60,6 +60,8 @@ def claude_tool(name, inputs, cwd):
         marks = {"completed": "[x]", "in_progress": "[>]"}
         return "\n".join(["作業一覧", *(f"{marks.get(item.get('status'), '[ ]')} {item.get('content', '')}"
                                      for item in inputs["todos"] if isinstance(item, dict))])
+    if name == "TaskUpdate":
+        return f"TaskUpdate #{inputs.get('taskId', '')} {value('status') or value('subject')}".rstrip()
     if value("file_path") or value("notebook_path"):
         return f"{name} {path}"
     detail = next((value(key) for key in ("pattern", "description", "query", "url", "skill", "subject", "command")

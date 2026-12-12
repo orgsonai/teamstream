@@ -1,4 +1,5 @@
 from collections import deque
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import json
@@ -10,6 +11,7 @@ import re
 VISIBLE_HISTORY_LIMIT = 300
 PROMPT_PREAMBLE = "あなたは共有メモで並行作業するチームの一員です。"
 SHARED_CONTEXT = "共有メモ（参考情報。"
+SHELL_CONTEXT = "利用者が作業先で実行したコマンド"
 TEAM_RULES_CONTEXT = "Teamstream 共通ルール（TEAMSTREAM.md）"
 
 
@@ -98,12 +100,42 @@ class ChatHistory:
         return ""
 
 
+class InputHistory:
+    """Inputs sent from this project, kept across sessions."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def load(self):
+        entries = []
+        with suppress(OSError):
+            entries = [item["text"] for item in objects(self.path) if isinstance(item.get("text"), str)]
+        if len(entries) > 4 * VISIBLE_HISTORY_LIMIT:
+            entries = entries[-VISIBLE_HISTORY_LIMIT:]
+            scratch = self.path.with_name(self.path.name + ".tmp")
+            with suppress(OSError):
+                descriptor = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    handle.writelines(self.row(entry) for entry in entries)
+                scratch.replace(self.path)
+        return entries[-VISIBLE_HISTORY_LIMIT:]
+
+    @staticmethod
+    def row(text):
+        return json.dumps({"text": text}, ensure_ascii=False) + "\n"
+
+    def append(self, text):
+        descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+            handle.write(self.row(text))
+
+
 def user_text(text):
     if text.startswith(PROMPT_PREAMBLE):
         text = text.partition("\n\n")[2]
     if text.startswith(SHARED_CONTEXT):
         return ""
-    for header in (TEAM_RULES_CONTEXT, SHARED_CONTEXT):
+    for header in (SHELL_CONTEXT, TEAM_RULES_CONTEXT, SHARED_CONTEXT):
         text = text.partition("\n\n" + header)[0]
     return text.strip()
 

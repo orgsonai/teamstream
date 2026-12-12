@@ -13,7 +13,13 @@ from questions import parse_questions
 from tool_view import claude_approval, claude_tool, codex_approval, codex_tool, failure, result_text
 
 
+PLAN_APPROVAL = "計画の実行"
+MODES = ("default", "acceptEdits", "plan", "auto")
+PLAN_REQUEST = "（計画モードです。ファイルや Git の状態は変更せず、調査して計画を返信してください。）"
 CLIENT = {"name": "teamstream", "title": "Teamstream", "version": "0.3.0"}
+
+
+COMMAND = re.compile(r"/([A-Za-z0-9_:-]+)(?=\s|$)")
 
 
 class ProtocolError(Exception):
@@ -27,7 +33,6 @@ class TurnInterrupted(Exception):
 class Agent:
     can_steer = False
     can_interject = False
-    command_pattern = None
     provider = ""
     previous_session = None
     requested_model = None
@@ -41,6 +46,7 @@ class Agent:
         self.stderr = None
         self.closed = False
         self.turn_result = None
+        self.commands = {}
 
     async def open(self):
         self.process = await asyncio.create_subprocess_exec(
@@ -55,8 +61,33 @@ class Agent:
     async def initialize(self):
         pass
 
+    def settings_changed(self):
+        """Whether the running turn still uses settings from before the user's last change."""
+        return False
+
     def is_command(self, text):
-        return self.command_pattern is not None and self.command_pattern.match(text) is not None
+        """Whether the CLI itself handles this text as one of its slash commands."""
+        match = COMMAND.match(text)
+        return match is not None and match[1] in self.commands
+
+    async def models(self):
+        """Selectable models as (identifier, description) pairs."""
+        return []
+
+    async def efforts(self):
+        return []
+
+    async def set_model(self, model):
+        raise ProtocolError("この接続はモデルの切り替えに対応していません")
+
+    async def set_effort(self, effort):
+        raise ProtocolError("この接続は思考量の切り替えに対応していません")
+
+    async def set_mode(self, mode):
+        raise ProtocolError("この接続は権限モードの切り替えに対応していません")
+
+    async def clear(self):
+        raise ProtocolError("この接続は新しい会話への切り替えに対応していません")
 
     async def interrupt(self):
         raise ProtocolError("この接続は作業の中断に対応していません")
@@ -196,12 +227,24 @@ class RpcAgent(Agent):
 
 
 class Codex(RpcAgent):
+    current_model = None
     can_steer = True
     can_interject = True
     provider = "codex"
     thread = None
     turn = None
     turn_ready = None
+    mode = "default"
+    permissions = {}
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.overrides = {}
+        self.turn_overrides = {}
+
+    def settings_changed(self):
+        # The app server takes these only at the start of a turn.
+        return self.turn_result is not None and self.turn_overrides != self.overrides
 
     async def initialize(self):
         await self.request("initialize", {"clientInfo": CLIENT}, timeout=20)
@@ -215,7 +258,11 @@ class Codex(RpcAgent):
             params["model"] = self.requested_model
         result = await self.request(method, params, timeout=30)
         self.thread = result["thread"]["id"]
+        self.current_model = result.get("model")
+        self.permissions = {"approvalPolicy": result.get("approvalPolicy"), "sandboxPolicy": result.get("sandbox"),
+                            "approvalsReviewer": result.get("approvalsReviewer")}
         self.emit("model", result.get("model"))
+        self.emit("permission_mode", "default")
 
     async def quota(self):
         return codex_quota(await self.request("account/rateLimits/read", {}, timeout=12))
@@ -225,7 +272,69 @@ class Codex(RpcAgent):
         return [{"type": "text", "text": text, "text_elements": []}]
 
     async def prompt(self, text):
-        await self.run_turn("turn/start", {"threadId": self.thread, "input": self.input(text)})
+        self.turn_overrides = dict(self.overrides)
+        if self.mode == "plan":
+            text += "\n\n" + PLAN_REQUEST
+        await self.run_turn("turn/start", {"threadId": self.thread, "input": self.input(text), **self.overrides})
+
+    async def catalog(self):
+        models, cursor = [], None
+        while True:
+            page = await self.request("model/list", {"cursor": cursor} if cursor else {}, timeout=20)
+            models.extend(model for model in page.get("data") or [] if not model.get("hidden"))
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return models
+
+    async def models(self):
+        return [(model["model"] if model.get("model") else model["id"], model.get("description") or "")
+                for model in await self.catalog()]
+
+    async def efforts(self):
+        current = self.overrides.get("model") or self.current_model
+        model = next((item for item in await self.catalog() if current in (item.get("model"), item["id"])), {})
+        return [(item["reasoningEffort"], item.get("description") or "")
+                for item in model.get("supportedReasoningEfforts") or []]
+
+    async def set_model(self, model):
+        available = [identifier for identifier, _ in await self.models()]
+        if model not in available:
+            raise ProtocolError(f"利用できないモデル: {model}。選択肢: {', '.join(available)}")
+        self.overrides["model"] = self.requested_model = model
+        # An effort chosen for the previous model may not exist on this one.
+        self.overrides.pop("effort", None)
+        self.current_model = model
+        self.emit("model", model)
+
+    async def set_effort(self, effort):
+        available = [name for name, _ in await self.efforts()]
+        if effort not in available:
+            raise ProtocolError(f"利用できない思考量: {effort}。選択肢: {', '.join(available)}")
+        self.overrides["effort"] = effort
+
+    async def set_mode(self, mode):
+        started = self.permissions
+        policy = dict(started)
+        if mode == "plan":
+            # A request to write anyway has to reach the user, not the automatic reviewer.
+            policy.update(sandboxPolicy={"type": "readOnly"}, approvalsReviewer="user")
+        elif mode in {"acceptEdits", "auto"}:
+            current = started.get("sandboxPolicy") or {}
+            policy["sandboxPolicy"] = current if current.get("type") == "workspaceWrite" else {"type": "workspaceWrite"}
+            policy["approvalPolicy"] = "on-request"
+            policy["approvalsReviewer"] = "auto_review" if mode == "auto" else "user"
+        self.overrides.update({key: value for key, value in policy.items() if value is not None})
+        self.mode = mode
+        self.emit("permission_mode", mode)
+
+    async def clear(self):
+        params = {"cwd": str(self.cwd)}
+        if self.requested_model:
+            params["model"] = self.requested_model
+        result = await self.request("thread/start", params, timeout=30)
+        self.thread = result["thread"]["id"]
+        self.current_model = result.get("model")
+        self.emit("model", self.current_model)
 
     async def compact(self):
         await self.run_turn("thread/compact/start", {"threadId": self.thread})
@@ -373,10 +482,12 @@ class Acp(RpcAgent):
     provider = "acp"
     session = None
     model_ids = ()
+    mode_ids = ()
 
     def __init__(self, *args):
         super().__init__(*args)
-        self.available_commands = set()
+        self.options = []
+        self.mode = None
         self.permission_requests = set()
         self.active_prompts = 0
         self.cancelling = False
@@ -402,12 +513,81 @@ class Acp(RpcAgent):
         self.session = result.get("sessionId") or self.previous_session
         if not self.session:
             raise ProtocolError("ACP が会話 ID を返しませんでした")
+        await self.begin_session(result)
+
+    async def begin_session(self, result):
+        self.options = result.get("configOptions") or []
+        modes = result.get("modes") or {}
+        self.mode_ids = tuple(item["id"] for item in modes.get("availableModes") or [] if item.get("id"))
+        current = modes.get("currentModeId") or self.option("mode").get("currentValue")
+        if current:
+            self.emit("permission_mode", "acceptEdits" if current == "accept-edits" else current)
         self.model_ids = tuple(entry["modelId"] for entry in (result.get("models") or {}).get(
             "availableModels", []) if entry.get("modelId"))
         if self.requested_model:
             await self.select_model(result)
         else:
             self.model_info(result)
+
+    def option(self, category):
+        return self.config_option({"configOptions": self.options}, category)
+
+    @staticmethod
+    def choices(option):
+        return [(choice["value"], choice.get("description") or choice.get("name") or "")
+                for group in option.get("options") or [] for choice in group.get("options", [group])
+                if "value" in choice]
+
+    async def set_option(self, option, value):
+        result = await self.request("session/set_config_option", {
+            "sessionId": self.session, "configId": option["id"], "value": value,
+        }, timeout=15)
+        self.options = result.get("configOptions") or self.options
+        return result
+
+    async def models(self):
+        return self.choices(self.option("model")) or [(model, "") for model in self.model_ids]
+
+    async def efforts(self):
+        return self.choices(self.option("thought_level"))
+
+    async def set_model(self, model):
+        previous, self.requested_model = self.requested_model, model
+        try:
+            await self.select_model({"configOptions": self.options})
+        except ProtocolError:
+            self.requested_model = previous
+            raise
+
+    async def set_effort(self, effort):
+        option = self.option("thought_level")
+        available = [value for value, _ in self.choices(option)]
+        if effort not in available:
+            raise ProtocolError(f"利用できない思考量: {effort}。選択肢: {', '.join(available) or 'なし'}")
+        self.model_info(await self.set_option(option, effort))
+
+    async def set_mode(self, mode):
+        option = self.option("mode")
+        available = [value for value, _ in self.choices(option)] or self.mode_ids
+        value = next((item for item in available if item.replace("-", "").casefold() == mode.casefold()), None)
+        if value is None:
+            raise ProtocolError(f"この接続で使えない権限モードです: {mode}")
+        if option:
+            await self.set_option(option, value)
+        else:
+            await self.request("session/set_mode", {"sessionId": self.session, "modeId": value}, timeout=15)
+        self.mode = mode
+        self.emit("permission_mode", mode)
+
+    async def clear(self):
+        result = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": []}, timeout=30)
+        if not result.get("sessionId"):
+            raise ProtocolError("ACP が会話 ID を返しませんでした")
+        self.session = result["sessionId"]
+        mode = self.mode
+        await self.begin_session(result)
+        if mode:
+            await self.set_mode(mode)
 
     @staticmethod
     def config_option(value, category):
@@ -417,13 +597,10 @@ class Acp(RpcAgent):
     async def select_model(self, result):
         desired = self.requested_model
         option = self.config_option(result, "model")
-        options = [choice["value"] for group in option.get("options") or []
-                   for choice in group.get("options", [group]) if "value" in choice]
+        options = [value for value, _ in self.choices(option)]
         if desired in options or desired == option.get("currentValue"):
             if desired != option.get("currentValue"):
-                result = await self.request("session/set_config_option", {
-                    "sessionId": self.session, "configId": option["id"], "value": desired,
-                }, timeout=15)
+                result = await self.set_option(option, desired)
                 if self.config_option(result, "model").get("currentValue") != desired:
                     raise ProtocolError(f"ACP がモデル変更を確認しませんでした: {desired}")
             self.model_info(result)
@@ -481,7 +658,7 @@ class Acp(RpcAgent):
         self.emit("interaction_cancel", request_id)
 
     async def compact(self):
-        if "compact" not in self.available_commands:
+        if "compact" not in self.commands:
             raise ProtocolError("この ACP 接続先は /compact を公開していません")
         await self.prompt("/compact")
 
@@ -490,7 +667,8 @@ class Acp(RpcAgent):
             return
         update = params["update"]
         if update["sessionUpdate"] == "available_commands_update" and self.session in (None, params.get("sessionId")):
-            self.available_commands = {item["name"] for item in update.get("availableCommands", [])}
+            self.commands = {item["name"]: item.get("description") or ""
+                             for item in update.get("availableCommands", [])}
             return
         if params.get("sessionId") != self.session:
             return
@@ -520,7 +698,11 @@ class Acp(RpcAgent):
                     self.activity(update.get("title") or "ツール", "\n".join([status, *detail]).strip())
             case "plan":
                 self.activity("計画", "\n".join(item.get("content", "") for item in update["entries"]))
+            case "current_mode_update" if update.get("currentModeId"):
+                mode = update["currentModeId"]
+                self.emit("permission_mode", "acceptEdits" if mode == "accept-edits" else mode)
             case "config_option_update":
+                self.options = update.get("configOptions") or self.options
                 self.model_info(update)
             case "current_model_update":
                 self.emit("model", update.get("currentModelId"))
@@ -583,7 +765,6 @@ class Agy(Acp):
 class Claude(Agent):
     provider = "claude"
     can_interject = True
-    command_pattern = re.compile(r"/[A-Za-z0-9_:-]+(?:\s|$)")
     streamed = False
     model = None
 
@@ -593,6 +774,7 @@ class Claude(Agent):
         self.interrupted_turn = None
         self.compacted = False
         self.last_result = ""
+        self.catalog = []
         self.replied = False
         self.prompt_id = None
         self.received = asyncio.Event()
@@ -621,6 +803,11 @@ class Claude(Agent):
 
     async def initialize(self):
         result = await self.control("initialize", timeout=20)
+        self.catalog = [item for item in result.get("models") or [] if isinstance(item, dict) and item.get("value")]
+        for item in result.get("commands") or []:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                for name in (item["name"], *(item.get("aliases") or [])):
+                    self.commands[name] = item.get("description") or ""
         self.emit("permission_mode", result.get("current_permission_mode"))
 
     async def control(self, subtype, *, timeout, stop_turn=None, **fields):
@@ -689,6 +876,30 @@ class Claude(Agent):
         await self.control("interrupt", timeout=12, stop_turn=pending)
         return True
 
+    def is_command(self, text):
+        return super().is_command(text) or not self.commands and COMMAND.match(text) is not None
+
+    async def models(self):
+        return [(item["value"], " · ".join(filter(None, (item.get("displayName"), item.get("description")))))
+                for item in self.catalog]
+
+    async def efforts(self):
+        current = self.model or self.requested_model or "default"
+        item = next((item for item in self.catalog if current in (item.get("resolvedModel"), item["value"])), {})
+        return [(level, "") for level in item.get("supportedEffortLevels") or []]
+
+    async def set_model(self, model):
+        result = await self.control("set_model", timeout=20, model=model)
+        self.requested_model = model
+        self.active_model(result.get("model") or model)
+
+    async def set_mode(self, mode):
+        result = await self.control("set_permission_mode", timeout=12, mode=mode)
+        self.emit("permission_mode", result.get("mode") or mode)
+
+    async def clear(self):
+        await self.prompt("/clear")
+
     async def compact(self):
         await self.prompt("/compact 利用者の判断、未完了の作業、重要なファイルの参照を残してください")
         if not self.compacted:
@@ -702,6 +913,8 @@ class Claude(Agent):
                     self.active_model(message.get("model"))
                     self.emit("permission_mode", message.get("permissionMode"))
                     self.emit("session", message.get("session_id"))
+                elif message.get("subtype") == "status":
+                    self.emit("permission_mode", message.get("permissionMode"))
                 elif message.get("subtype") == "compact_boundary":
                     self.compacted = True
             case "rate_limit_event":
@@ -833,17 +1046,21 @@ class Claude(Agent):
             return
 
         def respond(allow):
-            result = {"behavior": "deny", "message": "利用者が拒否しました"}
+            result = {"behavior": "deny", "message": "利用者が拒否しました" if tool != "ExitPlanMode" else
+                      "利用者はこの計画をまだ承認していません。計画モードのまま、利用者の次の指示に従ってください。"}
             if allow:
                 result = {"behavior": "allow", "updatedInput": inputs}
             send("success", response=result)
 
         suggestions = [{**item, "destination": "session"}
                        for item in request.get("permission_suggestions") or [] if isinstance(item, dict)]
+        if tool == "ExitPlanMode":
+            suggestions = [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]
 
         def always():
             send("success", response={"behavior": "allow", "updatedInput": inputs,
                                       "updatedPermissions": suggestions})
 
-        self.emit("approval", (claude_approval(tool, inputs, self.cwd), respond, request_id, tool,
+        self.emit("approval", (claude_approval(tool, inputs, self.cwd), respond, request_id,
+                               PLAN_APPROVAL if tool == "ExitPlanMode" else tool,
                                always if suggestions else None))

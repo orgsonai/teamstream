@@ -48,7 +48,7 @@ class WorkGate:
         event, self.changed = self.changed, asyncio.Event()
         event.set()
 
-    async def acquire(self, scope, still_needed):
+    async def acquire(self, scope, still_needed, forced=lambda: False):
         ticket = object()
         self.waiting[ticket] = scope
         try:
@@ -58,7 +58,7 @@ class WorkGate:
                     if key is ticket:
                         break
                     earlier.append(pending)
-                if not any(scope.conflicts(other) for other in (*self.running.values(), *earlier)):
+                if forced() or not any(scope.conflicts(other) for other in (*self.running.values(), *earlier)):
                     self.running[ticket] = scope
                     return ticket
                 await self.changed.wait()

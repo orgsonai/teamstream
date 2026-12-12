@@ -20,11 +20,13 @@ class Key(Enum):
     DELETE = auto()
     SUBMIT = auto()
     NEWLINE = auto()
+    SHIFT_TAB = auto()
     WORD_LEFT = auto()
     WORD_RIGHT = auto()
     F1 = auto()
     F2 = auto()
     F3 = auto()
+    F4 = auto()
     EOF = auto()
 
 
@@ -46,12 +48,14 @@ KEYS = {
     "\x1b[F": Key.END, "\x1bOF": Key.END, "\x1b[4~": Key.END, "\x1b[8~": Key.END,
     "\x1b[3~": Key.DELETE,
     "\x1b[13;5u": Key.SUBMIT, "\x1b[27;5;13~": Key.SUBMIT,
+    "\x1b[Z": Key.SHIFT_TAB,
     "\x1b\r": Key.NEWLINE, "\x1b[13;2u": Key.NEWLINE, "\x1b[27;2;13~": Key.NEWLINE, "\x1b[13;3u": Key.NEWLINE,
     "\x1b[1;5D": Key.WORD_LEFT, "\x1b[1;3D": Key.WORD_LEFT, "\x1bb": Key.WORD_LEFT,
     "\x1b[1;5C": Key.WORD_RIGHT, "\x1b[1;3C": Key.WORD_RIGHT, "\x1bf": Key.WORD_RIGHT,
     "\x1bOP": Key.F1, "\x1b[11~": Key.F1, "\x1b[[A": Key.F1,
     "\x1bOQ": Key.F2, "\x1b[12~": Key.F2, "\x1b[[B": Key.F2,
     "\x1bOR": Key.F3, "\x1b[13~": Key.F3, "\x1b[[C": Key.F3,
+    "\x1bOS": Key.F4, "\x1b[14~": Key.F4, "\x1b[[D": Key.F4,
 }
 ESCAPE_KEY = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O[@-~])")
 
@@ -139,6 +143,10 @@ class NativeTerminal:
             return key
         self.escape_since = None
         return None
+
+    def bell(self):
+        self.output.write("\a")
+        self.output.flush()
 
     def read_paste(self):
         self.escape_since = None

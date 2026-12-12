@@ -312,8 +312,8 @@ class Display:
         self.response = None
         self.view = "chat" if self.interactive else "all"
         self.thoughts = False
+        self.muted = False
         self.last_status = None
-        self.footer_view = 0
 
     @property
     def interactive(self):
@@ -322,6 +322,10 @@ class Display:
     @property
     def view_label(self):
         return VIEW_LABELS.get(self.view, self.view)
+
+    def bell(self):
+        if self.interactive and not self.muted:
+            self.terminal.bell()
 
     def shows(self, entry):
         if entry.kind == "help":
@@ -445,15 +449,14 @@ class Display:
         self.entries.clear()
         self.streaming.clear()
         self.view = "chat"
-        self.footer_view = 0
         self.last_status = None
 
     def paint(self, status, input_text, cursor, approvals=(), question=(), menu=(), *, waiting=(), notice="",
-              target="依頼"):
+              target="依頼", menu_label="再開", suggestions=()):
         height, width = self.terminal.size()
         columns = width - 1
-        signature = (tuple(status), input_text, cursor, self.footer_view, height, width, approvals, question, menu,
-                     waiting, notice, target, self.partial, self.live is not None)
+        signature = (tuple(status), input_text, cursor, height, width, approvals, question, menu,
+                     waiting, notice, target, menu_label, suggestions, self.partial, self.live is not None)
         if not self.pending and signature == self.last_status:
             return
         self.last_status = signature
@@ -461,11 +464,13 @@ class Display:
         prompt = "> "
         if columns >= 8:
             if menu:
-                prompt = "再開> "
+                prompt = f"{menu_label}> "
             else:
                 prompt = "回答> " if question else f"{target}> "
         editor, row, column = editor_rows(input_text, cursor, columns, prompt, min(6, max(1, height // 3)))
-        available = max(0, height - len(editor) - 1)
+        suggested = [next(Line(text, style="1" if chosen else "2").rows(columns))
+                     for text, chosen in suggestions[:max(0, height - len(editor) - 4)]]
+        available = max(0, height - len(editor) - len(suggested) - 1)
         header, *members = status
         panel = menu or question or waiting
         panel_limit = min(available, max(4, height // 2) if question or menu else 4)
@@ -485,8 +490,7 @@ class Display:
         limit = min(available - len(pinned) - len(panel_rows), max(1, height // 2))
         footer = list(islice(Line(header[0], style="7").rows(columns), min(2, limit)))
         if members:
-            first = self.footer_view % len(members)
-            for text, color, model in members[first:] + members[:first]:
+            for text, color, model in members:
                 rows = list(Line(text, color, model).rows(columns))
                 if len(footer) > 1 and len(footer) + len(rows) > limit:
                     break
@@ -499,7 +503,7 @@ class Display:
             room = min(4, available - len(pinned) - len(footer) - len(panel_rows))
             if room:
                 preview = [row for line in lines for row in line.rows(columns)][-room:]
-        overlay = [*preview, *pinned, *footer, *panel_rows, *editor]
+        overlay = [*preview, *pinned, *footer, *panel_rows, *suggested, *editor]
         self.terminal.update(self.drain(columns), overlay, (len(overlay) - len(editor) + row, column), height)
 
     def execute(self, callback, plain=False):
