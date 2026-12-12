@@ -10,7 +10,9 @@ import uuid
 
 from quotas import claude_quota, codex_quota
 from questions import parse_questions
-from tool_view import claude_approval, claude_tool, codex_approval, codex_tool, failure, result_text
+from tool_view import (
+    claude_approval, claude_lookup, claude_tool, codex_approval, codex_lookup, codex_tool, failure, result_text,
+)
 
 
 PLAN_APPROVAL = "計画の実行"
@@ -443,7 +445,9 @@ class Codex(RpcAgent):
         elif kind in {"commandExecution", "mcpToolCall", "dynamicToolCall", "fileChange", "webSearch"}:
             action = item.get("command") or item.get("tool") or item.get("query") or kind
             self.activity(kind, action)
-            if kind != "webSearch":
+            if lookup := codex_lookup(item, self.cwd):
+                self.emit("lookup", lookup)
+            elif kind != "webSearch":
                 self.emit("tool", codex_tool(item, self.cwd))
 
     def server_request(self, message):
@@ -946,8 +950,10 @@ class Claude(Agent):
                     if block["type"] == "tool_use":
                         self.activity(block.get("name", "ツール"), block.get("input") or {})
                         if not message.get("parent_tool_use_id"):
-                            summary = claude_tool(block.get("name", "ツール"), block.get("input") or {}, self.cwd)
-                            if summary:
+                            call = block.get("name", "ツール"), block.get("input") or {}, self.cwd
+                            if lookup := claude_lookup(*call):
+                                self.emit("lookup", lookup)
+                            elif summary := claude_tool(*call):
                                 self.emit("tool", summary)
                     if block["type"] == "text" and not message.get("parent_tool_use_id"):
                         if not self.streamed or model == "<synthetic>":

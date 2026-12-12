@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
+import re
 import shlex
 
 
-MAX_CHANGE_LINES = 12
-MAX_ERROR_LINES = 5
+MAX_CHANGE_LINES = 6
+LOOKUPS = {"Read", "Glob", "Grep", "LS", "NotebookRead", "ToolSearch"}
+MAX_ERROR_LINES = 2
 MAX_SUMMARY = 240
 
 
@@ -13,6 +15,11 @@ def short_path(path, cwd):
         return str(Path(path).relative_to(cwd))
     except (TypeError, ValueError):
         return str(path)
+
+
+def local_command(command, cwd):
+    """Shorten project paths for the chat. Approvals keep showing the exact command."""
+    return command.replace(f"{cwd}/", "")
 
 
 def one_line(text):
@@ -48,11 +55,12 @@ def claude_tool(name, inputs, cwd):
     if name == "AskUserQuestion":
         return None
     if name == "Bash":
-        return f"Bash {one_line(value('command'))}"
+        return f"Bash {one_line(local_command(value('command'), cwd))}"
     if name in {"Edit", "MultiEdit"}:
         edits = inputs.get("edits") if isinstance(inputs.get("edits"), list) else [inputs]
         changes = [line for edit in edits if isinstance(edit, dict)
-                   for line in replacement(str(edit.get("old_string") or ""), str(edit.get("new_string") or ""))]
+                   for line in replacement(str(edit.get("old_string") or ""), str(edit.get("new_string") or ""))
+                   if line[2:].strip()]
         return "\n".join([f"{name} {path}", *limited(changes, MAX_CHANGE_LINES)])
     if name == "Write":
         return f"Write {path}（{len(value('content').splitlines())}行）"
@@ -93,10 +101,27 @@ def shell_command(command):
     return argv[2] if len(argv) == 3 and argv[1] in {"-c", "-lc"} else command
 
 
+def claude_lookup(name, inputs, cwd):
+    """The target of a call that only reads the project, or None for any other call."""
+    if name not in LOOKUPS:
+        return None
+    path = inputs.get("file_path") or inputs.get("notebook_path")
+    return short_path(path, cwd) if path else one_line(inputs.get("pattern") or inputs.get("query") or name)
+
+
+def codex_lookup(item, cwd):
+    actions = item.get("commandActions") or []
+    if item["type"] != "commandExecution" or not actions or any(
+            action.get("type") not in {"read", "listFiles", "search"} for action in actions):
+        return None
+    return "、".join(str(action.get("name") or action.get("query") or short_path(action.get("path") or ".", cwd))
+                    for action in actions)
+
+
 def codex_tool(item, cwd):
     match item["type"]:
         case "commandExecution":
-            return f"コマンド {one_line(shell_command(item.get('command')))}"
+            return f"コマンド {one_line(local_command(shell_command(item.get('command')), cwd))}"
         case "fileChange":
             lines = []
             for change in item.get("changes") or []:
@@ -132,7 +157,8 @@ def codex_approval(params):
 
 
 def failure(text, label="失敗"):
-    lines = [line for line in str(text).splitlines() if line.strip()]
+    text = re.sub(r"</?tool_use_error>", "", str(text))
+    lines = [line for line in text.splitlines() if line.strip()]
     return "\n".join([label, *(line[:MAX_SUMMARY] for line in lines[-MAX_ERROR_LINES:])])
 
 

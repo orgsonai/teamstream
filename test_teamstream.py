@@ -19,7 +19,7 @@ from questions import parse_questions, text_questions
 from tool_view import claude_tool, codex_approval, codex_tool
 from terminal import Display, Line, editor_rows, visible, wrap, wrap_model
 from teamstream import (
-    COMPACT, NOTES_PER_TURN, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, screen_console, show,
+    COMPACT, NOTES_PER_TURN, sharing_enabled, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, screen_console, show,
 )
 from workspace import Workspace
 
@@ -1154,6 +1154,25 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(claude.prompts.get_nowait(), "@a.py を説明して")
         self.assertEqual(await project_files(self.path), ("a.py",))
 
+    async def test_reads_are_grouped_and_the_question_follows_the_reply(self):
+        display = Display(Mock())
+        claude = self.team.members["design"]
+
+        async def prompt(_):
+            for name in ("a.py", "b.py", "a.py"):
+                claude.emit("lookup", name)
+            claude.emit("tool", "Bash npm test")
+            claude.emit("text", ("1", "できました。\n[[question: 公開しますか？]]"))
+
+        claude.agent.prompt = prompt
+        with patch("teamstream.OUTPUT", display), patch("teamstream.show", wraps=show):
+            await claude.work("確認して")
+        rows = [visible(row) for row in display.drain(60)]
+        positions = [next(i for i, row in enumerate(rows) if text in row) for text in
+                     ("調査 a.py、b.py", "Bash npm test", "━━ design の回答", "できました。", "質問 #1 · design")]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(claude.last_reply, "できました。\n[[question: 公開しますか？]]")
+
     async def test_tab_cycles_the_target_and_priority_changes_separately(self):
         terminal = Mock()
         terminal.size.return_value = (24, 70)
@@ -1169,15 +1188,25 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.team.members), ["extra", "editor", "review", "design"])
         self.assertEqual(self.team.input_target(), "design")
         self.team.cycle_target()
-        self.assertEqual(self.team.input_target(), "全員")
+        self.assertEqual(self.team.input_target(), "全員が別々に")
+        self.assertIn("比較", self.team.target_hint())
         self.team.command("意見をください")
         self.assertTrue(all(member.prompts.get_nowait() == "意見をください" for member in self.team.members.values()))
         self.team.command("/clear")
         self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
         self.team.cycle_target()
+        self.assertEqual(self.team.input_target(), "チームで協力")
+        self.assertIn("extra が計画 → editor・review・design がレビュー", self.team.target_hint())
+        with patch.object(self.team, "start_teamwork") as start:
+            self.team.command("直してください")
+        start.assert_called_once_with("直してください", raw_input="直してください")
+        self.team.cycle_target()
         self.assertEqual(self.team.input_target(), "extra")
+        self.assertEqual(self.team.target_hint(), "")
+        self.team.command("/team")
+        self.assertEqual(self.team.input_target(), "チームで協力")
         self.team.command("@all")
-        self.assertEqual(self.team.input_target(), "全員")
+        self.assertEqual(self.team.input_target(), "全員が別々に")
         self.team.command("@review")
         self.assertEqual(self.team.input_target(), "review")
         self.team.members = {"review": self.team.members["review"]}
@@ -1329,6 +1358,7 @@ class StatusAndResume(unittest.TestCase):
         display.delta("editor", "reply", "[editor]", first + "専用", 0, kind="message")
         display.delta("editor", "reply", "[editor]", rest, 0, kind="message")
         display.boundary("editor")
+        display.settle("editor", "reply", "editor の回答")
         live = display.drain(36)
         display.set_view("history")
         history = display.drain(36)
@@ -1386,6 +1416,7 @@ class StatusAndResume(unittest.TestCase):
         terminal = Mock()
         terminal.size.return_value = (16, 42)
         display = Display(terminal)
+        display.view = "all"
         status = [("共有 ON", 0, None)]
         display.delta("editor", "reply", "[editor]", "first\nsec", 0, kind="message")
         display.paint(status, "draft", 5)
@@ -1402,17 +1433,21 @@ class StatusAndResume(unittest.TestCase):
         display = Display(Mock())
         display.write("ツールの出力", kind="activity")
         display.write("既存の形式を維持", kind="note", heading="[利用者 / 判断]")
+        note_rows = [visible(row) for row in display.drain(50)]
+        display.set_view("editor")
+        display.drain(50)
         display.delta("editor", "reply", "[editor · sonnet] 返信",
                       "## 結果\n本文\n\n~~~python\n# コメント\n~~~", 2, "sonnet", "message")
         display.finish_live()
         rows = display.drain(50)
+        self.assertEqual(note_rows, ["[利用者 / 判断]", "既存の形式を維持", ""])
         self.assertEqual([visible(line) for line in rows], [
-            "[利用者 / 判断]", "既存の形式を維持", "", "[editor · sonnet] 返信", "結果", "本文", "",
+            "[editor · sonnet] 返信", "結果", "本文", "",
             "~~~python", "# コメント", "~~~", "",
         ])
-        self.assertTrue(all(rows[i].startswith("\x1b[1m") for i in (0, 3, 4)))
-        self.assertEqual(rows[8], "# コメント")
-        self.assertIn("\x1b[35msonnet\x1b[39m", rows[3])
+        self.assertTrue(all(rows[i].startswith("\x1b[1m") for i in (0, 1)))
+        self.assertEqual(rows[5], "# コメント")
+        self.assertIn("\x1b[35msonnet\x1b[39m", rows[0])
         display.set_view("all")
         self.assertEqual([visible(row) for row in display.drain(50)], ["── 全体 ──", "ツールの出力"])
 
@@ -1440,6 +1475,43 @@ class StatusAndResume(unittest.TestCase):
                 display.toggle_thoughts()
                 self.assertIn("公開された要約", [visible(row) for row in display.drain(50)])
 
+
+    def test_chat_sets_the_reply_apart_from_the_steps_before_it(self):
+        terminal = Mock()
+        terminal.size.return_value = (20, 40)
+        display = Display(terminal)
+        display.delta("claude", "1", "[claude] 返信", "設定を確認します。\n次に試験です。", 2, kind="message")
+        display.paint([("", 0, None)], "", 0)
+        self.assertEqual(terminal.update.call_args.args[0], [])
+        self.assertTrue(any("claude が書いています" in row for row in terminal.update.call_args.args[1]))
+        display.boundary("claude", "1")
+        display.delta("claude", "2", "[claude] 返信", "## 結論\n直しました。\n[[memo: 共有済み]]", 2, kind="message")
+        display.boundary("claude", "2")
+        display.delta("claude", "3", "[claude] 返信", "[[memo: 補足]]", 2, kind="message")
+        display.boundary("claude", "3")
+        display.settle("claude", "reply", "claude の回答  5秒")
+        rows = display.drain(60)
+        plain = [visible(row) for row in rows]
+        self.assertEqual(plain[0], "  claude  設定を確認します。 次に試験です。")
+        self.assertIn("\x1b[2m", rows[0])
+        self.assertEqual(plain[1], "")
+        self.assertTrue(plain[2].startswith("━━ claude の回答  5秒 ━"))
+        self.assertIn("\x1b[1;35m", rows[2])
+        self.assertEqual(plain[3:5], ["結論", "直しました。"])
+        self.assertEqual(set(plain[5]), {"─"})
+        self.assertFalse(any("memo" in row for row in plain))
+
+    def test_team_stages_are_folded_in_chat_and_complete_in_the_full_view(self):
+        display = Display(Mock())
+        display.delta("codex", "1", "[codex] 返信", "\n".join(f"項目{i}" for i in range(9)), 1, kind="message")
+        display.boundary("codex", "1")
+        display.settle("codex", "stage", "codex の計画レビュー")
+        rows = [visible(row) for row in display.drain(40)]
+        self.assertIn("  項目3", rows)
+        self.assertNotIn("  項目4", rows)
+        self.assertIn("  … ほか5行（F2 で全文）", rows)
+        display.set_view("codex")
+        self.assertIn("項目8", [visible(row) for row in display.drain(40)])
 
     def test_tool_calls_are_summarized_in_chat_only(self):
         cwd = Path("/work")
@@ -1538,6 +1610,12 @@ class LaunchSelection(unittest.TestCase):
             chosen = participants(args, workspace, models)
         self.assertEqual([name for name, _, _ in chosen], ["claude", "agy"])
         self.assertEqual(models, {"claude": "sonnet"})
+
+    def test_sharing_is_on_until_the_user_turns_it_off(self):
+        self.assertTrue(sharing_enabled({"share": False}))
+        self.assertFalse(sharing_enabled({"share": False, "share_chosen": True}))
+        self.assertTrue(sharing_enabled({"share": False, "share_chosen": True}, True))
+        self.assertFalse(sharing_enabled({}, False))
 
     def test_terminal_picker_repeats_the_previous_session(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as folder, patch.dict(os.environ, {"XDG_STATE_HOME": folder}):

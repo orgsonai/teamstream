@@ -1,5 +1,5 @@
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 import os
 import re
@@ -19,6 +19,9 @@ INLINE = re.compile(r"\\[\\`*]|" + INLINE_CODE + r"|\]\(" + LINK_TARGET
                     + r"\)|(?P<strong>(?<!\*)\*\*(?!\*))")
 LINKS = re.compile(r"\\[\[`]|" + INLINE_CODE + r"|\[(?P<label>[^\]\n]+)\]\((?P<url>" + LINK_TARGET + r")\)")
 TABLE_TOKEN = re.compile(INLINE_CODE + r"|\\\||(?P<pipe>\|)")
+MEMO = re.compile(r"\[\[memo(?: @[A-Za-z0-9_-]+)?:[^\r\n]*?\]\]")
+MAX_REPLY = 200_000
+STAGE_LINES = 4
 TABLE_RULE = re.compile(r":?-{3,}:?")
 
 
@@ -163,8 +166,24 @@ class Line:
     markdown: bool = False
     fill: bool = False
     indent: int = 0
+    rule: str = ""
+    limit: int = 0
 
     def rows(self, columns):
+        if self.limit:
+            rows = list(islice(replace(self, limit=0, style="").rows(max(1, columns - self.indent - 1)), self.limit + 1))
+            if len(rows) > self.limit:
+                rows = rows[:self.limit]
+                rows[-1] += "…"
+            for row in rows:
+                yield f"\x1b[{self.style}m{' ' * self.indent}{row}\x1b[0m"
+            return
+        if self.rule:
+            title = next(wrap(visible(self.text), max(1, columns - 4))) if self.text else ""
+            line = f"{self.rule * 2} {title} " if title else ""
+            line += self.rule * max(0, columns - text_width(line))
+            yield f"\x1b[{self.style}m{line}\x1b[0m"
+            return
         if self.markdown:
             yield from markdown_rows(self.text, columns, self.style == "1", self.indent)
             return
@@ -281,10 +300,45 @@ class Entry:
             return Line(self.heading, style="1;97;100", fill=True)
         return Line(self.heading, self.color, self.model, "1" if self.kind not in {"activity", "thought"} else "")
 
+    def reply_lines(self, color):
+        """The part to read: the last reply of a turn, set apart by rules in the AI's color."""
+        yield Line("")
+        yield Line(self.heading, rule="━", style=f"1;{color}")
+        yield from self.formatted(self.body())
+        yield Line("", rule="─", style="2")
+        yield Line("")
+
+    def body(self):
+        return MEMO.sub("", self.text).strip("\n")
+
+    @staticmethod
+    def formatted(text):
+        formatter = ResponseFormat()
+        for paragraph in text.split("\n"):
+            yield from formatter.feed(paragraph)
+        yield from formatter.finish()
+
+    def brief(self):
+        """What the conversation shows of work that leads to the reply. None when nothing is shortened."""
+        if self.kind == "interim":
+            return [Line(f"{self.author}  {' '.join(self.body().split())}", style="2", indent=2, limit=2)]
+        if self.kind == "memo":
+            return [Line(f"{self.heading} {self.text}", style="2", indent=2, limit=1)]
+        if self.kind == "stage":
+            body = [line for line in self.body().split("\n") if line.strip()]
+            rest = len(body) - STAGE_LINES
+            more = [Line(f"… ほか{rest}行（F2 で全文）", style="2", indent=2, limit=1)] if rest > 0 else []
+            return [Line(self.heading, rule="─", style="2"),
+                    *(Line(line, style="2", indent=2, limit=2) for line in body[:STAGE_LINES]), *more, Line("")]
+        return None
+
     def lines(self, start=0):
+        if self.kind == "reply":
+            yield from self.reply_lines(ANSI_COLORS.get(self.color, 37))
+            return
         if self.heading:
             yield self.header()
-        if self.kind == "message":
+        if self.kind in {"message", "interim", "stage"}:
             formatter = ResponseFormat()
             formatter.skip(self.text[:start])
             for paragraph in self.text[start:].rstrip("\n").split("\n"):
@@ -292,9 +346,12 @@ class Entry:
             yield from formatter.finish()
         elif self.kind in {"instruction", "answer"}:
             yield Line(self.text[start:], style="97;100", fill=True)
+        elif self.kind == "alert":
+            yield Line(self.text[start:], style="1;31")
         elif self.kind == "tool":
             for paragraph in self.text.split("\n"):
-                yield Line(paragraph, style=TOOL_STYLES.get(paragraph.strip()[:1], "2"))
+                content = paragraph.lstrip(" ")
+                yield Line(content, style=TOOL_STYLES.get(content[:1], "2"), indent=len(paragraph) - len(content), limit=1)
         else:
             yield Line(self.text[start:], 0 if self.heading else self.color, self.model)
         if self.heading and self.kind not in {"activity", "thought"}:
@@ -306,6 +363,8 @@ class Display:
         self.terminal = terminal
         self.entries = deque(maxlen=800)
         self.streaming = {}
+        self.held = {}
+        self.draft = None
         self.pending = []
         self.live = None
         self.partial = ""
@@ -335,11 +394,36 @@ class Display:
         if entry.kind == "thought":
             return self.thoughts and (self.view in VIEW_LABELS or self.view == entry.author)
         if self.view == "history":
-            return entry.kind in {"instruction", "answer", "message", "note", "excerpt"}
-        return (self.view == "all" or entry.kind == "system"
-                or (self.view == "chat" and entry.kind not in {"activity", "excerpt"})
-                or (self.view == "notes" and entry.kind in {"note", "excerpt"})
+            return entry.kind in {"instruction", "answer", "message", "reply", "interim", "stage", "note", "memo",
+                                  "excerpt"}
+        # A streamed message joins the conversation once it is known to be a reply or a step on the way.
+        return (self.view == "all" or entry.kind in {"system", "alert"}
+                or (self.view == "chat" and entry.kind not in {"activity", "excerpt"} and not self.undecided(entry))
+                or (self.view == "notes" and entry.kind in {"note", "memo", "excerpt"})
                 or self.view == entry.author)
+
+    def undecided(self, entry):
+        return any(entry is other for other in (*self.streaming.values(), *self.held.values())
+                   if other.kind == "message")
+
+    def print_entry(self, entry, start=0):
+        brief = entry.brief() if self.view == "chat" else None
+        self.pending.extend(entry.lines(start) if brief is None else brief)
+        entry.shown = len(entry.text)
+
+    def settle(self, author, kind="interim", heading=None):
+        """Decide what the author's last finished message was: a step ("interim"), a "stage" or the "reply"."""
+        entry = self.held.pop(author, None)
+        if entry is None:
+            return
+        if entry is self.draft:
+            self.draft = None
+        entry.kind = kind
+        if heading:
+            entry.heading = visible(heading)
+        if entry.shown != len(entry.text) and self.shows(entry) and entry.body().strip():
+            self.finish_live()
+            self.print_entry(entry)
 
     def write(self, text, author=None, kind="system", color=0, model=None, *, heading=None):
         text = visible(text)
@@ -352,8 +436,7 @@ class Display:
             self.entries.append(entry)
         if self.shows(entry):
             self.finish_live()
-            self.pending.extend(entry.lines())
-            entry.shown = len(entry.text)
+            self.print_entry(entry)
 
     def delta(self, author, channel, label, text, color, model=None, kind="activity"):
         if not self.interactive:
@@ -365,6 +448,8 @@ class Display:
             self.streaming[key] = entry
             self.entries.append(entry)
         text = visible(text)
+        if kind == "message" and self.view == "chat":
+            self.draft = entry
         if self.shows(entry):
             if self.live is not entry:
                 self.finish_live()
@@ -379,7 +464,7 @@ class Display:
                 self.pending.extend(self.live_lines(paragraph))
             entry.shown = len(entry.text) + len(text)
         entry.text += text
-        if len(entry.text) > 16_000:
+        if len(entry.text) > (MAX_REPLY if kind == "message" else 16_000):
             dropped = len(entry.text) - 12_000
             entry.text = "…" + entry.text[-12_000:]
             if entry.shown is not None:
@@ -406,6 +491,15 @@ class Display:
             entry = self.streaming.pop(key, None)
             if entry is self.live:
                 self.finish_live()
+            if entry is not None and entry.kind == "message":
+                if entry is self.draft and not entry.body().strip():
+                    self.draft = self.held.get(author)
+                if not entry.body().strip():
+                    # Only notes for the team: the message before it can still be the reply.
+                    entry.kind, entry.shown = "interim", len(entry.text)
+                    continue
+                self.settle(author)
+                self.held[author] = entry
 
     def set_view(self, view):
         if view == self.view:
@@ -426,8 +520,7 @@ class Display:
                 if entry.kind == "system":
                     continue
                 start = 0
-            self.pending.extend(entry.lines(start))
-            entry.shown = len(entry.text)
+            self.print_entry(entry, start)
 
     def toggle_thoughts(self):
         self.finish_live()
@@ -448,15 +541,19 @@ class Display:
         self.finish_live()
         self.entries.clear()
         self.streaming.clear()
+        self.held.clear()
+        self.draft = None
         self.view = "chat"
         self.last_status = None
 
     def paint(self, status, input_text, cursor, approvals=(), question=(), menu=(), *, waiting=(), notice="",
-              target="依頼", menu_label="再開", suggestions=()):
+              target="依頼", menu_label="再開", suggestions=(),
+              hint=""):
         height, width = self.terminal.size()
         columns = width - 1
         signature = (tuple(status), input_text, cursor, height, width, approvals, question, menu,
-                     waiting, notice, target, menu_label, suggestions, self.partial, self.live is not None)
+                     waiting, notice, target, menu_label, suggestions, hint, self.partial,
+                     self.draft is not None and len(self.draft.text), self.live is not None)
         if not self.pending and signature == self.last_status:
             return
         self.last_status = signature
@@ -470,6 +567,8 @@ class Display:
         editor, row, column = editor_rows(input_text, cursor, columns, prompt, min(6, max(1, height // 3)))
         suggested = [next(Line(text, style="1" if chosen else "2").rows(columns))
                      for text, chosen in suggestions[:max(0, height - len(editor) - 4)]]
+        if hint and not (menu or question or suggested) and height - len(editor) > 6:
+            suggested = list(Line(hint, style="2", limit=1).rows(columns))
         available = max(0, height - len(editor) - len(suggested) - 1)
         header, *members = status
         panel = menu or question or waiting
@@ -488,10 +587,11 @@ class Display:
         approval_lines = (row for text in approvals for row in Line(text, style="1").rows(columns))
         pinned = [] if question or menu else list(islice(approval_lines, min(4, available - len(panel_rows))))
         limit = min(available - len(pinned) - len(panel_rows), max(1, height // 2))
-        footer = list(islice(Line(header[0], style="7").rows(columns), min(2, limit)))
+        footer = list(islice(Line(header[0], style="7", limit=1).rows(columns), limit))
         if members:
             for text, color, model in members:
-                rows = list(Line(text, color, model).rows(columns))
+                line = Line(text, color, model) if model else Line(text, style=str(ANSI_COLORS.get(color, 2)), limit=1)
+                rows = list(line.rows(columns))
                 if len(footer) > 1 and len(footer) + len(rows) > limit:
                     break
                 footer.extend(rows[:limit - len(footer)])
@@ -503,6 +603,13 @@ class Display:
             room = min(4, available - len(pinned) - len(footer) - len(panel_rows))
             if room:
                 preview = [row for line in lines for row in line.rows(columns)][-room:]
+        elif self.view == "chat" and self.draft is not None:
+            room = min(max(4, height // 3), available - len(pinned) - len(footer) - len(panel_rows))
+            recent = MEMO.sub("", self.draft.text[-3000:]).strip("\n").split("\n")[-room - 1:]
+            rows = [row for line in recent for row in Line(line, markdown=True).rows(columns)]
+            if room > 1 and any(line.strip() for line in recent):
+                preview = [*Line(f"{self.draft.author} が書いています…", style="2", limit=1).rows(columns),
+                           *rows[-(room - 1):]]
         overlay = [*preview, *pinned, *footer, *panel_rows, *suggested, *editor]
         self.terminal.update(self.drain(columns), overlay, (len(overlay) - len(editor) + row, column), height)
 
