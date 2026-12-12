@@ -20,7 +20,7 @@ from questions import parse_questions, text_questions
 from tool_view import claude_tool, codex_approval, codex_tool
 from terminal import Display, Line, editor_rows, visible, wrap, wrap_model, wrap_words
 from teamstream import (
-    COMPACT, FinishTurn, NOTES_PER_TURN, sharing_enabled, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, screen_console, show,
+    COMPACT, FinishTurn, NOTES_PER_TURN, sharing_enabled, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, requested_scope, screen_console, show,
 )
 from workspace import Workspace
 
@@ -215,7 +215,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         ask = "\n[[memo @{}: {}]]"
         worker("design", "一人で終えました", "始めました" + ask.format("editor", "設定を調べる"),
-               "続けます" + ask.format("review", "表示を確認") + ask.format("editor", "二つ目") + ask.format("extra", "三つ目"),
+               "次です" + ask.format("review", "表示を確認") + ask.format("editor", "二つ目"),
                "仕上げました" + ask.format("editor", "まだ頼む"))
         worker("editor", "設定は正しい" + ask.format("extra", "さらに頼む"), "二つ目の結果")
         worker("review", "表示も正しい")
@@ -235,6 +235,64 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertIn("設定は正しい", calls[2][1])
         self.assertIn("これ以上はほかの担当に頼めません", calls[5][1])
         self.assertFalse(self.team.deferred or any(member.prompts for member in self.team.members.values()))
+
+    async def test_a_leader_lets_others_build_side_by_side_and_then_finishes(self):
+        (self.path / "src").mkdir()
+        calls, both = [], asyncio.Event()
+        replies = iter(("分けます\n[[memo @editor: src/ui.py -- 画面]]\n[[memo @review: src/store.py -- 保存]]", "まとめました"))
+
+        async def lead(text):
+            calls.append(("design", text))
+            design.emit("final_text", (f"design{len(calls)}", next(replies)))
+
+        def helper(name):
+            async def prompt(text):
+                calls.append((name, text))
+                if sum(member.active for member in self.team.members.values()) == 2:
+                    both.set()
+                await asyncio.wait_for(both.wait(), 1)
+                self.team.members[name].emit("final_text", (name, f"{name} 完了"))
+            return self.connect(name, prompt)
+
+        design = self.connect("design", lead)
+        helper("editor"), helper("review")
+        self.team.audience, self.team.last_worker = "team", "design"
+        self.team.command("分担して実装")
+        await asyncio.wait_for(self.team.teamwork_task, 3)
+        self.assertTrue(both.is_set())
+        self.assertEqual({name for name, _ in calls[1:3]}, {"editor", "review"})
+        self.assertIn("担当パス src/ui.py", dict(calls[1:3])["editor"])
+        self.assertIn("editor 完了", calls[3][1])
+        self.assertIn("review 完了", calls[3][1])
+        self.assertIsNone(self.team.teamwork_lead)
+
+    async def test_a_long_request_goes_on_until_the_ai_reports_the_end(self):
+        calls = []
+        replies = iter(("一つ目\n続けます", "二つ目\n\n**続けます。**", "ここで続けます、とは言わず完了"))
+
+        async def lead(text):
+            calls.append(text)
+            design.emit("final_text", (f"design{len(calls)}", next(replies)))
+
+        design = self.connect("design", lead)
+        display = Display(Mock())
+        with patch("teamstream.OUTPUT", display):
+            self.team.command("/long @design 全部直して")
+            await asyncio.wait_for(self.team.teamwork_task, 3)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all("全部直して" in text for text in calls))
+        rows = [visible(row) for row in display.drain(60)]
+        self.assertEqual(sum("チームの結果" in row for row in rows), 1)
+
+    def test_shared_out_paths_are_only_taken_from_real_paths(self):
+        (self.path / "src").mkdir()
+        for task, paths, read_only, work in (
+                ("src/a.py src -- 直す", 2, False, "直す"), ("--read-only 調べる", 0, True, "調べる"),
+                ("--read-only src -- 調べる", 1, True, "調べる"), ("調査 -- 詳しく", 0, False, "調査 -- 詳しく"),
+                ("../x.py -- 直す", 0, False, "../x.py -- 直す"), ("直す", 0, False, "直す")):
+            with self.subTest(task=task):
+                scope, rest = requested_scope(self.path, task)
+                self.assertEqual((len(scope.paths), scope.read_only, rest), (paths, read_only, work))
 
     async def test_an_ai_can_still_ask_for_help_after_the_user_answered_its_question(self):
         calls, asked = [], asyncio.Event()
