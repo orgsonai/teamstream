@@ -4,7 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import fcntl
 import json
@@ -55,6 +55,7 @@ CLEAR_COMMANDS = {"/clear", "/reset", "/new"}
 MODE_LABELS = {"default": "確認あり", "acceptEdits": "編集を自動許可", "plan": "計画のみ", "auto": "自動"}
 SETTINGS = {"/model": "モデル", "/effort": "思考量", "/mode": "権限モード"}
 FILE_REFRESH = 10
+ROLE_LABELS = {"plan": "計画", "review": "レビュー", "build": "実装"}
 CHANGES = {"Edit", "MultiEdit", "Write", "NotebookEdit", "変更", "作業一覧"}
 BELL_AFTER = 10
 TEAM_FINAL = "実装・取りまとめ"
@@ -115,6 +116,8 @@ HELP = """Teamstream 共有メモ
   そのまま入力                     入力欄の左に表示された相手に依頼する。作業中なら、その作業に追加で伝える
   @名前 指示                       指定したAIに依頼する
   @all 指示                        全員に同じ依頼をして、別々の回答をもらう（意見の比較向け）
+  /roles                           チームの計画・レビュー・実装の担当を一覧から選ぶ
+  /roles 計画=名前 レビュー=名前,名前 実装=名前  担当をまとめて指定する。/roles reset で既定に戻す
   /team [@名前] 指示               チームで1つを仕上げる（担当が計画 → ほかのAIがレビュー → 担当が実装）
   @名前 | @all | /team             指示を付けなければ、そのまま入力したときの依頼先を切り替える
   /last                            各AIの最後の回答をもう一度表示する
@@ -124,7 +127,7 @@ HELP = """Teamstream 共有メモ
   /mode [@名前] [plan | default | acceptEdits | auto]  権限モードを切り替える
   /now [@名前]                     ほかのAIの作業を待っている依頼を、待たずに始める
   /clear [@名前]                   会話の文脈を空にして、新しい会話を始める
-  /order [@名前 ...]               AIの優先順を変える。先頭のAIがチームの担当になる。省略すると今の順を表示する
+  /order [@名前 ...]               AIの優先順を変える。/roles で決めていない担当は先頭のAIになる。省略すると今の順を表示する
   /parallel @名前 --read-only 指示  並行で読み取り専用の調査を依頼する
   /parallel @名前 パス -- 指示     担当パスを指定し、重ならない分担を並行実行する
   /note 内容                       共有メモに書く
@@ -252,10 +255,25 @@ class DelegatedTurn:
 
 
 @dataclass(frozen=True)
+class TeamRoles:
+    planner: "Member"
+    reviewers: tuple["Member", ...]
+    builder: "Member"
+
+    def members(self):
+        return tuple(dict.fromkeys((self.planner, *self.reviewers, self.builder)))
+
+    def describe(self):
+        review = f"{'・'.join(member.name for member in self.reviewers)} がレビュー → " if self.reviewers else ""
+        return f"{self.planner.name} が計画 → {review}{self.builder.name} が実装"
+
+
+@dataclass(frozen=True)
 class QueuedRequest:
     members: tuple["Member", ...]
     instruction: str | DelegatedTurn
     teamwork: bool = False
+    roles: "TeamRoles | None" = None
 
 
 @dataclass(frozen=True)
@@ -1071,6 +1089,8 @@ class Team:
         self.teamwork_decisions = deque(maxlen=MAX_INBOX)
         self.teamwork_stage = None
         self.lead_name = None
+        saved_roles = workspace.data.get("roles") if workspace else None
+        self.roles = saved_roles if isinstance(saved_roles, dict) else {}
         # Who receives plain input: the lead ("one"), everybody separately ("each") or as a "team".
         self.audience = "one"
         self.quota_changed = asyncio.Event()
@@ -1292,6 +1312,111 @@ class Team:
                     show(f"優先順を保存できません: {error}")
         show(f"AIの優先順 {' → '.join(names)}")
 
+    def team_roles(self, owner=None):
+        """Who plans, reviews and builds. An assigned AI that is not connected falls back to the default."""
+        available = {member.name: member for member in self.connected()}
+        first = owner or next(iter(available.values()))
+        planner = owner or available.get(self.roles.get("plan"), first)
+        builder = owner or available.get(self.roles.get("build"), first)
+        others = tuple(member for member in available.values() if member is not planner)
+        chosen = self.roles.get("review")
+        if not isinstance(chosen, list):
+            return TeamRoles(planner, others, builder)
+        reviewers = tuple(available[name] for name in chosen if name in available and available[name] is not planner)
+        return TeamRoles(planner, reviewers if reviewers or not chosen else others, builder)
+
+    def assign_roles(self, text):
+        text = text.strip()
+        if not text:
+            self.choose_role()
+            return
+        roles = dict(self.roles)
+        try:
+            if text in {"reset", "既定"}:
+                roles = {}
+            else:
+                names = {label: role for role, label in ROLE_LABELS.items()} | {role: role for role in ROLE_LABELS}
+                for part in text.replace("＝", "=").split():
+                    label, separator, value = part.partition("=")
+                    role = names.get(label)
+                    people = [name.removeprefix("@") for name in re.split("[,、・]", value) if name]
+                    if role is None or not separator or not people:
+                        raise ValueError("/roles 計画=claude レビュー=agy,codex 実装=codex の形で指定してください")
+                    if role == "review" and people in (["なし"], ["none"]):
+                        people = []
+                    if unknown := [name for name in people if name not in self.members]:
+                        raise ValueError(f"参加者が見つかりません: {'、'.join(unknown)}")
+                    if role != "review" and len(people) != 1:
+                        raise ValueError(f"{ROLE_LABELS[role]}は1人を指定してください")
+                    roles[role] = list(dict.fromkeys(people)) if role == "review" else people[0]
+                if roles.get("review") and roles["review"] == [roles.get("plan")]:
+                    raise ValueError("計画した本人だけではレビューになりません。別のAIを指定するか、レビュー=なし にしてください")
+        except ValueError as error:
+            show(str(error))
+            return
+        self.set_roles(roles)
+
+    def set_roles(self, roles):
+        self.roles = roles
+        if self.workspace:
+            try:
+                self.workspace.set_roster(self.members, roles=roles)
+            except OSError as error:
+                show(f"担当を保存できません: {error}")
+        if self.connected():
+            show(f"チームの担当 {self.team_roles().describe()}"
+                 + ("（次のチーム作業から）" if self.teamwork_task is not None else ""))
+
+    def choose_role(self):
+        if not self.connected():
+            show("参加中のAIがいません。/join で参加できます")
+            return
+        current = self.team_roles()
+        if not OUTPUT.interactive:
+            show(f"チームの担当 {current.describe()}")
+            return
+        reviewers = "・".join(member.name for member in current.reviewers) or "なし"
+        reset = "既定に戻す"
+
+        def select(value):
+            if value == reset:
+                self.set_roles({})
+            else:
+                self.choose_role_member(next(role for role, label in ROLE_LABELS.items() if label == value))
+
+        self.menu = Menu("選択", "チームの担当", [
+            (ROLE_LABELS["plan"], current.planner.name), (ROLE_LABELS["review"], reviewers),
+            (ROLE_LABELS["build"], current.builder.name), (reset, "先頭のAIが計画と実装、残りがレビュー"),
+        ], select)
+
+    def choose_role_member(self, role):
+        current = self.team_roles()
+        if role != "review":
+            chosen = current.planner if role == "plan" else current.builder
+
+            def select(name):
+                self.set_roles({**self.roles, role: name})
+                self.choose_role()
+
+            items = [(member.name, "今の担当" if member is chosen else "") for member in self.connected()]
+            self.menu = Menu("選択", f"{ROLE_LABELS[role]}の担当", items, select)
+            return
+        done = "決定"
+        reviewers = [member.name for member in current.reviewers]
+
+        def toggle(name):
+            if name == done:
+                self.choose_role()
+                return
+            changed = [item for item in reviewers if item != name] if name in reviewers else [*reviewers, name]
+            self.set_roles({**self.roles, "review": changed})
+            self.choose_role_member("review")
+            self.menu.selected = next(i for i, item in enumerate(self.menu.items) if item[0] == name)
+
+        items = [(member.name, "レビューする" if member.name in reviewers else "外れている")
+                 for member in self.connected() if member is not current.planner]
+        self.menu = Menu("選択", "レビューの担当（Enter で付け外し）", [*items, (done, "")], toggle)
+
     def clear_conversation(self, text):
         try:
             member, rest = self.addressed(text)
@@ -1341,7 +1466,7 @@ class Team:
         if len(names) < 2:
             return ""
         if self.audience == "team":
-            return f"1つを仕上げる: {names[0]} が計画 → {'・'.join(names[1:])} がレビュー → {names[0]} が実装"
+            return f"1つを仕上げる: {self.team_roles().describe()}  /roles で変更"
         return f"同じ依頼に {'・'.join(names)} が1人ずつ回答 · 比較向け。変更の依頼はチームか1人へ"
 
     def target_label(self):
@@ -2084,14 +2209,14 @@ class Team:
         if len(available) < 2:
             self.submit(available, instruction, raw_input=raw_input)
             return
-        owner = owner or available[0]
-        members = (owner, *(member for member in available if member is not owner))
-        job = QueuedRequest(members, instruction, teamwork=True)
+        roles = self.team_roles(owner)
+        members = roles.members()
+        job = QueuedRequest(members, instruction, teamwork=True, roles=roles)
         if self.teamwork_task is not None or self.deferred:
             self.defer_request(job, raw_input)
             return
         # The team starts when everybody is free, so nobody may keep waiting for the user.
-        for member in members:
+        for member in available:
             for dismiss in self.pass_questions(member, instruction)[1]:
                 try:
                     dismiss(QUESTION_OVERTAKEN)
@@ -2116,20 +2241,23 @@ class Team:
                 return
             self.deferred.popleft()
             if job.teamwork:
-                if not available or available[0] is not job.members[0] or len(available) < 2:
+                roles = job.roles
+                reviewers = tuple(member for member in roles.reviewers if member in available)
+                if not {roles.planner, roles.builder} <= set(available) or roles.reviewers and not reviewers:
                     show("保留していたチーム依頼は担当者またはレビュー役の接続が終了しました", kind="alert")
                 else:
-                    self.launch_teamwork(QueuedRequest(available, job.instruction, teamwork=True))
+                    self.launch_teamwork(QueuedRequest(
+                        available, job.instruction, teamwork=True, roles=replace(roles, reviewers=reviewers),
+                    ))
             elif available:
                 self.send_individual(available, job.instruction, recorded=True)
             else:
                 show("保留していた依頼は宛先の接続が終了しました", kind="alert")
 
     def launch_teamwork(self, job):
-        owner, *reviewers = job.members
-        self.teamwork_status = f"チーム作業 順番待ち @{owner.name}"
+        self.teamwork_status = f"チーム作業 順番待ち @{job.roles.planner.name}"
         show(self.teamwork_status)
-        task = asyncio.create_task(self.coordinate(owner, reviewers, job.instruction))
+        task = asyncio.create_task(self.coordinate(job.roles, job.instruction))
         self.teamwork_task = task
         self.command_tasks.add(task)
         task.add_done_callback(self.teamwork_finished)
@@ -2193,7 +2321,9 @@ class Team:
             if not result.done():
                 result.cancel()
 
-    async def coordinate(self, owner, reviewers, instruction):
+    async def coordinate(self, roles, instruction):
+        planner, builder = roles.planner, roles.builder
+        same = planner is builder
         request = f"利用者の依頼\n{instruction}"
         read_only = ("今は実行前の段階です。依頼された作業そのものはまだ行わず、後の実装段階に任せてください。"
                      "調査は読み取りのみで行い、ファイルや Git の状態に変更を加えないでください。"
@@ -2201,15 +2331,17 @@ class Team:
         try:
             while self.turn_lock.locked() or any(member.has_work() for member in self.members.values()):
                 await asyncio.sleep(0.1)
-            plan = await self.work_stage(owner, "計画", f"{request}\n\n{read_only}\n"
-                                         "実装担当として、目的・変更範囲・確認方法をレビュー役向けに整理してください。"
+            plan = await self.work_stage(planner, "計画", f"{request}\n\n{read_only}\n"
+                                         + ("実装担当として、目的・変更範囲・確認方法をレビュー役向けに整理してください。" if same else
+                                            f"計画担当として、目的・変更範囲・手順・確認方法を整理してください。実装は @{builder.name} が行います。"
+                                            "計画だけを読んで作業できるように、対象のファイルと前提を具体的に書いてください。") +
                                          "利用者の判断が必要なら質問してください。")
             if not plan:
                 show("担当の計画を受け取れなかったため、チーム作業を終了しました", kind="alert")
                 return
-            handoff = f"{request}\n\n担当 @{owner.name} の計画\n{plan}"
+            handoff = f"{request}\n\n担当 @{planner.name} の計画\n{plan}"
             reviews = []
-            for member in reviewers:
+            for member in roles.reviewers:
                 opinion = await self.work_stage(member, "計画レビュー", f"{handoff}\n\n{read_only}\n"
                                                 "担当の計画をレビューし、不足・競合・確認が必要な点を根拠付きで返してください。"
                                                 "修正が不要な場合は、その理由を返してください。")
@@ -2217,7 +2349,7 @@ class Team:
                     reviews.append(f"@{member.name} のレビュー\n{opinion}")
                 else:
                     show(f"@{member.name} のレビューを受け取れませんでした", kind="alert")
-            if not reviews:
+            if roles.reviewers and not reviews:
                 show("レビューを受け取れなかったため、実装に進まずチーム作業を終了しました", kind="alert")
                 return
             prompt = "\n\n".join([handoff, *reviews,
@@ -2225,7 +2357,7 @@ class Team:
                                   "判断が必要な相違点は質問し、採用した指摘と判断理由を結果に含めてください。"
                                   "計画とレビューの読み取り専用の指定は、この段階で終わりです。計画の説明で止めず、実装担当として、"
                                   "ファイルの変更・コマンドの実行・Git の操作など、依頼の完了に必要な作業をこの返信の中で最後まで進めてください。"])
-            outcome = await self.work_stage(owner, TEAM_FINAL, prompt)
+            outcome = await self.work_stage(builder, TEAM_FINAL, prompt)
             if outcome:
                 show("チーム作業を完了しました")
             else:
@@ -2470,6 +2602,8 @@ class Team:
                 self.member_command(command, text)
             case _ if command in SETTINGS:
                 self.change_setting(command, text)
+            case "/roles":
+                self.assign_roles(text)
             case "/order":
                 self.reorder(text)
             case "/last":

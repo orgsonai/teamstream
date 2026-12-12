@@ -235,6 +235,60 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertIn("旧設定を残す計画", design.agent.prompt.call_args.args[0])
         self.assertIn("旧形式の読込を確認してください", calls[-1])
 
+    async def test_roles_give_planning_review_and_building_to_different_ais(self):
+        self.team.enabled = False
+        calls = []
+
+        def answer(name):
+            async def prompt(text):
+                calls.append((name, text))
+                self.team.members[name].emit("final_text", ("reply", f"{name} の返信"))
+            return prompt
+
+        for name in self.team.members:
+            self.connect(name, answer(name))
+        self.team.command("/roles 計画=design レビュー=@review 実装=editor")
+        self.team.audience = "team"
+        self.assertIn("design が計画 → review がレビュー → editor が実装", self.team.target_hint())
+        self.team.command("直してください")
+        await asyncio.wait_for(self.team.teamwork_task, 1)
+        self.assertEqual([name for name, _ in calls], ["design", "review", "editor"])
+        self.assertIn("実装は @editor が行います", calls[0][1])
+        self.assertIn("担当 @design の計画\ndesign の返信", calls[2][1])
+        self.assertIn("@review のレビュー\nreview の返信", calls[2][1])
+
+        calls.clear()
+        self.team.command("/roles review=なし")
+        self.team.command("/team 直してください")
+        await asyncio.wait_for(self.team.teamwork_task, 1)
+        self.assertEqual([name for name, _ in calls], ["design", "editor"])
+        calls.clear()
+        self.team.command("/team @extra 直してください")
+        await asyncio.wait_for(self.team.teamwork_task, 1)
+        self.assertEqual([name for name, _ in calls], ["extra", "extra"])
+
+    async def test_roles_fall_back_and_can_be_chosen_from_menus(self):
+        describe = lambda: self.team.team_roles().describe()
+        default = "editor が計画 → review・design・extra がレビュー → editor が実装"
+        self.assertEqual(describe(), default)
+        for text in ("計画=nobody", "計画=editor,review", "担当=editor", "計画=editor レビュー=editor"):
+            self.team.command(f"/roles {text}")
+            self.assertEqual(describe(), default)
+        with patch("teamstream.OUTPUT", Display(Mock())):
+            self.team.command("/roles")
+            self.team.menu.select("実装")
+            self.team.menu.select("design")
+            self.team.menu.select("レビュー")
+            self.team.menu.select("extra")
+            self.assertEqual(describe(), "editor が計画 → review・design がレビュー → design が実装")
+            self.assertEqual(self.team.menu.choose(), "extra")
+            self.team.menu.select("決定")
+        self.team.members["design"].agent.closed = True
+        self.assertEqual(describe(), "editor が計画 → review がレビュー → editor が実装")
+        self.team.members["design"].agent.closed = False
+        self.team.command("/roles reset")
+        self.assertEqual(describe(), default)
+
     async def test_teamwork_does_not_implement_when_reviews_fail(self):
         self.team.members = {name: self.team.members[name] for name in ("editor", "design")}
 
