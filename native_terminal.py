@@ -21,6 +21,8 @@ class Key(Enum):
     SUBMIT = auto()
     NEWLINE = auto()
     SHIFT_TAB = auto()
+    PAGE_UP = auto()
+    PAGE_DOWN = auto()
     WORD_LEFT = auto()
     WORD_RIGHT = auto()
     F1 = auto()
@@ -43,12 +45,12 @@ KEYS = {
     "\x1b[C": Key.RIGHT, "\x1bOC": Key.RIGHT,
     "\x1b[A": Key.UP, "\x1bOA": Key.UP,
     "\x1b[B": Key.DOWN, "\x1bOB": Key.DOWN,
-    "\x1b[1;2D": Key.SHIFT_LEFT, "\x1b[2D": Key.SHIFT_LEFT,
+    "\x1b[1;2D": Key.SHIFT_LEFT, "\x1b[2D": Key.SHIFT_LEFT, "\x1b[d": Key.SHIFT_LEFT, "\x1bO2D": Key.SHIFT_LEFT,
     "\x1b[H": Key.HOME, "\x1bOH": Key.HOME, "\x1b[1~": Key.HOME, "\x1b[7~": Key.HOME,
     "\x1b[F": Key.END, "\x1bOF": Key.END, "\x1b[4~": Key.END, "\x1b[8~": Key.END,
     "\x1b[3~": Key.DELETE,
     "\x1b[13;5u": Key.SUBMIT, "\x1b[27;5;13~": Key.SUBMIT,
-    "\x1b[Z": Key.SHIFT_TAB,
+    "\x1b[Z": Key.SHIFT_TAB, "\x1b[5~": Key.PAGE_UP, "\x1b[6~": Key.PAGE_DOWN,
     "\x1b\r": Key.NEWLINE, "\x1b[13;2u": Key.NEWLINE, "\x1b[27;2;13~": Key.NEWLINE, "\x1b[13;3u": Key.NEWLINE,
     "\x1b[1;5D": Key.WORD_LEFT, "\x1b[1;3D": Key.WORD_LEFT, "\x1bb": Key.WORD_LEFT,
     "\x1b[1;5C": Key.WORD_RIGHT, "\x1b[1;3C": Key.WORD_RIGHT, "\x1bf": Key.WORD_RIGHT,
@@ -57,6 +59,8 @@ KEYS = {
     "\x1bOR": Key.F3, "\x1b[13~": Key.F3, "\x1b[[C": Key.F3,
     "\x1bOS": Key.F4, "\x1b[14~": Key.F4, "\x1b[[D": Key.F4,
 }
+MODIFIED_KEY = re.compile(r"\x1b\[1;(\d+)(?::\d+)?([A-DFH])")
+LOCK_KEYS = 64 | 128
 ESCAPE_KEY = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O[@-~])")
 
 
@@ -73,6 +77,7 @@ class NativeTerminal:
         self.keys = ""
         self.escape_since = None
         self.paste_since = None
+        self.alternate = False
         self.log_row = None
         self.overlay_row = None
         self.height = 0
@@ -92,6 +97,7 @@ class NativeTerminal:
         return self
 
     def __exit__(self, exc_type, exc, traceback):
+        self.leave_screen()
         self.output.write("\x1b[?2004l")
         self.output.flush()
         termios.tcsetattr(self.input, termios.TCSADRAIN, self.saved_mode)
@@ -116,6 +122,11 @@ class NativeTerminal:
         if not self.keys.startswith("\x1b"):
             key, self.keys = self.keys[0], self.keys[1:]
             return key
+        if modified := MODIFIED_KEY.match(self.keys):
+            # Some terminals also report Caps Lock and Num Lock as modifiers.
+            modifiers = (int(modified[1]) - 1) & ~LOCK_KEYS
+            code = f"\x1b[1;{modifiers + 1}{modified[2]}" if modifiers else f"\x1b[{modified[2]}"
+            self.keys = code + self.keys[modified.end():]
         for code, key in KEYS.items():
             if self.keys.startswith(code):
                 self.keys = self.keys[len(code):]
@@ -143,6 +154,22 @@ class NativeTerminal:
             return key
         self.escape_since = None
         return None
+
+    def show_screen(self, rows, cursor=None):
+        """Draw a separate screen. The conversation and its scrollback stay as they are underneath."""
+        output = ["" if self.alternate else "\x1b[?1049h"]
+        self.alternate = True
+        output.extend(f"{position(index)}\x1b[2K{row}" for index, row in enumerate(rows, 1))
+        output.append("\x1b[J")
+        output.append(position(cursor[0] + 1, cursor[1] + 1) + "\x1b[?25h" if cursor else "\x1b[?25l")
+        self.output.write("".join(output))
+        self.output.flush()
+
+    def leave_screen(self):
+        if self.alternate:
+            self.alternate = False
+            self.output.write("\x1b[?25h\x1b[?1049l")
+            self.output.flush()
 
     def bell(self):
         self.output.write("\a")

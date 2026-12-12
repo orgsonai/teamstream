@@ -1,9 +1,11 @@
 from collections import deque
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field, replace
 from itertools import islice
 import os
 import re
 import sys
+import time
 import unicodedata
 
 from native_terminal import NativeTerminal
@@ -23,7 +25,7 @@ MEMO_START = r"\[\[memo(?: @(?P<target>[A-Za-z0-9][A-Za-z0-9_-]{0,23}))?:[ \t]*"
 MEMO_BODY = r"(?P<body>(?:(?!\[\[memo|\]\]|(?m:^ {0,3}(?:`{3,}|~{3,}))).)*?)"
 MEMO = re.compile(MEMO_START + MEMO_BODY + r"\]\]", re.DOTALL)
 MAX_REPLY = 200_000
-STAGE_LINES = 4
+BLOCK_START = re.compile(r"[#>|~`*+-]|\d+[.)]\s")
 TABLE_RULE = re.compile(r":?-{3,}:?")
 
 
@@ -156,6 +158,9 @@ def response_line(text, fence):
 
 
 TOOL_STYLES = {"+": "32", "-": "31"}
+DIFF_STYLES = {"+": "32", "-": "31", "@": "36"}
+TOAST_SECONDS = 6
+PAGE_REFRESH = 0.5
 ANSI_COLORS = {1: 36, 2: 35, 3: 32, 4: 34}
 
 
@@ -288,6 +293,19 @@ def editor_rows(text, cursor, columns, prompt, limit):
 
 
 @dataclass
+class Page:
+    title: str
+    build: Callable[[], Iterable[Line]]
+    top: int | None
+    follow: bool
+    view: str | None = None
+    rows: list[str] = field(default_factory=list)
+    columns: int = 0
+    room: int = 1
+    built: float = 0.0
+
+
+@dataclass
 class Entry:
     text: str
     author: str | None
@@ -321,17 +339,19 @@ class Entry:
         yield from formatter.finish()
 
     def brief(self):
-        """What the conversation shows of work that leads to the reply. None when nothing is shortened."""
-        if self.kind == "interim":
-            return [Line(f"{self.author}  {' '.join(self.body().split())}", style="2", indent=2, limit=2)]
+        """How the conversation shows an entry that is not the reply itself. None for the usual form.
+
+        Text an AI writes for the user stays complete. Only the notes between AIs are cut to a line.
+        """
         if self.kind == "memo":
             return [Line(f"{self.heading} {self.text}", style="2", indent=2, limit=1)]
+        if self.kind == "interim":
+            body = self.body().strip()
+            if BLOCK_START.match(body):
+                return [Line(f"▸ {self.author}", style="1"), *self.formatted(body)]
+            return [*self.formatted(f"**▸ {visible(self.author or '')}**  {body}")]
         if self.kind == "stage":
-            body = [line for line in self.body().split("\n") if line.strip()]
-            rest = len(body) - STAGE_LINES
-            more = [Line(f"… ほか{rest}行（F2 で全文）", style="2", indent=2, limit=1)] if rest > 0 else []
-            return [Line(self.heading, rule="─", style="2"),
-                    *(Line(line, style="2", indent=2, limit=2) for line in body[:STAGE_LINES]), *more, Line("")]
+            return [Line(""), Line(self.heading, rule="─", style="1"), *self.formatted(self.body()), Line("")]
         return None
 
     def lines(self, start=0):
@@ -374,6 +394,9 @@ class Display:
         self.view = "chat" if self.interactive else "all"
         self.thoughts = False
         self.muted = False
+        self.page = None
+        self.separate = False
+        self.toasts = []
         self.last_status = None
 
     @property
@@ -388,21 +411,22 @@ class Display:
         if self.interactive and not self.muted:
             self.terminal.bell()
 
-    def shows(self, entry):
+    def shows(self, entry, view=None):
+        view = view or self.view
         if entry.kind == "help":
             return True
         if entry.kind == "tool":
-            return self.view == "chat"
+            return view == "chat"
         if entry.kind == "thought":
-            return self.thoughts and (self.view in VIEW_LABELS or self.view == entry.author)
-        if self.view == "history":
+            return self.thoughts and (view in VIEW_LABELS or view == entry.author)
+        if view == "history":
             return entry.kind in {"instruction", "answer", "message", "reply", "interim", "stage", "note", "memo",
                                   "excerpt"}
         # A streamed message joins the conversation once it is known to be a reply or a step on the way.
-        return (self.view == "all" or entry.kind in {"system", "alert"}
-                or (self.view == "chat" and entry.kind not in {"activity", "excerpt"} and not self.undecided(entry))
-                or (self.view == "notes" and entry.kind in {"note", "memo", "excerpt"})
-                or self.view == entry.author)
+        return (view == "all" or entry.kind in {"system", "alert"}
+                or (view == "chat" and entry.kind not in {"activity", "excerpt"} and not self.undecided(entry))
+                or (view == "notes" and entry.kind in {"note", "memo", "excerpt"})
+                or view == entry.author)
 
     def undecided(self, entry):
         return any(entry is other for other in (*self.streaming.values(), *self.held.values())
@@ -525,14 +549,82 @@ class Display:
             self.print_entry(entry, start)
 
     def toggle_thoughts(self):
+        """Show reasoning from now on. What came before is in the full log."""
         self.finish_live()
         self.thoughts = not self.thoughts
-        self.pending.append(Line(f"公開思考・進捗 {'ON' if self.thoughts else 'OFF'}", style="1"))
-        if self.thoughts:
+        self.toast(f"公開思考・進捗 {'ON' if self.thoughts else 'OFF'}")
+
+    def toast(self, text):
+        """Tell something that is not worth keeping in the conversation."""
+        now = time.monotonic()
+        text = " · ".join(line.strip() for line in visible(text).splitlines() if line.strip())
+        if self.toasts and now - self.toasts[-1][0] > 0.5:
+            self.toasts.clear()
+        self.toasts.append((now, text))
+
+    def current_toast(self):
+        if self.toasts and time.monotonic() - self.toasts[-1][0] > TOAST_SECONDS:
+            self.toasts.clear()
+        return " · ".join(dict.fromkeys(text for _, text in self.toasts))
+
+    def open_page(self, title, build, follow=False):
+        """Open something to read and close again. build returns its lines."""
+        self.page = Page(title, build, None if follow else 0, follow)
+
+    def open_text(self, title, text):
+        lines = [Line(line, style=DIFF_STYLES.get(line[:1], "") if title == "変更" else "") for line in text.split("\n")]
+        self.open_page(title, lambda: lines)
+
+    def open_view(self, view):
+        def build():
             for entry in self.entries:
-                if entry.kind == "thought" and self.shows(entry) and entry.shown != len(entry.text):
-                    self.pending.extend(entry.lines(entry.shown or 0))
-                    entry.shown = len(entry.text)
+                if entry.text.strip() and self.shows(entry, view):
+                    yield from entry.lines()
+
+        self.open_page(VIEW_LABELS.get(view, view), build, follow=True)
+        self.page.view = view
+
+    def close_page(self):
+        self.page = None
+        self.leave_screen()
+
+    def leave_screen(self):
+        self.separate = False
+        self.last_status = None
+        self.terminal.leave_screen()
+
+    def paint_page(self, note):
+        height, width = self.terminal.size()
+        page, columns, room = self.page, width - 1, max(1, height - 2)
+        now = time.monotonic()
+        if page.columns != columns or page.follow and now - page.built > PAGE_REFRESH:
+            rows = [row for line in page.build() for row in line.rows(columns)]
+            page.rows, page.columns, page.built = rows or ["（まだ何もありません）"], columns, now
+        last = max(0, len(page.rows) - room)
+        page.room = room
+        top = last if page.top is None else min(page.top, last)
+        shown = page.rows[top:top + room]
+        end = top + len(shown)
+        bar = f"{page.title}  {top + 1}-{end} / {len(page.rows)}行"
+        foot = "Esc で閉じる" + ("  ↑↓ PgUp PgDn で移動" if last else "") + (f"  {note}" if note else "")
+        rows = [*Line(bar, style="7", limit=1).rows(columns), *shown, *[""] * (room - len(shown)),
+                *Line(foot, style="1", limit=1).rows(columns)]
+        self.draw_separate(rows, None, height)
+
+    def draw_separate(self, rows, cursor, height):
+        signature = (rows, cursor, height)
+        if signature != self.last_status:
+            self.last_status = signature
+            self.separate = True
+            self.terminal.show_screen(rows, cursor)
+
+    def scroll(self, step):
+        page = self.page
+        last = max(0, len(page.rows) - page.room)
+        top = last if page.top is None else page.top
+        top = min(max(0, top + step), last)
+        # Reading at the end of a growing log keeps following it.
+        page.top = None if page.follow and top == last else top
 
     def drain(self, columns):
         rows = [row for line in self.pending for row in line.rows(columns)]
@@ -551,10 +643,22 @@ class Display:
     def paint(self, status, input_text, cursor, approvals=(), question=(), menu=(), *, waiting=(), notice="",
               target="依頼", menu_label="再開", suggestions=(),
               hint=""):
+        if self.page is not None:
+            self.paint_page(" · ".join(rows[0] for rows in (approvals, waiting) if rows))
+            return
         height, width = self.terminal.size()
         columns = width - 1
+        if menu:
+            editor, row, column = editor_rows(input_text, cursor, columns, f"{menu_label}> ", 1)
+            rows = [next(Line(text, style="1" if index == 0 else "").rows(columns))
+                    for index, text in enumerate(menu[:max(1, height - 2)])]
+            self.draw_separate([*editor, *rows], (row, column), height)
+            return
+        if self.separate:
+            self.leave_screen()
+        toast = self.current_toast()
         signature = (tuple(status), input_text, cursor, height, width, approvals, question, menu,
-                     waiting, notice, target, menu_label, suggestions, hint, self.partial,
+                     waiting, notice, target, menu_label, suggestions, hint, toast, self.partial,
                      self.draft is not None and len(self.draft.text), self.live is not None)
         if not self.pending and signature == self.last_status:
             return
@@ -569,7 +673,9 @@ class Display:
         editor, row, column = editor_rows(input_text, cursor, columns, prompt, min(6, max(1, height // 3)))
         suggested = [next(Line(text, style="1" if chosen else "2").rows(columns))
                      for text, chosen in suggestions[:max(0, height - len(editor) - 4)]]
-        if hint and not (menu or question or suggested) and height - len(editor) > 6:
+        if toast and not suggested and height - len(editor) > 6:
+            suggested = list(Line(toast, style="1;33", limit=2).rows(columns))
+        elif hint and not (menu or question or suggested) and height - len(editor) > 6:
             suggested = list(Line(hint, style="2", limit=1).rows(columns))
         available = max(0, height - len(editor) - len(suggested) - 1)
         header, *members = status
@@ -586,8 +692,10 @@ class Display:
                        for i, text in enumerate(panel))
         panel_rows = list(islice((row for line in panel_lines for row in line.rows(columns)),
                                   panel_limit - len(controls))) + controls
-        approval_lines = (row for text in approvals for row in Line(text, style="1").rows(columns))
-        pinned = [] if question or menu else list(islice(approval_lines, min(4, available - len(panel_rows))))
+        # The operation may be long, but how to answer always has to be visible.
+        approval_lines = (row for index, text in enumerate(approvals)
+                          for row in Line(text, style="1", limit=3 if 0 < index < len(approvals) - 1 else 0).rows(columns))
+        pinned = [] if question or menu else list(islice(approval_lines, min(7, available - len(panel_rows))))
         limit = min(available - len(pinned) - len(panel_rows), max(1, height // 2))
         footer = list(islice(Line(header[0], style="7", limit=1).rows(columns), limit))
         if members:
@@ -623,6 +731,7 @@ class Display:
             try:
                 return callback(display)
             finally:
+                display.close_page()
                 display.finish_live()
                 height, width = terminal.size()
                 terminal.update(display.drain(width - 1), (), (0, 0), height)

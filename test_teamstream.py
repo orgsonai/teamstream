@@ -412,7 +412,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             },
         })
         self.assertFalse(self.team.approvals)
-        self.assertIn("Shift+左", self.team.question_banner()[-1])
+        self.assertIn("Ctrl+N", self.team.question_banner()[-1])
         self.team.command("/answer 1 2")
         claude.agent.write.assert_not_called()
         self.team.command("/answer 1 1,2")
@@ -442,7 +442,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.add_question(claude, questions, second, "claude-question")
         terminal = Mock()
         terminal.size.return_value = (16, 48)
-        keys = ["下書き", Key.SHIFT_LEFT, Key.SHIFT_LEFT, "2", "\r"]
+        keys = ["下書き", "\x0e", Key.LEFT, "2", "\r"]
         terminal.read_key.side_effect = [value for key in keys for value in (key, None)] + [Key.EOF]
         with patch("teamstream.OUTPUT", Display(terminal)), patch("teamstream.show", wraps=show):
             await screen_console(self.team, SimpleNamespace())
@@ -487,18 +487,54 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             await screen_console(self.team, SimpleNamespace())
         respond.assert_called_once_with({"choices": ["青", "赤"]})
 
-    async def test_shortcut_list_keeps_the_input_draft_even_in_history_view(self):
+    async def test_reference_pages_close_without_a_trace_in_the_conversation(self):
+        self.team.members["editor"].last_reply = "前の回答"
+        for opening, expected in ((["\x15", *"/status", "\r"], "共有メモ"), (["\x15", *"/help", "\r"], "Teamstream 共有メモ"),
+                                  (["\x15", *"/last", "\r"], "前の回答"), ([Key.F1], "ショートカット一覧"), ([Key.F2], "作業ログの行")):
+            with self.subTest(opening=opening):
+                terminal = Mock()
+                terminal.size.return_value = (26, 70)
+                display = Display(terminal)
+                display.write("作業ログの行", "editor", "activity")
+                terminal.read_key.side_effect = ["下書き", *opening, None, Key.DOWN, None, "\x1b", None, Key.EOF]
+                with patch("teamstream.OUTPUT", display), patch("teamstream.show", wraps=show), \
+                        patch.object(self.team, "stop_all") as stop:
+                    await screen_console(self.team, SimpleNamespace())
+                pages = ["\n".join(visible(row) for row in call.args[0]) for call in terminal.show_screen.call_args_list]
+                self.assertTrue(any(expected in page and "Esc で閉じる" in page for page in pages))
+                self.assertFalse([row for call in terminal.update.call_args_list for row in call.args[0]])
+                terminal.leave_screen.assert_called()
+                stop.assert_not_called()
+                if len(opening) == 1:
+                    self.assertEqual(terminal.update.call_args.args[1][-1], "editor> 下書き")
+
+    async def test_feedback_is_shown_for_a_moment_and_not_kept(self):
         terminal = Mock()
         terminal.size.return_value = (26, 70)
-        terminal.read_key.side_effect = ["下書き", Key.F1, None, Key.EOF]
         display = Display(terminal)
-        display.set_view("history")
         with patch("teamstream.OUTPUT", display), patch("teamstream.show", wraps=show):
-            await screen_console(self.team, SimpleNamespace())
-        transcript = [visible(row) for call in terminal.update.call_args_list for row in call.args[0]]
-        self.assertIn("ショートカット一覧", transcript)
-        self.assertTrue(any("F3" in row and "/thoughts" in row for row in transcript))
-        self.assertEqual(terminal.update.call_args.args[1][-1], "editor> 下書き")
+            self.team.command("/share off")
+            self.assertEqual(display.current_toast(), "共有 OFF")
+            self.team.command("/note 残すメモ")
+            show("実装に進めません", kind="alert")
+            rows = [visible(row) for row in display.drain(60)]
+        self.assertEqual(rows, ["実装に進めません"])
+        with patch("terminal.time.monotonic", return_value=display.toasts[-1][0] + 60):
+            self.assertEqual(display.current_toast(), "")
+
+    def test_a_growing_page_follows_the_end_until_the_user_scrolls_up(self):
+        terminal = Mock()
+        terminal.size.return_value = (7, 40)
+        display = Display(terminal)
+        for number in range(20):
+            display.write(f"行{number}", "editor", "activity")
+        display.open_view("all")
+        display.paint([("", 0, None)], "", 0)
+        self.assertEqual([visible(row) for row in terminal.show_screen.call_args.args[0][1:6]], [f"行{i}" for i in range(15, 20)])
+        display.scroll(-3)
+        self.assertEqual(display.page.top, 12)
+        display.scroll(99)
+        self.assertIsNone(display.page.top)
 
     async def test_sharing_and_thoughts_shortcuts_toggle_independently(self):
         terminal = Mock()
@@ -739,7 +775,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         editor.agent.prompt = prompt
         await editor.work("確認してください")
-        self.assertIn("Shift+左", self.team.question_banner()[-1])
+        self.assertIn("Ctrl+N", self.team.question_banner()[-1])
         self.team.answer_question(1, "x86_64\nまず手元で確認")
         self.assertFalse(editor.prompts)
         self.assertIn("命令変換", self.team.question_lines(1)[1])
@@ -1168,6 +1204,31 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProtocolError):
             await agent.set_effort("max")
 
+    async def test_acp_tool_kinds_decide_what_stays_in_the_conversation(self):
+        agent = self.team.members["review"].agent
+        agent.session, agent.emit = "s", Mock()
+        for kind, event in (("read", ("lookup", "a.py")), ("edit", ("tool", "変更 a.py")), ("execute", ("tool", "ツール a.py"))):
+            agent.notification("session/update", {"sessionId": "s", "update": {
+                "sessionUpdate": "tool_call", "title": "a.py", "kind": kind}})
+            agent.emit.assert_called_with(*event)
+
+    async def test_agy_starts_in_auto_mode_unless_the_user_chose_another(self):
+        agent = self.team.members["review"].agent
+        self.assertTrue(agent.automatic)
+        agent.session = "s"
+        agent.request = AsyncMock(return_value={})
+        option = {"id": "mode", "category": "mode", "currentValue": "default",
+                  "options": [{"value": "default"}, {"value": "auto"}]}
+        await agent.begin_session({"configOptions": [option]})
+        self.assertEqual(agent.request.call_args.args[1]["value"], "auto")
+        self.assertEqual(self.team.members["review"].permission_mode, "auto")
+        agent.request.reset_mock()
+        agent.mode = None
+        await agent.begin_session({"configOptions": [{**option, "currentValue": "plan"}]})
+        agent.request.assert_not_called()
+        manual = Team(self.path, self.book, False, [("review", Agy, [])], self.socket, claude_auto=False)
+        self.assertFalse(manual.members["review"].agent.automatic)
+
     async def test_clear_introduces_the_team_again_in_the_new_conversation(self):
         claude = self.team.members["design"]
         claude.agent.prompt = AsyncMock()
@@ -1271,6 +1332,8 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             for name in ("a.py", "b.py", "a.py"):
                 claude.emit("lookup", name)
             claude.emit("tool", "Bash npm test")
+            claude.emit("tool", "失敗\nexit 1")
+            self.assertIn("実行 npm test", claude.brief_status("|", 6))
             claude.emit("text", ("1", "できました。\n[[question: 公開しますか？]]"))
 
         claude.agent.prompt = prompt
@@ -1278,7 +1341,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             await claude.work("確認して")
         rows = [visible(row) for row in display.drain(60)]
         positions = [next(i for i, row in enumerate(rows) if text in row) for text in
-                     ("調査 a.py、b.py", "Bash npm test", "━━ design の回答", "できました。", "質問 #1 · design")]
+                     ("● design 調査 a.py、b.py · 実行 npm test · 失敗 1件", "━━ design の回答", "できました。", "質問 #1 · design")]
         self.assertEqual(positions, sorted(positions))
         self.assertEqual(claude.last_reply, "できました。\n[[question: 公開しますか？]]")
 
@@ -1592,8 +1655,10 @@ class StatusAndResume(unittest.TestCase):
         display.write("ツールの出力", "codex", "activity")
         self.assertEqual(display.drain(50), [])
         display.toggle_thoughts()
+        self.assertEqual(display.drain(50), [])
+        display.write("新しい要約", "codex", "thought")
         rows = [visible(row) for row in display.drain(50)]
-        self.assertIn("CLIの思考要約", rows)
+        self.assertIn("新しい要約", rows)
         self.assertNotIn("ツールの出力", rows)
         display.toggle_thoughts()
         display.write("次の要約", "codex", "thought")
@@ -1603,12 +1668,11 @@ class StatusAndResume(unittest.TestCase):
         for view in ("notes", "history"):
             with self.subTest(view=view):
                 display = Display(Mock())
-                display.set_view(view)
-                display.drain(50)
                 display.write("公開された要約", "codex", "thought")
-                self.assertEqual(display.drain(50), [])
+                display.open_view(view)
+                self.assertEqual(list(display.page.build()), [])
                 display.toggle_thoughts()
-                self.assertIn("公開された要約", [visible(row) for row in display.drain(50)])
+                self.assertIn("公開された要約", [line.text for line in display.page.build()])
 
 
     def test_chat_sets_the_reply_apart_from_the_steps_before_it(self):
@@ -1627,8 +1691,8 @@ class StatusAndResume(unittest.TestCase):
         display.settle("claude", "reply", "claude の回答  5秒")
         rows = display.drain(60)
         plain = [visible(row) for row in rows]
-        self.assertEqual(plain[0], "  claude  設定を確認します。 次に試験です。")
-        self.assertIn("\x1b[2m", rows[0])
+        self.assertEqual(plain[:2], ["▸ claude  設定を確認します。", "次に試験です。"])
+        rows, plain = rows[1:], plain[1:]
         self.assertEqual(plain[1], "")
         self.assertTrue(plain[2].startswith("━━ claude の回答  5秒 ━"))
         self.assertIn("\x1b[1;35m", rows[2])
@@ -1636,17 +1700,19 @@ class StatusAndResume(unittest.TestCase):
         self.assertEqual(set(plain[5]), {"─"})
         self.assertFalse(any("memo" in row for row in plain))
 
-    def test_team_stages_are_folded_in_chat_and_complete_in_the_full_view(self):
+    def test_text_written_for_the_user_is_never_shortened_in_chat(self):
         display = Display(Mock())
         display.delta("codex", "1", "[codex] 返信", "\n".join(f"項目{i}" for i in range(9)), 1, kind="message")
         display.boundary("codex", "1")
         display.settle("codex", "stage", "codex の計画レビュー")
         rows = [visible(row) for row in display.drain(40)]
-        self.assertIn("  項目3", rows)
-        self.assertNotIn("  項目4", rows)
-        self.assertIn("  … ほか5行（F2 で全文）", rows)
-        display.set_view("codex")
-        self.assertIn("項目8", [visible(row) for row in display.drain(40)])
+        self.assertIn("項目8", rows)
+        display.delta("codex", "2", "[codex] 返信", "\n".join(f"説明{i}" for i in range(9)), 1, kind="message")
+        display.boundary("codex", "2")
+        display.settle("codex")
+        rows = display.drain(40)
+        self.assertEqual([visible(row) for row in rows], ["▸ codex  説明0", *(f"説明{i}" for i in range(1, 9))])
+        self.assertFalse(any("\x1b[2m" in row for row in rows))
 
     def test_tool_calls_are_summarized_in_chat_only(self):
         cwd = Path("/work")
@@ -1683,6 +1749,11 @@ class StatusAndResume(unittest.TestCase):
         self.assertEqual(terminal.read_key(), Paste("一行目\n二行目"))
         self.assertEqual(terminal.read_key(), "\r")
         self.assertIsNone(terminal.read_key())
+        for code in (b"\x1b[1;2D", b"\x1b[1;130D", b"\x1b[1;2:1D", b"\x1b[d"):
+            os.write(write, code)
+            self.assertEqual(terminal.read_key(), Key.SHIFT_LEFT)
+        os.write(write, b"\x1b[1;129D")
+        self.assertEqual(terminal.read_key(), Key.LEFT)
         os.write(write, b"\x1b\r")
         self.assertEqual(terminal.read_key(), Key.NEWLINE)
 

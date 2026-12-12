@@ -691,7 +691,11 @@ class Acp(RpcAgent):
                 self.emit("thought_boundary", "acp-thought")
                 title = update.get("title") or update.get("kind") or "実行"
                 self.activity("ツール", title)
-                self.emit("tool", f"ツール {title}")
+                if update.get("kind") in {"read", "search"}:
+                    self.emit("lookup", title)
+                else:
+                    changes = update.get("kind") in {"edit", "delete", "move"}
+                    self.emit("tool", f"{'変更' if changes else 'ツール'} {title}")
             case "tool_call_update":
                 detail = [item["content"].get("text", "") for item in update.get("content") or []
                           if item.get("type") == "content" and item["content"].get("type") == "text"]
@@ -741,6 +745,16 @@ class Acp(RpcAgent):
 class Agy(Acp):
     can_steer = True
     can_interject = True
+    automatic = False
+
+    async def begin_session(self, result):
+        await super().begin_session(result)
+        # Only replace agy's own default. A mode the user configured there stays.
+        if self.automatic and self.mode is None and self.option("mode").get("currentValue") == "default":
+            try:
+                await self.set_mode("auto")
+            except (ProtocolError, TimeoutError) as error:
+                self.emit("diagnostic", f"自動承認に切り替えられませんでした: {error or '応答なし'}")
     provider = "agy"
 
     def model_info(self, value):
