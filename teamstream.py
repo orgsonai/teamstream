@@ -4,7 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import fcntl
 import json
@@ -61,6 +61,9 @@ CHANGES = {"Edit", "MultiEdit", "Write", "NotebookEdit", "変更", "作業一覧
 BELL_AFTER = 10
 TEAM_FINAL = "実装・取りまとめ"
 NO_PLAN = "計画不要"
+TOGETHER, HELP_STAGE = "作業", "協力"
+HELP_ROUNDS = 2
+HELP_PER_ROUND = 2
 FINISH_GUIDE = ("利用者は作業をここで締めます。頼まれた締めの作業だけを、あなた一人ですぐに終えてください。\n"
                 "新しい実装・調査・レビューを始めず、他の担当に作業を依頼しないでください。途中の作業は仕上げずに、未完了として書いてください。\n"
                 "引き継ぎを頼まれた場合は、作業先の規約に決まりがあればその形で、なければ返信に、済んだこと・残り・次の一手を短く残してください。\n"
@@ -122,9 +125,9 @@ HELP = """Teamstream 共有メモ
   そのまま入力                     入力欄の左に表示された相手に依頼する。作業中なら、その作業に追加で伝える
   @名前 指示                       指定したAIに依頼する
   @all 指示                        全員に同じ依頼をして、別々の回答をもらう（意見の比較向け）
-  /roles                           チームの計画・レビュー・実装の担当を一覧から選ぶ
+  /roles                           /team の計画・レビュー・実装の担当を一覧から選ぶ
   /roles plan=名前 review=名前,名前 build=名前  担当をまとめて指定する。/roles reset で既定に戻す
-  /team [@名前] 指示               チームで1つを仕上げる（担当が計画 → ほかのAIがレビュー → 担当が実装）
+  /team [@名前] 指示               決まった手順で慎重に進める（担当が計画 → ほかのAIがレビュー → 担当が実装）
   @名前 | @all | /team             指示を付けなければ、そのまま入力したときの依頼先を切り替える
   /last                            各AIの最後の回答をもう一度表示する
   !コマンド                        作業先でコマンドを実行し、結果を次の依頼に添える
@@ -238,6 +241,12 @@ class TeamTurn:
     reply: bytes = b""
     scope: WorkScope = WorkScope()
     phase: str = ""
+    # How many others this turn may still ask for help, and whom it asked.
+    room: int = 0
+    requests: list[tuple["Member", str]] = field(default_factory=list)
+
+    def is_final(self):
+        return self.phase == TEAM_FINAL or self.phase == TOGETHER and not self.requests
 
     def capture(self, text):
         self.reply = (self.reply + b"\n\n" + text.encode("utf-8"))[-HANDOFF_BYTES:]
@@ -654,7 +663,7 @@ class Member:
         elapsed = format_elapsed(time.monotonic() - self.started) if self.active else ""
         details = " · ".join(filter(None, (ending, elapsed)))
         details = f"  {details}" if details else ""
-        if team_turn is not None and team_turn.phase != TEAM_FINAL:
+        if team_turn is not None and not team_turn.is_final():
             OUTPUT.settle(self.name, "stage", f"{self.name} の{team_turn.phase}{details}")
             return
         title = f"チームの結果 · {self.name}" if team_turn is not None else f"{self.name} の回答"
@@ -1037,8 +1046,8 @@ class Member:
             target, body = marker["target"], marker["body"]
             line_start = pending.rfind("\n", 0, marker.start()) + 1
             standalone = not pending[line_start:marker.start()].strip()
-            # The team's own steps pass the work on. A request in one of them would add another turn afterwards.
-            passive = self.delegated or self.team_turn is not None
+            # The steps of a team pass the work on themselves. Only a turn with room for it may ask for help.
+            passive = self.delegated or self.team_turn is not None and not self.team_turn.room
             kind = "AI依頼" if target and standalone and not passive else "AIメモ"
             if self.team.publish(self.name, kind, target, body):
                 self.posted = True
@@ -1487,7 +1496,8 @@ class Team:
         if len(names) < 2:
             return ""
         if self.audience == "team":
-            return f"1つを仕上げる: {self.team_roles().describe()}  /roles で変更"
+            member = self.finisher()
+            return f"役割は決めずに {member.name if member else 'AI'} から始め、必要なときだけほかのAIと協力します"
         return f"同じ依頼に {'・'.join(names)} が1人ずつ回答 · 比較向け。変更の依頼はチームか1人へ"
 
     def target_label(self):
@@ -1624,6 +1634,13 @@ class Team:
 
     def queue_delegation(self, sender, recipient, note):
         label = f"@{sender.name} → @{recipient.name}"
+        if (turn := sender.team_turn) is not None:
+            if recipient.agent.closed or len(turn.requests) >= turn.room:
+                reason = "接続終了" if recipient.agent.closed else f"一度に頼めるのは{turn.room}件まで"
+                show(f"協力を頼めません {label}（{reason}）")
+                return False
+            turn.requests.append((recipient, note.text))
+            return True
         queued = sum(isinstance(job.instruction, DelegatedTurn) and recipient in job.members
                      for job in self.deferred)
         if sender.delegations >= DELEGATIONS_PER_TURN:
@@ -1969,6 +1986,7 @@ class Team:
         prompt += "\n\nこれを踏まえてチーム作業の現在の段階を続け、引き継ぎに必要な結果を返信にまとめてください。"
         request.member.enqueue_prompt(TeamTurn(
             self.with_teamwork_decisions(prompt), turn.result, scope=turn.scope, phase=turn.phase,
+            room=turn.room, requests=turn.requests,
         ))
 
     def remove_text_questions(self, member):
@@ -2121,7 +2139,7 @@ class Team:
                     self.submit([member], line, raw_input=line)
                     return
         if self.teamwork_task is None and self.audience == "team" and len(self.targets()) > 1:
-            self.start_teamwork(line, raw_input=line)
+            self.start_teamwork(line, raw_input=line, together=True)
             return
         if self.teamwork_task is None:
             self.submit(self.targets(), line, raw_input=line)
@@ -2133,7 +2151,7 @@ class Team:
                                       for request in (*self.questions.values(), *self.approvals.values())):
             self.submit([member], line, raw_input=line)
             return
-        last = phase == TEAM_FINAL
+        last = phase in {TEAM_FINAL, TOGETHER}
         if last and not member.can_interject():
             self.defer_request(QueuedRequest((member,), line), line)
             return
@@ -2257,7 +2275,8 @@ class Team:
         if delayed:
             show(f"依頼を保留 {'、'.join(delayed)}")
 
-    def start_teamwork(self, instruction, *, raw_input, owner=None):
+    def start_teamwork(self, instruction, *, raw_input, owner=None, together=False):
+        """Let the team work on one request: freely together, or in the fixed steps of /team."""
         if not self.valid_instruction(instruction):
             return
         available = [member for member in self.members.values() if not member.agent.closed]
@@ -2267,8 +2286,11 @@ class Team:
         if len(available) < 2:
             self.submit(available, instruction, raw_input=raw_input)
             return
-        roles = self.team_roles(owner)
-        members = roles.members()
+        if together:
+            roles, members = None, (self.finisher(),)
+        else:
+            roles = self.team_roles(owner)
+            members = roles.members()
         job = QueuedRequest(members, instruction, teamwork=True, roles=roles)
         if self.teamwork_task is not None or self.deferred:
             self.defer_request(job, raw_input)
@@ -2298,7 +2320,12 @@ class Team:
             if any(member.prompt_queue_full() for member in available):
                 return
             self.deferred.popleft()
-            if job.teamwork:
+            if job.teamwork and job.roles is None:
+                if available or self.finisher() is not None:
+                    self.launch_teamwork(replace(job, members=available or (self.finisher(),)))
+                else:
+                    show("保留していた依頼は宛先の接続が終了しました", kind="alert")
+            elif job.teamwork:
                 roles = job.roles
                 reviewers = tuple(member for member in roles.reviewers if member in available)
                 if not {roles.planner, roles.builder} <= set(available) or roles.reviewers and not reviewers:
@@ -2313,9 +2340,11 @@ class Team:
                 show("保留していた依頼は宛先の接続が終了しました", kind="alert")
 
     def launch_teamwork(self, job):
-        self.teamwork_status = f"チーム作業 順番待ち @{job.roles.planner.name}"
+        first = job.roles.planner if job.roles else job.members[0]
+        self.teamwork_status = f"チーム作業 順番待ち @{first.name}"
         show(self.teamwork_status)
-        task = asyncio.create_task(self.coordinate(job.roles, job.instruction))
+        task = asyncio.create_task(self.coordinate(job.roles, job.instruction) if job.roles
+                                   else self.cooperate(first, job.instruction))
         self.teamwork_task = task
         self.command_tasks.add(task)
         task.add_done_callback(self.teamwork_finished)
@@ -2360,7 +2389,7 @@ class Team:
             return prompt
         return prompt + "\n\n利用者の追加の指示・判断\n" + "\n".join(self.teamwork_decisions)
 
-    async def work_stage(self, member, phase, prompt):
+    async def work_stage(self, member, phase, prompt, *, requests=None, room=0):
         worker = self.member_tasks.get(member.name)
         if self.members.get(member.name) is not member or member.agent.closed or worker is None or worker.done():
             return ""
@@ -2370,7 +2399,8 @@ class Team:
         result = asyncio.get_running_loop().create_future()
         try:
             scope = WorkScope(read_only=phase in {"計画", "計画レビュー"})
-            member.enqueue_prompt(TeamTurn(self.with_teamwork_decisions(prompt), result, scope=scope, phase=phase))
+            member.enqueue_prompt(TeamTurn(self.with_teamwork_decisions(prompt), result, scope=scope, phase=phase,
+                                           room=room, requests=[] if requests is None else requests))
             done, _ = await asyncio.wait((result, worker), return_when=asyncio.FIRST_COMPLETED)
             return result.result() if result in done else ""
         except ValueError as error:
@@ -2381,6 +2411,50 @@ class Team:
             if not result.done():
                 result.cancel()
 
+    async def everyone_idle(self):
+        while self.turn_lock.locked() or any(member.has_work() for member in self.members.values()):
+            await asyncio.sleep(0.1)
+
+    async def cooperate(self, member, instruction):
+        """One AI starts without any fixed roles. It decides whether others help, and finishes with their results."""
+        request = f"利用者の依頼\n{instruction}"
+        try:
+            await self.everyone_idle()
+            others = "、".join(f"@{other.name}" for other in self.connected() if other is not member)
+            how = ("ほかの担当への依頼は、独立した行に [[memo @名前: 頼む作業と前提]] と書きます（1件600バイト以内、"
+                   f"一度に{HELP_PER_ROUND}件まで）。あなたがこの返信を終えたあとに相手が作業し、結果をあなたに渡します。")
+            prompt = (f"{request}\n\nチームで協力できる依頼です。決まった役割や手順はありません。計画だけで止めず、すぐに作業を始めてください。\n"
+                      "一人で十分にできることは、一人で最後まで終えてください。形だけのレビューや確認は頼まないでください。\n"
+                      f"分担、得意分野、別の視点が結果をはっきり良くするときだけ、{others} に頼めます。実装を任せてもかまいません。\n{how}"
+                      if self.enabled and others else request)
+            for remaining in range(HELP_ROUNDS, -1, -1):
+                requests = []
+                outcome = await self.work_stage(member, TOGETHER, prompt, requests=requests,
+                                                room=HELP_PER_ROUND if remaining and self.enabled else 0)
+                if not outcome:
+                    show("完了報告を受け取れなかったため、チーム作業を終了しました", kind="alert")
+                    return
+                if not requests:
+                    show("チーム作業を完了しました")
+                    return
+                so_far = MARKER.sub("", outcome).strip()
+                results = []
+                for helper, task in requests:
+                    reply = await self.work_stage(
+                        helper, HELP_STAGE, f"{request}\n\n@{member.name} がこの依頼を進めていて、あなたに協力を頼みました。\n"
+                        f"頼まれた作業\n{task}\n\nここまでの @{member.name} の報告\n{so_far or 'なし'}\n\n"
+                        f"頼まれた作業だけを行い、結果を短く返してください。仕上げは @{member.name} が行います。")
+                    results.append(f"@{helper.name} に頼んだこと: {task}\n"
+                                   + (MARKER.sub("", reply).strip() or "結果を受け取れませんでした。"))
+                prompt = "\n\n".join(["頼んだ協力の結果が届きました。", *results,
+                                      "結果を確かめて取り込み、残りの作業を終えて、利用者に結果を返してください。",
+                                      "さらに必要な場合だけ、同じ書き方でもう一度頼めます。" if remaining > 1 else
+                                      "これ以上はほかの担当に頼めません。この返信で仕上げてください。"])
+        finally:
+            self.teamwork_status = ""
+            self.teamwork_task = None
+            self.teamwork_decisions.clear()
+
     async def coordinate(self, roles, instruction):
         planner, builder = roles.planner, roles.builder
         same = planner is builder
@@ -2389,8 +2463,7 @@ class Team:
                      "調査は読み取りのみで行い、ファイルや Git の状態に変更を加えないでください。"
                      "引き継ぐ文章には秘密情報や非表示の回答を含めないでください。")
         try:
-            while self.turn_lock.locked() or any(member.has_work() for member in self.members.values()):
-                await asyncio.sleep(0.1)
+            await self.everyone_idle()
             plan = await self.work_stage(planner, "計画", f"{request}\n\n{read_only}\n"
                                          + ("実装担当として、目的・変更範囲・確認方法をレビュー役向けに整理してください。" if same else
                                             f"計画担当として、目的・変更範囲・手順・確認方法を整理してください。実装は @{builder.name} が行います。"
@@ -2734,7 +2807,7 @@ class Team:
                     owner = self.members.get(address[1:])
                 if not text and len(self.connected()) > 1:
                     self.audience = "team"
-                    show("そのまま入力した依頼をチームで進めます")
+                    show("そのまま入力した依頼を、役割を決めずにチームで協力して進めます")
                 elif not instruction or text.startswith("@") and owner is None:
                     show("/team 依頼、または /team @名前 依頼 で参加中の実装担当を指定してください")
                 else:

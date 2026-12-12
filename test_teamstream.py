@@ -202,6 +202,63 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, expected)
             self.assertFalse(self.team.deferred)
 
+    async def test_the_team_cooperates_without_fixed_roles(self):
+        calls = []
+
+        def worker(name, *replies):
+            replies = iter(replies)
+
+            async def prompt(text):
+                calls.append((name, text))
+                self.team.members[name].emit("final_text", (f"{name}{len(calls)}", next(replies)))
+            return self.connect(name, prompt)
+
+        ask = "\n[[memo @{}: {}]]"
+        worker("design", "一人で終えました", "始めました" + ask.format("editor", "設定を調べる"),
+               "続けます" + ask.format("review", "表示を確認") + ask.format("editor", "二つ目") + ask.format("extra", "三つ目"),
+               "仕上げました" + ask.format("editor", "まだ頼む"))
+        worker("editor", "設定は正しい" + ask.format("extra", "さらに頼む"), "二つ目の結果")
+        worker("review", "表示も正しい")
+        worker("extra")
+        self.team.audience = "team"
+        self.team.last_worker = "design"
+        self.team.roles = {"plan": "editor", "build": "review"}
+        self.team.command("小さな修正")
+        await asyncio.wait_for(self.team.teamwork_task, 3)
+        self.assertEqual([name for name, _ in calls], ["design"])
+        calls.clear()
+        self.team.command("大きな修正")
+        await asyncio.wait_for(self.team.teamwork_task, 5)
+        await asyncio.sleep(0.1)
+        self.assertEqual([name for name, _ in calls], ["design", "editor", "design", "review", "editor", "design"])
+        self.assertIn("設定を調べる", calls[1][1])
+        self.assertIn("設定は正しい", calls[2][1])
+        self.assertIn("これ以上はほかの担当に頼めません", calls[5][1])
+        self.assertFalse(self.team.deferred or any(member.prompts for member in self.team.members.values()))
+
+    async def test_an_ai_can_still_ask_for_help_after_the_user_answered_its_question(self):
+        calls, asked = [], asyncio.Event()
+        replies = iter(("[[question: 範囲はどこまでですか？]]", "頼みます\n[[memo @editor: 調べる]]", "終わりました"))
+
+        async def lead(_):
+            calls.append("design")
+            design.emit("final_text", (f"design{len(calls)}", next(replies)))
+            asked.set()
+
+        async def helper(_):
+            calls.append("editor")
+            editor.emit("final_text", ("help", "調べました"))
+
+        design, editor = self.connect("design", lead), self.connect("editor", helper)
+        self.team.audience, self.team.last_worker = "team", "design"
+        self.team.command("直してください")
+        task = self.team.teamwork_task
+        await asyncio.wait_for(asked.wait(), 1)
+        await asyncio.sleep(0.05)
+        self.team.command("/answer 1 全部")
+        await asyncio.wait_for(task, 3)
+        self.assertEqual(calls, ["design", "design", "editor", "design"])
+
     def test_only_plain_requests_to_stop_or_wrap_up_are_recognized(self):
         for kind, texts in {
             "stop": ("一旦終了して", "だから一旦終了してって", "停止", "止めて。"),
@@ -341,8 +398,9 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             self.connect(name, answer(name))
         self.team.command("/roles 計画=design レビュー=@review 実装=editor")
         self.team.audience = "team"
-        self.assertIn("design が計画 → review がレビュー → editor が実装", self.team.target_hint())
-        self.team.command("直してください")
+        self.assertIn("design が計画 → review がレビュー → editor が実装", self.team.team_roles().describe())
+        self.assertIn("役割は決めずに editor から", self.team.target_hint())
+        self.team.command("/team 直してください")
         await asyncio.wait_for(self.team.teamwork_task, 1)
         self.assertEqual([name for name, _ in calls], ["design", "review", "editor"])
         self.assertIn("実装は @editor が行います", calls[0][1])
@@ -1542,10 +1600,11 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(member.prompts for member in self.team.members.values()))
         self.team.cycle_target()
         self.assertEqual(self.team.input_target(), "チームで協力")
-        self.assertIn("extra が計画 → editor・review・design がレビュー", self.team.target_hint())
+        self.assertIn("extra が計画 → editor・review・design がレビュー", self.team.team_roles().describe())
+        self.assertIn("役割は決めずに extra から", self.team.target_hint())
         with patch.object(self.team, "start_teamwork") as start:
             self.team.command("直してください")
-        start.assert_called_once_with("直してください", raw_input="直してください")
+        start.assert_called_once_with("直してください", raw_input="直してください", together=True)
         self.team.cycle_target()
         self.assertEqual(self.team.input_target(), "extra")
         self.assertEqual(self.team.target_hint(), "")
