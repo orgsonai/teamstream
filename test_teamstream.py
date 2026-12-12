@@ -258,7 +258,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertIn("@review のレビュー\nreview の返信", calls[2][1])
 
         calls.clear()
-        self.team.command("/roles review=なし")
+        self.team.command("/roles review=none")
         self.team.command("/team 直してください")
         await asyncio.wait_for(self.team.teamwork_task, 1)
         self.assertEqual([name for name, _ in calls], ["design", "editor"])
@@ -288,6 +288,8 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.members["design"].agent.closed = False
         self.team.command("/roles reset")
         self.assertEqual(describe(), default)
+        self.team.command("/roles plan=design review=review build=extra")
+        self.assertEqual(describe(), "design が計画 → review がレビュー → extra が実装")
 
     async def test_teamwork_does_not_implement_when_reviews_fail(self):
         self.team.members = {name: self.team.members[name] for name in ("editor", "design")}

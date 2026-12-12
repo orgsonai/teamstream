@@ -117,7 +117,7 @@ HELP = """Teamstream 共有メモ
   @名前 指示                       指定したAIに依頼する
   @all 指示                        全員に同じ依頼をして、別々の回答をもらう（意見の比較向け）
   /roles                           チームの計画・レビュー・実装の担当を一覧から選ぶ
-  /roles 計画=名前 レビュー=名前,名前 実装=名前  担当をまとめて指定する。/roles reset で既定に戻す
+  /roles plan=名前 review=名前,名前 build=名前  担当をまとめて指定する。/roles reset で既定に戻す
   /team [@名前] 指示               チームで1つを仕上げる（担当が計画 → ほかのAIがレビュー → 担当が実装）
   @名前 | @all | /team             指示を付けなければ、そのまま入力したときの依頼先を切り替える
   /last                            各AIの最後の回答をもう一度表示する
@@ -1341,7 +1341,7 @@ class Team:
                     role = names.get(label)
                     people = [name.removeprefix("@") for name in re.split("[,、・]", value) if name]
                     if role is None or not separator or not people:
-                        raise ValueError("/roles 計画=claude レビュー=agy,codex 実装=codex の形で指定してください")
+                        raise ValueError("/roles plan=claude review=agy,codex build=codex の形で指定してください")
                     if role == "review" and people in (["なし"], ["none"]):
                         people = []
                     if unknown := [name for name in people if name not in self.members]:
@@ -1350,7 +1350,7 @@ class Team:
                         raise ValueError(f"{ROLE_LABELS[role]}は1人を指定してください")
                     roles[role] = list(dict.fromkeys(people)) if role == "review" else people[0]
                 if roles.get("review") and roles["review"] == [roles.get("plan")]:
-                    raise ValueError("計画した本人だけではレビューになりません。別のAIを指定するか、レビュー=なし にしてください")
+                    raise ValueError("計画した本人だけではレビューになりません。別のAIを指定するか、review=none にしてください")
         except ValueError as error:
             show(str(error))
             return
