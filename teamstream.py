@@ -31,7 +31,7 @@ from native_terminal import Key, Paste
 from project_tools import project_files, run_shell
 from quotas import agy_groups, agy_quota
 from questions import Question, QuestionPicker, text_questions
-from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, Display, Entry, visible, wrap
+from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, Display, Entry, split_memos, visible, wrap
 from workspace import TEAM_RULES_NAME, Workspace, init_team_rules, read_team_rules
 from work_scopes import WorkGate, WorkScope
 
@@ -983,6 +983,9 @@ class Member:
             self.digest_key = key
             self.digest = ""
         self.digest = (self.digest + chunk)[:1800]
+        if self.operations and split_memos("".join(self.public_messages[key]))[0].strip():
+            # The text appears as it is written, so what was done before it has to be there first.
+            self.flush_operations()
         OUTPUT.delta(self.name, ("text", key), f"{self.label()} 返信", chunk, self.color, self.model,
                      kind="message")
         pending = self.fragments.get(key, "") + chunk

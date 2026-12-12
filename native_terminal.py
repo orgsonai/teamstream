@@ -187,6 +187,15 @@ class NativeTerminal:
         self.paste_since = None
         return Paste(body.replace("\r\n", "\n").replace("\r", "\n"))
 
+    def redraw(self, log, overlay, cursor, height):
+        """Replace everything printed so far, the scrollback included."""
+        self.output.write("\x1b[?2026h\x1b[H\x1b[2J\x1b[3J")
+        self.overlay_row, self.height = None, height
+        self.log_row = max(1, height - len(overlay) - len(log) + 1)
+        self.update(log, overlay, cursor, height)
+        self.output.write("\x1b[?2026l")
+        self.output.flush()
+
     def update(self, log, overlay, cursor, height):
         change = height - self.height
         self.log_row = height if self.log_row is None else min(height, max(1, self.log_row + change))

@@ -17,7 +17,7 @@ from project_tools import project_files, run_shell
 from quotas import agy_quota, claude_quota, codex_quota
 from questions import parse_questions, text_questions
 from tool_view import claude_tool, codex_approval, codex_tool
-from terminal import Display, Line, editor_rows, visible, wrap, wrap_model
+from terminal import Display, Line, editor_rows, visible, wrap, wrap_model, wrap_words
 from teamstream import (
     COMPACT, NOTES_PER_TURN, sharing_enabled, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, screen_console, show,
 )
@@ -1397,7 +1397,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             await claude.work("確認して")
         rows = [visible(row) for row in display.drain(60)]
         positions = [next(i for i, row in enumerate(rows) if text in row) for text in
-                     ("● design 調査 a.py、b.py · 実行 npm test · 失敗 1件", "━━ design の回答", "できました。", "質問 #1 · design")]
+                     ("● design 調査 a.py、b.py · 実行 npm test · 失敗 1件", "できました。", "━━ ↑ design の回答", "質問 #1 · design")]
         self.assertEqual(positions, sorted(positions))
         self.assertEqual(claude.last_reply, "できました。\n[[question: 公開しますか？]]")
 
@@ -1599,7 +1599,7 @@ class StatusAndResume(unittest.TestCase):
     def test_markdown_bold_wraps_and_ignores_inline_code(self):
         rows = list(Line("**x86_64** `**文字**` と **推奨です**", markdown=True).rows(8))
         self.assertTrue(rows[0].startswith("\x1b[1mx86_64\x1b[22m"))
-        self.assertEqual("".join(visible(line) for line in rows), "x86_64 `**文字**` と 推奨です")
+        self.assertEqual("".join(visible(line) for line in rows), "x86_64 **文字** と 推奨です")
         self.assertEqual(sum(line.count("\x1b[1m") for line in rows), 3)
 
     def test_table_rows_render_as_labeled_blocks_in_live_and_history_views(self):
@@ -1621,7 +1621,7 @@ class StatusAndResume(unittest.TestCase):
             self.assertIn("開く", pretty)
             self.assertIn("  扱い  専用領域に反映", pretty)
             self.assertIn("  資料  API資料", pretty)
-            self.assertIn("`a|b`", pretty)
+            self.assertIn("a|b", pretty)
             self.assertNotIn("---", "\n".join(pretty))
             self.assertFalse(any("https://" in row for row in pretty))
             self.assertTrue(any(f"\x1b]8;;{url}\x1b\\API資料\x1b]8;;\x1b\\" in row for row in rows))
@@ -1639,7 +1639,7 @@ class StatusAndResume(unittest.TestCase):
     def test_table_like_text_inside_code_is_literal(self):
         display = Display(Mock())
         display.write("~~~\n| a | b |\n| --- | --- |\n| x | y |\n~~~", kind="message")
-        self.assertEqual(display.drain(50), ["~~~", "| a | b |", "| --- | --- |", "| x | y |", "~~~"])
+        self.assertEqual([visible(row) for row in display.drain(50)], ["~~~", "| a | b |", "| --- | --- |", "| x | y |", "~~~"])
 
     def test_editor_wraps_and_positions_the_cursor_in_a_multiline_draft(self):
         rows, row, col = editor_rows("最初\n次の行", 4, 12, "> ", 3)
@@ -1737,8 +1737,9 @@ class StatusAndResume(unittest.TestCase):
         display = Display(terminal)
         display.delta("claude", "1", "[claude] 返信", "設定を確認します。\n次に試験です。", 2, kind="message")
         display.paint([("", 0, None)], "", 0)
-        self.assertEqual(terminal.update.call_args.args[0], [])
-        self.assertTrue(any("claude が書いています" in row for row in terminal.update.call_args.args[1]))
+        log, overlay, *_ = terminal.update.call_args.args
+        self.assertEqual([visible(row) for row in log], ["▸ claude", "設定を確認します。"])
+        self.assertEqual(overlay[0], "次に試験です。")
         display.boundary("claude", "1")
         display.delta("claude", "2", "[claude] 返信", "## 結論\n直しました。\n[[memo: 共有済み]]", 2, kind="message")
         display.boundary("claude", "2")
@@ -1747,14 +1748,92 @@ class StatusAndResume(unittest.TestCase):
         display.settle("claude", "reply", "claude の回答  5秒")
         rows = display.drain(60)
         plain = [visible(row) for row in rows]
-        self.assertEqual(plain[:2], ["▸ claude  設定を確認します。", "次に試験です。"])
-        rows, plain = rows[1:], plain[1:]
-        self.assertEqual(plain[1], "")
-        self.assertTrue(plain[2].startswith("━━ claude の回答  5秒 ━"))
-        self.assertIn("\x1b[1;35m", rows[2])
-        self.assertEqual(plain[3:5], ["結論", "直しました。"])
-        self.assertEqual(set(plain[5]), {"─"})
-        self.assertFalse(any("memo" in row for row in plain))
+        self.assertEqual(plain[:4], ["次に試験です。", "", "▸ claude", "結論"])
+        self.assertTrue(plain[5].startswith("━━ ↑ claude の回答  5秒 ━"))
+        self.assertIn("\x1b[1;35m", rows[5])
+        self.assertEqual(plain[6:], [""])
+
+    def test_chat_keeps_every_line_as_it_is_written(self):
+        display = Display(Mock())
+        written = []
+        text = "\n".join(f"説明{i}" for i in range(40)) + "\n[[memo: 途中の\n共有]]\n\n終わり\n"
+        for char in text:
+            display.delta("claude", "1", "[claude] 返信", char, 2, kind="message")
+            written.append([visible(row) for row in display.drain(60)])
+        self.assertTrue(all(len(rows) <= 4 for rows in written))
+        rows = [row for part in written for row in part]
+        self.assertEqual(rows[:41], ["▸ claude", *(f"説明{i}" for i in range(40))])
+        self.assertEqual([row for row in rows[41:] if row], ["終わり"])
+        display.boundary("claude")
+        display.settle("claude")
+        self.assertEqual(display.drain(60), [])
+
+    def test_a_table_in_a_message_is_followed_by_one_empty_line(self):
+        display = Display(Mock())
+        display.delta("claude", "1", "[claude] 返信", "表\n\n| a | b |\n|---|---|\n| x | y |\n\n終わり\n", 2, kind="message")
+        self.assertEqual([visible(row) for row in display.drain(40)], ["▸ claude", "表", "", "x", "  y", "", "終わり"])
+
+    def test_lists_and_local_links_stay_readable_on_a_narrow_screen(self):
+        display = Display(Mock())
+        display.delta("agy", "1", "[agy] 返信",
+                      "1. **形式が未定義**\n   - 設計（[`run.md`](file:///root/work/docs/run.md#L25-L70)）を参照、確認。\n"
+                      "2. 次\n本文 [a.py](src/a.py:12) `[b](c.md)`\n# 結論", 3, kind="message")
+        display.boundary("agy")
+        rows = display.drain(25)
+        self.assertEqual([visible(row) for row in rows], [
+            "▸ agy", "1. 形式が未定義", "   - 設計（run.md:25-70）", "     を参照、確認。", "",
+            "2. 次", "", "本文 a.py:12 [b](c.md)", "", "結論"])
+
+    def test_rows_break_between_words_and_not_before_punctuation(self):
+        for text, width in (("設定を確認しました。次", 18), ("read the common-runtime file", 12), ("x" * 30, 8), ("", 5)):
+            rows = list(wrap_words(text, width))
+            self.assertEqual("".join(rows), text)
+            self.assertTrue(all(len(row) <= width for row in rows))
+            self.assertFalse(any(row.startswith(("。", " ")) for row in rows))
+        self.assertEqual(list(wrap_words("read the file", 10)), ["read the ", "file"])
+
+    def test_the_conversation_is_printed_again_after_the_width_changed(self):
+        terminal = Mock()
+        terminal.size.return_value = (20, 60)
+        display = Display(terminal)
+        status = [("", 0, None)]
+        with patch("terminal.time.monotonic", return_value=100.0) as clock:
+            display.write("長い文章です。" * 6, "claude", "alert")
+            display.paint(status, "", 0)
+            terminal.size.return_value = (12, 60)
+            clock.return_value = 110.0
+            display.paint(status, "", 0)
+            terminal.redraw.assert_not_called()
+            terminal.size.return_value = (12, 30)
+            display.paint(status, "", 0)
+            clock.return_value = 111.0
+            display.write("変更中の行", "claude", "alert")
+            display.paint(status, "", 0)
+            terminal.redraw.assert_not_called()
+            clock.return_value = 113.0
+            display.paint(status, "", 0)
+            rows = [visible(row) for row in terminal.redraw.call_args.args[0]]
+            self.assertEqual("".join(rows), "長い文章です。" * 6 + "変更中の行")
+            self.assertTrue(all(len(row) <= 15 for row in rows))
+            display.paint(status, "x", 1)
+            terminal.redraw.assert_called_once()
+
+    def test_other_output_goes_between_the_lines_of_a_message(self):
+        display = Display(Mock())
+        display.delta("claude", "1", "[claude] 返信", "一行目\n二行", 2, kind="message")
+        display.delta("codex", "1", "[codex] 返信", "別の返信\n続", 1, kind="message")
+        display.write("追加の依頼", kind="note", heading="[利用者]")
+        display.delta("claude", "1", "[claude] 返信", "目\n", 2, kind="message")
+        self.assertEqual([visible(row) for row in display.drain(40)],
+                         ["▸ claude", "一行目", "[利用者]", "追加の依頼", "", "▸ claude の続き", "二行目"])
+        display.boundary("claude")
+        self.assertEqual([visible(row) for row in display.drain(40)], ["", "▸ codex", "別の返信"])
+        display.delta("codex", "1", "[codex] 返信", "き", 1, kind="message")
+        display.boundary("codex")
+        display.settle("claude", "reply", "claude の回答")
+        display.settle("codex", "reply", "codex の回答")
+        rows = [visible(row).rstrip("━ ") for row in display.drain(40)]
+        self.assertEqual(rows, ["続き", "━━ ↑ claude の回答", "", "━━ ↑ codex の回答", ""])
 
     def test_text_written_for_the_user_is_never_shortened_in_chat(self):
         display = Display(Mock())
@@ -1767,8 +1846,8 @@ class StatusAndResume(unittest.TestCase):
         display.boundary("codex", "2")
         display.settle("codex")
         rows = display.drain(40)
-        self.assertEqual([visible(row) for row in rows], ["▸ codex  説明0", *(f"説明{i}" for i in range(1, 9))])
-        self.assertFalse(any("\x1b[2m" in row for row in rows))
+        self.assertEqual([visible(row) for row in rows], ["▸ codex", *(f"説明{i}" for i in range(9))])
+        self.assertFalse(any("\x1b[38;5;244m" in row for row in rows))
 
     def test_tool_calls_are_summarized_in_chat_only(self):
         cwd = Path("/work")
@@ -1780,7 +1859,9 @@ class StatusAndResume(unittest.TestCase):
                          "コマンド git status")
         display = Display(Mock())
         display.write("● claude " + edit, "claude", "tool")
-        self.assertEqual([visible(row) for row in display.drain(50)], ["● claude Edit a.py", "- y = 1", "+ y = 2"])
+        rows = display.drain(50)
+        self.assertEqual([visible(row) for row in rows], ["● claude Edit a.py", "- y = 1", "+ y = 2"])
+        self.assertTrue(all(row.startswith("\x1b[38;5;244m") for row in rows))
         display.set_view("all")
         display.drain(50)
         display.write("● claude Bash ls", "claude", "tool")

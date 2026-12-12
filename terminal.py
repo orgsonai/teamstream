@@ -20,12 +20,21 @@ LINK_TARGET = r"https?://[^\s()<>{}]+"
 INLINE = re.compile(r"\\[\\`*]|" + INLINE_CODE + r"|\]\(" + LINK_TARGET
                     + r"\)|(?P<strong>(?<!\*)\*\*(?!\*))")
 LINKS = re.compile(r"\\[\[`]|" + INLINE_CODE + r"|\[(?P<label>[^\]\n]+)\]\((?P<url>" + LINK_TARGET + r")\)")
+LOCAL_LINKS = re.compile(
+    INLINE_CODE + r"|\[(?P<label>[^\]\n]+)\]\((?!https?:)(?P<path>(?:file://|[\w.~-]*/)[^\s()<>{}#]*|[\w-][\w.-]*\.\w+(?::\d+)?)"
+    r"(?:#L(?P<first>\d+)(?:C\d+)?(?:-L?(?P<last>\d+)(?:C\d+)?)?|#[^\s()<>{}]*)?\)")
+LIST_ITEM = re.compile(r"(?P<indent> *)(?P<mark>[-*+]|\d{1,3}[.)]) +(?=\S)")
+QUOTE = re.compile(r" {0,3}(?:> ?)+")
+DIVIDER = re.compile(r" {0,3}([-*_])(?: *\1){2,} *")
+NO_LINE_START = frozenset("、。，．,.・:;：；!?！？)]}）］｝」』】〉》〕ー々ぁぃぅぇぉっゃゅょァィゥェォッャュョ…%％")
+NO_LINE_END = frozenset("([{（［｛「『【〈《〔")
 TABLE_TOKEN = re.compile(INLINE_CODE + r"|\\\||(?P<pipe>\|)")
 MEMO_START = r"\[\[memo(?: @(?P<target>[A-Za-z0-9][A-Za-z0-9_-]{0,23}))?:[ \t]*"
 MEMO_BODY = r"(?P<body>(?:(?!\[\[memo|\]\]|(?m:^ {0,3}(?:`{3,}|~{3,}))).)*?)"
 MEMO = re.compile(MEMO_START + MEMO_BODY + r"\]\]", re.DOTALL)
+MEMO_OPENING = "[[memo"
+MEMO_FENCE = re.compile(r"^ {0,3}(?:`{3,}|~{3,})", re.MULTILINE)
 MAX_REPLY = 200_000
-BLOCK_START = re.compile(r"[#>|~`*+-]|\d+[.)]\s")
 TABLE_RULE = re.compile(r":?-{3,}:?")
 
 
@@ -33,6 +42,18 @@ def visible(text):
     text = TERMINAL_ESCAPES.sub("", text)
     return "".join(char for char in text if char in "\t\n" or
                    (ord(char) >= 32 and not 127 <= ord(char) <= 159))
+
+
+def split_memos(text):
+    """Remove the finished memos from text that is still growing, and split off one that may be unfinished."""
+    text = MEMO.sub("", text)
+    start = text.rfind(MEMO_OPENING)
+    if start >= 0 and not MEMO_FENCE.search(text, start):
+        return text[:start], text[start:]
+    for size in range(len(MEMO_OPENING) - 1, 0, -1):
+        if text.endswith(MEMO_OPENING[:size]):
+            return text[:-size], text[-size:]
+    return text, ""
 
 
 def char_width(char):
@@ -58,6 +79,33 @@ def wrap(text, width):
             line.append(char)
             used += size
         yield "".join(line)
+
+
+def can_break(text, index):
+    before, after = text[index - 1], text[index]
+    if after == " " or after in NO_LINE_START or before in NO_LINE_END:
+        return False
+    return before in " /" or not (before.isascii() and after.isascii())
+
+
+def wrap_words(text, width):
+    """Wrap one paragraph between words, and by the Japanese rules for the start and the end of a line.
+
+    The rows joined together are the text again.
+    """
+    start = used = index = 0
+    while index < len(text):
+        size = char_width(text[index])
+        if index > start and used + size > width:
+            # Give up on a tidy break rather than leave half of a narrow screen empty.
+            stop = next((at for at in range(index, start + (index - start) // 2, -1) if can_break(text, at)), index)
+            yield text[start:stop]
+            start = index = stop
+            used = 0
+            continue
+        used += size
+        index += 1
+    yield text[start:]
 
 
 def wrap_model(text, width, color=0, model=None):
@@ -93,10 +141,26 @@ def strong_ranges(text):
             opening = token.end()
 
 
+def short_link(match):
+    """A link to a local file as its name and lines. Its full path is too long to read past."""
+    label = match["label"]
+    if label is None:
+        return match[0]
+    first, last = match["first"], match["last"]
+    if first is None and (line := re.search(r":(\d+)$", match["path"])):
+        first = line[1]
+    label = label.strip("`")
+    if first and not re.search(r"\d+$|L\d+", label.rpartition(":")[2] if ":" in label else ""):
+        label += f":{first}" + (f"-{last}" if last and last != first else "")
+    return f"`{label}`"
+
+
 def inline_styles(text, full_line):
+    text = LOCAL_LINKS.sub(short_link, text)
     bold = list(strong_ranges(text))
     links = [match for match in LINKS.finditer(text) if match["url"]]
-    if not bold and not links:
+    code = [match for match in INLINE.finditer(text) if match["ticks"]]
+    if not bold and not links and not code:
         return text, []
     hidden = bytearray(len(text))
     for start, end in bold:
@@ -106,6 +170,9 @@ def inline_styles(text, full_line):
         start, end = link.span("label")
         hidden[link.start():start] = b"\1" * (start - link.start())
         hidden[end:link.end()] = b"\1" * (link.end() - end)
+    for match in code:
+        ticks = len(match["ticks"])
+        hidden[match.start():match.start() + ticks] = hidden[match.end() - ticks:match.end()] = b"\1" * ticks
     positions = [0]
     plain = []
     for char, omit in zip(text, hidden):
@@ -113,18 +180,36 @@ def inline_styles(text, full_line):
             plain.append(char)
         positions.append(len(plain))
     spans = [] if full_line else [(positions[start], positions[end], "\x1b[1m", "\x1b[22m") for start, end in bold]
+    spans.extend((positions[match.start()], positions[match.end()], f"\x1b[{CODE}m", "\x1b[39m") for match in code)
     for link in links:
         start, end = link.span("label")
         spans.append((positions[start], positions[end], f"\x1b]8;;{link['url']}\x1b\\", "\x1b]8;;\x1b\\"))
     return "".join(plain), spans
 
 
+def hanging(text, columns):
+    """Split off what stands before a list item or a quote. Its later rows line up with the text, not with the edge."""
+    if item := LIST_ITEM.match(text):
+        mark = item["mark"] if item["mark"][0].isdigit() else "-"
+        first, rest = f"{item['indent']}{mark} ", text[item.end():]
+        later = " " * len(first)
+    elif quote := QUOTE.match(text):
+        first = later = "│ "
+        rest = text[quote.end():]
+    else:
+        rest = text.lstrip(" ")
+        first = later = " " * (len(text) - len(rest))
+    return (first, later, rest) if len(first) <= columns // 3 else ("", "", text)
+
+
 def markdown_rows(text, columns, full_line=False, indent=0):
-    prefix = " " * min(indent, max(0, columns - 2))
+    margin = " " * min(indent, max(0, columns - 2))
     for paragraph in visible(text).expandtabs(4).split("\n"):
+        first, later, paragraph = hanging(paragraph, columns - len(margin))
         plain, spans = inline_styles(paragraph, full_line)
         offset = 0
-        for row in wrap(plain, max(1, columns - len(prefix))):
+        for row in wrap_words(plain, max(1, columns - len(margin) - len(first))):
+            prefix = margin + (later if offset else first)
             events = {}
             for start, end, opening, closing in spans:
                 first, stop = max(0, start - offset), min(len(row), end - offset)
@@ -151,13 +236,22 @@ def response_line(text, fence):
             fence = delimiter
         elif delimiter.startswith(fence) and not suffix.strip():
             fence = ""
+        return Line(text, style=GRAY), fence
+    if not fence and DIVIDER.fullmatch(text):
+        return Line("", rule="─", style=GRAY), fence
     title = MARKDOWN_HEADING.match(text) if not fence else None
     if not fence and (question := QUESTION_MARKER.fullmatch(text)):
         return Line("質問 " + question[1], markdown=True), fence
     return Line(text[title.end():] if title else text, style="1" if title else "", markdown=not fence), fence
 
 
-TOOL_STYLES = {"+": "32", "-": "31"}
+# For what is there to look up, not to read. Many terminals show the "faint" style like normal text.
+GRAY = "38;5;244"
+CODE = "38;5;74"
+# Terminals cut off or rewrap the printed rows when the width changes, so the conversation is printed again.
+# z2term ignores a request to clear the scrollback for two seconds after a change.
+REDRAW_DELAY = 2.3
+REDRAW_ROWS = 4000
 DIFF_STYLES = {"+": "32", "-": "31", "@": "36"}
 TOAST_SECONDS = 6
 PAGE_REFRESH = 0.5
@@ -222,11 +316,36 @@ def table_cells(text):
     return [cell.replace(r"\|", "|") for cell in cells]
 
 
+# An empty line for readability. Left out where there already is one.
+GAP = Line("")
+
+
 class ResponseFormat:
     def __init__(self):
         self.fence = ""
         self.header = None
         self.candidate = None
+        self.previous = ""
+
+    def part(self, text):
+        if self.fence or FENCE.match(text):
+            return "code"
+        if not text.strip():
+            return ""
+        if MARKDOWN_HEADING.match(text):
+            return "heading"
+        if text.startswith("  "):
+            return "nested"
+        return "item" if LIST_ITEM.match(text) else "text"
+
+    def gap(self, part):
+        """Set apart what belongs together, also where the AI wrote it without empty lines."""
+        previous = self.previous
+        if previous and part and (part == "heading" or (previous == "code") != (part == "code")
+                                  or part == "item" and previous == "nested"
+                                  or part == "text" and previous in {"item", "nested"}):
+            return (GAP,)
+        return ()
 
     def table_row(self, cells):
         lines = [Line(cells[0] or self.header[0] or "項目", style="1", markdown=True)]
@@ -237,8 +356,11 @@ class ResponseFormat:
         return (*lines, Line(""))
 
     def feed(self, text):
+        part = self.part(text)
+        gap = self.gap(part)
+        self.previous = part
         row, self.fence = response_line(text, self.fence)
-        cells = table_cells(text) if not self.fence and not FENCE.match(text) else []
+        cells = table_cells(text) if part != "code" else []
         if self.candidate is not None:
             pending, header = self.candidate
             self.candidate = None
@@ -248,9 +370,11 @@ class ResponseFormat:
             yield pending
         if self.header is not None:
             if cells:
+                self.previous = ""
                 yield from self.table_row(cells)
                 return
             self.header = None
+        yield from gap
         if len(cells) > 1:
             if all(TABLE_RULE.fullmatch(cell) for cell in cells):
                 self.header = [""] * len(cells)
@@ -262,7 +386,8 @@ class ResponseFormat:
     def preview(self, text):
         if self.header is not None and (cells := table_cells(text)):
             return self.table_row(cells)[:-1]
-        return (response_line(text, self.fence)[0],)
+        held = (self.candidate[0],) if self.candidate is not None else ()
+        return (*held, *self.gap(self.part(text)), response_line(text, self.fence)[0])
 
     def finish(self):
         if self.candidate is not None:
@@ -325,8 +450,11 @@ class Entry:
         yield Line("")
         yield Line(self.heading, rule="━", style=f"1;{color}")
         yield from self.formatted(self.body())
-        yield Line("", rule="─", style="2")
+        yield Line("", rule="─", style=GRAY)
         yield Line("")
+
+    def byline(self):
+        return GAP, Line(f"▸ {visible(self.author or '')}", style=f"1;{ANSI_COLORS.get(self.color, 37)}")
 
     def body(self):
         return MEMO.sub("", self.text).strip("\n")
@@ -344,12 +472,9 @@ class Entry:
         Text an AI writes for the user stays complete. Only the notes between AIs are cut to a line.
         """
         if self.kind == "memo":
-            return [Line(f"{self.heading} {self.text}", style="2", indent=2, limit=1)]
+            return [Line(f"{self.heading} {self.text}", style=GRAY, indent=2, limit=1)]
         if self.kind == "interim":
-            body = self.body().strip()
-            if BLOCK_START.match(body):
-                return [Line(f"▸ {self.author}", style="1"), *self.formatted(body)]
-            return [*self.formatted(f"**▸ {visible(self.author or '')}**  {body}")]
+            return [*self.byline(), *self.formatted(self.body().strip())]
         if self.kind == "stage":
             return [Line(""), Line(self.heading, rule="─", style="1"), *self.formatted(self.body()), Line("")]
         return None
@@ -373,11 +498,63 @@ class Entry:
         elif self.kind == "tool":
             for paragraph in self.text.split("\n"):
                 content = paragraph.lstrip(" ")
-                yield Line(content, style=TOOL_STYLES.get(content[:1], "2"), indent=len(paragraph) - len(content), limit=1)
+                yield Line(content, style=GRAY, indent=len(paragraph) - len(content), limit=1)
+        elif self.kind == "thought":
+            yield Line(self.text[start:], style=GRAY)
         else:
             yield Line(self.text[start:], 0 if self.heading else self.color, self.model)
         if self.heading and self.kind not in {"activity", "thought"}:
             yield Line("")
+
+
+class Speech:
+    """A message on its way into the conversation, one finished line at a time."""
+
+    def __init__(self, entry):
+        self.entry = entry
+        self.name = visible(entry.author or "")
+        self.format = ResponseFormat()
+        self.rest = ""
+        self.blanks = 0
+        self.started = False
+        self.interrupted = False
+
+    def feed(self, text, final=False):
+        self.rest += text
+        text, memo = (MEMO.sub("", self.rest), "") if final else split_memos(self.rest)
+        *paragraphs, self.rest = text.split("\n")
+        self.rest += memo
+        if final:
+            paragraphs.append(self.rest)
+            self.rest = ""
+        for paragraph in paragraphs:
+            yield from self.paragraph(paragraph)
+        if final:
+            yield from self.format.finish()
+
+    def opening(self):
+        """What goes above the next line: whose text it is, or the empty lines before it."""
+        if not self.started:
+            return self.entry.byline()
+        above = [Line(f"▸ {self.name} の続き", style=GRAY)] if self.interrupted else []
+        return [*above, *[Line("")] * self.blanks]
+
+    def paragraph(self, text):
+        if not text.strip():
+            # Kept back, so that a message neither starts nor ends with empty lines. A table row brings its own.
+            self.blanks += self.started and self.format.header is None
+            yield from (line for line in self.format.feed("") if line.text)
+            return
+        yield from self.opening()
+        self.started, self.interrupted, self.blanks = True, False, 0
+        yield from self.format.feed(text)
+
+    def preview(self):
+        """The line being written, as it will look once it is finished."""
+        text, _ = split_memos(self.rest)
+        if not text.strip():
+            return [self.format.candidate[0]] if self.format.candidate is not None else []
+        return [*self.opening(), *self.format.preview(text)]
 
 
 class Display:
@@ -386,8 +563,12 @@ class Display:
         self.entries = deque(maxlen=800)
         self.streaming = {}
         self.held = {}
-        self.draft = None
+        self.speech = None
+        self.spaced = True
         self.pending = []
+        self.printed = deque(maxlen=REDRAW_ROWS)
+        self.width = None
+        self.width_changed = None
         self.live = None
         self.partial = ""
         self.response = None
@@ -432,24 +613,73 @@ class Display:
         return any(entry is other for other in (*self.streaming.values(), *self.held.values())
                    if other.kind == "message")
 
+    def insert(self, lines):
+        """Add lines to the conversation, between the lines of a message that is being written."""
+        self.append(lines)
+        if self.speech is not None:
+            self.speech.interrupted = self.speech.started
+
+    def append(self, lines):
+        self.finish_live()
+        for line in lines:
+            if line is GAP and self.spaced:
+                continue
+            self.pending.append(line)
+            self.spaced = not line.text and not line.rule
+
     def print_entry(self, entry, start=0):
         brief = entry.brief() if self.view == "chat" else None
-        self.pending.extend(entry.lines(start) if brief is None else brief)
+        self.insert(entry.lines(start) if brief is None else brief)
         entry.shown = len(entry.text)
 
+    def speak(self, text, final=False):
+        if lines := list(self.speech.feed(text, final)):
+            self.append(lines)
+
+    def finish_speech(self):
+        if self.speech is not None:
+            self.speak("", final=True)
+            self.speech.entry.shown = len(self.speech.entry.text)
+            self.speech = None
+
+    def print_message(self, entry):
+        """Print a finished message that had to wait while another one was being written."""
+        self.insert(Speech(entry).feed(entry.text, final=True))
+        entry.shown = len(entry.text)
+
+    def next_speech(self):
+        """Let the messages that waited for the last one follow it."""
+        for entry in self.held.values():
+            if entry.shown is None:
+                self.print_message(entry)
+        for entry in self.streaming.values():
+            if entry.kind == "message" and entry.shown is None:
+                self.speech = Speech(entry)
+                self.speak(entry.text)
+                return
+
     def settle(self, author, kind="interim", heading=None):
-        """Decide what the author's last finished message was: a step ("interim"), a "stage" or the "reply"."""
+        """Decide what the author's last finished message was: a step ("interim"), a "stage" or the "reply".
+
+        The conversation shows a message while it is written, before this is known. A line below it tells.
+        """
         entry = self.held.pop(author, None)
         if entry is None:
             return
-        if entry is self.draft:
-            self.draft = None
         entry.kind = kind
         if heading:
             entry.heading = visible(heading)
-        if entry.shown != len(entry.text) and self.shows(entry) and entry.body().strip():
-            self.finish_live()
-            self.print_entry(entry)
+        if not entry.body().strip() or not self.shows(entry):
+            return
+        if self.view != "chat":
+            if entry.shown != len(entry.text):
+                self.print_entry(entry)
+            return
+        if entry.shown is None:
+            self.print_message(entry)
+        if kind in {"reply", "stage"}:
+            rule, style = ("━", f"1;{ANSI_COLORS.get(entry.color, 37)}") if kind == "reply" else ("─", "1")
+            self.insert([Line(f"↑ {entry.heading}", rule=rule, style=style), Line("")])
 
     def write(self, text, author=None, kind="system", color=0, model=None, *, heading=None):
         text = visible(text)
@@ -461,7 +691,6 @@ class Display:
         if kind != "help":
             self.entries.append(entry)
         if self.shows(entry):
-            self.finish_live()
             self.print_entry(entry)
 
     def delta(self, author, channel, label, text, color, model=None, kind="activity"):
@@ -475,8 +704,12 @@ class Display:
             self.entries.append(entry)
         text = visible(text)
         if kind == "message" and self.view == "chat":
-            self.draft = entry
-        if self.shows(entry):
+            if self.speech is None:
+                self.speech = Speech(entry)
+                self.speak(entry.text)
+            if self.speech.entry is entry:
+                self.speak(text)
+        elif self.shows(entry):
             if self.live is not entry:
                 self.finish_live()
                 self.live = entry
@@ -497,7 +730,9 @@ class Display:
                 entry.shown = max(0, entry.shown - dropped + 1)
 
     def live_lines(self, text):
-        return self.response.feed(text) if self.response is not None else (Line(text),)
+        if self.response is not None:
+            return self.response.feed(text)
+        return (Line(text, style=GRAY if self.live.kind == "thought" else ""),)
 
     def finish_live(self):
         if self.live is None:
@@ -517,19 +752,22 @@ class Display:
             entry = self.streaming.pop(key, None)
             if entry is self.live:
                 self.finish_live()
+            if self.speech is not None and entry is self.speech.entry:
+                self.finish_speech()
             if entry is not None and entry.kind == "message":
-                if entry is self.draft and not entry.body().strip():
-                    self.draft = self.held.get(author)
                 if not entry.body().strip():
                     # Only notes for the team: the message before it can still be the reply.
                     entry.kind, entry.shown = "interim", len(entry.text)
                     continue
                 self.settle(author)
                 self.held[author] = entry
+        if self.speech is None and self.view == "chat":
+            self.next_speech()
 
     def set_view(self, view):
         if view == self.view:
             return
+        self.finish_speech()
         self.finish_live()
         self.view = view
         if not self.interactive:
@@ -628,15 +866,36 @@ class Display:
 
     def drain(self, columns):
         rows = [row for line in self.pending for row in line.rows(columns)]
+        self.printed.extend(self.pending)
         self.pending.clear()
         return rows
 
+    def redraw_due(self, width):
+        """Whether the conversation has to be printed again, because the rows on the screen have another width."""
+        now = time.monotonic()
+        if self.width is None:
+            self.width = width
+        elif width != self.width:
+            self.width, self.width_changed = width, now
+        return self.width_changed is not None and now - self.width_changed >= REDRAW_DELAY
+
+    def reprint(self, columns):
+        self.width_changed = None
+        self.printed.extend(self.pending)
+        self.pending.clear()
+        rows = deque()
+        for line in reversed(self.printed):
+            rows.extendleft(reversed(list(line.rows(columns))))
+            if len(rows) >= REDRAW_ROWS:
+                break
+        return list(rows)
+
     def reset_session(self):
+        self.finish_speech()
         self.finish_live()
         self.entries.clear()
         self.streaming.clear()
         self.held.clear()
-        self.draft = None
         self.view = "chat"
         self.last_status = None
 
@@ -656,11 +915,12 @@ class Display:
             return
         if self.separate:
             self.leave_screen()
+        redraw = self.redraw_due(width)
         toast = self.current_toast()
         signature = (tuple(status), input_text, cursor, height, width, approvals, question, menu,
                      waiting, notice, target, menu_label, suggestions, hint, toast, self.partial,
-                     self.draft is not None and len(self.draft.text), self.live is not None)
-        if not self.pending and signature == self.last_status:
+                     self.speech is not None and self.speech.rest, self.live is not None)
+        if not self.pending and not redraw and signature == self.last_status:
             return
         self.last_status = signature
 
@@ -671,12 +931,12 @@ class Display:
             else:
                 prompt = "回答> " if question else f"{target}> "
         editor, row, column = editor_rows(input_text, cursor, columns, prompt, min(6, max(1, height // 3)))
-        suggested = [next(Line(text, style="1" if chosen else "2").rows(columns))
+        suggested = [next(Line(text, style="1" if chosen else GRAY).rows(columns))
                      for text, chosen in suggestions[:max(0, height - len(editor) - 4)]]
         if toast and not suggested and height - len(editor) > 6:
             suggested = list(Line(toast, style="1;33", limit=2).rows(columns))
         elif hint and not (menu or question or suggested) and height - len(editor) > 6:
-            suggested = list(Line(hint, style="2", limit=1).rows(columns))
+            suggested = list(Line(hint, style=GRAY, limit=1).rows(columns))
         available = max(0, height - len(editor) - len(suggested) - 1)
         header, *members = status
         panel = menu or question or waiting
@@ -700,7 +960,7 @@ class Display:
         footer = list(islice(Line(header[0], style="7", limit=1).rows(columns), limit))
         if members:
             for text, color, model in members:
-                line = Line(text, color, model) if model else Line(text, style=str(ANSI_COLORS.get(color, 2)), limit=1)
+                line = Line(text, color, model) if model else Line(text, style=str(ANSI_COLORS.get(color, GRAY)), limit=1)
                 rows = list(line.rows(columns))
                 if len(footer) > 1 and len(footer) + len(rows) > limit:
                     break
@@ -713,15 +973,20 @@ class Display:
             room = min(4, available - len(pinned) - len(footer) - len(panel_rows))
             if room:
                 preview = [row for line in lines for row in line.rows(columns)][-room:]
-        elif self.view == "chat" and self.draft is not None:
-            room = min(max(4, height // 3), available - len(pinned) - len(footer) - len(panel_rows))
-            recent = MEMO.sub("", self.draft.text[-3000:]).strip("\n").split("\n")[-room - 1:]
-            rows = [row for line in recent for row in Line(line, markdown=True).rows(columns)]
-            if room > 1 and any(line.strip() for line in recent):
-                preview = [*Line(f"{self.draft.author} が書いています…", style="2", limit=1).rows(columns),
-                           *rows[-(room - 1):]]
+        elif self.speech is not None:
+            # Tall enough for a paragraph on a phone, so that it moves up into the log without a jump.
+            room = min(max(4, height // 2), available - len(pinned) - len(footer) - len(panel_rows))
+            if room > 0:
+                lines = self.speech.preview()
+                if lines and self.spaced and lines[0] is GAP:
+                    lines = lines[1:]
+                preview = [row for line in lines for row in line.rows(columns)][-room:]
         overlay = [*preview, *pinned, *footer, *panel_rows, *suggested, *editor]
-        self.terminal.update(self.drain(columns), overlay, (len(overlay) - len(editor) + row, column), height)
+        position = len(overlay) - len(editor) + row, column
+        if redraw:
+            self.terminal.redraw(self.reprint(columns), overlay, position, height)
+        else:
+            self.terminal.update(self.drain(columns), overlay, position, height)
 
     def execute(self, callback, plain=False):
         if plain or not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("TERM", "") in {"dumb", ""}:
@@ -732,6 +997,7 @@ class Display:
                 return callback(display)
             finally:
                 display.close_page()
+                display.finish_speech()
                 display.finish_live()
                 height, width = terminal.size()
                 terminal.update(display.drain(width - 1), (), (0, 0), height)
