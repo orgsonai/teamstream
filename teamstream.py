@@ -66,6 +66,8 @@ HELP_ROUNDS = 2
 HELP_PER_ROUND = 4
 CONTINUE = "続けます"
 LONG_TURNS = 50
+UNLIMITED = float("inf")
+LONG_LIMIT = re.compile(r"(?:(?P<unlimited>無制限|unlimited)|(?P<turns>[1-9]\d{0,4})回)(?:\s+|$)")
 FINISH_GUIDE = ("利用者は作業をここで締めます。頼まれた締めの作業だけを、あなた一人ですぐに終えてください。\n"
                 "新しい実装・調査・レビューを始めず、他の担当に作業を依頼しないでください。途中の作業は仕上げずに、未完了として書いてください。\n"
                 "引き継ぎを頼まれた場合は、作業先の規約に決まりがあればその形で、なければ返信に、済んだこと・残り・次の一手を短く残してください。\n"
@@ -139,7 +141,8 @@ HELP = """Teamstream 共有メモ
   /now [@名前]                     ほかのAIの作業を待っている依頼を、待たずに始める
   /clear [@名前]                   会話の文脈を空にして、新しい会話を始める
   /order [@名前 ...]               AIの優先順を変える。/roles で決めていない担当は先頭のAIになる。省略すると今の順を表示する
-  /long [@名前] 指示               終わるまで続ける。区切りごとに自動で次に進み、必要ならほかのAIと並行して作業する（Esc で中断）
+  /long [@名前] [無制限 | 回数回] 指示  終わるまで続ける。区切りごとに自動で次に進み、必要ならほかのAIと並行して作業する（Esc で中断）
+                                   省略すると50回で一度止まる。例 /long 無制限 指示、/long 100回 指示
   /parallel @名前 --read-only 指示  並行で読み取り専用の調査を依頼する
   /parallel @名前 パス -- 指示     担当パスを指定し、重ならない分担を並行実行する
   /note 内容                       共有メモに書く
@@ -319,7 +322,8 @@ class QueuedRequest:
     instruction: str | DelegatedTurn
     teamwork: bool = False
     roles: "TeamRoles | None" = None
-    long: bool = False
+    # After how many turns a long request stops. 0 for an ordinary request.
+    long: float = 0
 
 
 @dataclass(frozen=True)
@@ -2308,7 +2312,7 @@ class Team:
         if delayed:
             show(f"依頼を保留 {'、'.join(delayed)}")
 
-    def start_teamwork(self, instruction, *, raw_input, owner=None, together=False, long=False):
+    def start_teamwork(self, instruction, *, raw_input, owner=None, together=False, long=0):
         """Let the team work on one request: freely together, or in the fixed steps of /team."""
         if not self.valid_instruction(instruction):
             return
@@ -2422,12 +2426,13 @@ class Team:
             return prompt
         return prompt + "\n\n利用者の追加の指示・判断\n" + "\n".join(self.teamwork_decisions)
 
-    async def work_stage(self, member, phase, prompt, *, requests=None, room=0, long=False, scope=None, side_by_side=False):
+    async def work_stage(self, member, phase, prompt, *, requests=None, room=0, long=False, label="",
+                         scope=None, side_by_side=False):
         worker = self.member_tasks.get(member.name)
         if self.members.get(member.name) is not member or member.agent.closed or worker is None or worker.done():
             return ""
         if not side_by_side:
-            self.teamwork_status = f"チーム作業 {phase} @{member.name}"
+            self.teamwork_status = f"チーム作業 {phase}{label} @{member.name}"
             show(self.teamwork_status)
             self.teamwork_stage = member, phase
         result = asyncio.get_running_loop().create_future()
@@ -2450,10 +2455,10 @@ class Team:
         while self.turn_lock.locked() or any(member.has_work() for member in self.members.values()):
             await asyncio.sleep(0.1)
 
-    async def cooperate(self, member, instruction, *, long=False):
+    async def cooperate(self, member, instruction, *, long=0):
         """One AI starts without any fixed roles. It decides whether others help, and finishes with their results.
 
-        A long request goes on, turn after turn, for as long as the AI reports that work is left.
+        A long request goes on, for up to that many turns, as long as the AI reports that work is left.
         """
         request = f"利用者の依頼\n{instruction}"
         self.teamwork_lead = member
@@ -2486,15 +2491,16 @@ class Team:
                 may_ask = helpers and (long or rounds < HELP_ROUNDS)
                 requests = []
                 outcome = await self.work_stage(member, TOGETHER, prompt, requests=requests,
-                                                room=HELP_PER_ROUND if may_ask else 0, long=long)
+                                                room=HELP_PER_ROUND if may_ask else 0, long=bool(long),
+                                                label=f"{turns}回目" if long else "")
                 if not outcome:
                     show("完了報告を受け取れなかったため、チーム作業を終了しました", kind="alert")
                     return
                 if not requests and not (long and wants_to_continue(outcome)):
                     show("チーム作業を完了しました")
                     return
-                if turns >= LONG_TURNS:
-                    show(f"{LONG_TURNS}回続けたので、ここで一度止めました。続けるには /long 続きをお願いします", kind="alert")
+                if long and turns >= long:
+                    show(f"{turns}回続けたので、ここで一度止めました。続けるには /long 続きをお願いします", kind="alert")
                     return
                 parts = [request] if long else []
                 if requests:
@@ -2733,6 +2739,23 @@ class Team:
         except (OSError, TimeoutError, ValueError) as error:
             show(f"差分を表示できませんでした: {error or 'Git から応答がありません'}")
 
+    def start_long(self, text, raw_input):
+        owner, limit = None, None
+        # The AI and the limit can be given in either order.
+        while text:
+            address, _, rest = text.partition(" ")
+            if owner is None and address.startswith("@") and address[1:] in self.members:
+                owner, text = self.members[address[1:]], rest.strip()
+            elif limit is None and (match := LONG_LIMIT.match(text)):
+                limit = UNLIMITED if match["unlimited"] else int(match["turns"])
+                text = text[match.end():].strip()
+            else:
+                break
+        if not text or owner is None and re.match(r"@" + NAME + r"(?:\s|$)", text) and not (self.cwd / text.split()[0][1:]).exists():
+            show("/long 依頼、/long @名前 依頼、/long 無制限 依頼、/long 100回 依頼 の形で指定してください")
+            return
+        self.start_teamwork(text, raw_input=raw_input, owner=owner, together=True, long=limit or LONG_TURNS)
+
     def submit_parallel(self, text, raw_input):
         name, remainder = (text.split(maxsplit=1) + ["", ""])[:2]
         member = self.members.get(name[1:]) if name.startswith("@") else None
@@ -2894,15 +2917,7 @@ class Team:
                 else:
                     self.start_teamwork(instruction, raw_input=line, owner=owner)
             case "/long":
-                owner = None
-                instruction = text
-                if text.startswith("@"):
-                    address, instruction = (text.split(maxsplit=1) + [""])[:2]
-                    owner = self.members.get(address[1:])
-                if not instruction or text.startswith("@") and owner is None:
-                    show("/long 依頼、または /long @名前 依頼 で、始めるAIを指定してください")
-                else:
-                    self.start_teamwork(instruction, raw_input=line, owner=owner, together=True, long=True)
+                self.start_long(text, line)
             case "/parallel":
                 self.submit_parallel(text, line)
             case "/interrupt":

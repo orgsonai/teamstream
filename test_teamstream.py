@@ -284,6 +284,32 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         rows = [visible(row) for row in display.drain(60)]
         self.assertEqual(sum("チームの結果" in row for row in rows), 1)
 
+    async def test_the_length_of_a_long_request_can_be_chosen(self):
+        calls = []
+
+        async def lead(_):
+            calls.append(1)
+            design.emit("final_text", (f"design{len(calls)}", "続けます" if len(calls) < 60 else "完了"))
+
+        design = self.connect("design", lead)
+        for command, expected in (("/long @design 直して", 50), ("/long 3回 @design 直して", 3),
+                                  ("/long @design 無制限 直して", 60)):
+            calls.clear()
+            self.team.command(command)
+            await asyncio.wait_for(self.team.teamwork_task, 10)
+            self.assertEqual(len(calls), expected)
+
+    def test_only_a_separate_word_sets_the_length(self):
+        with patch.object(self.team, "start_teamwork") as start:
+            for text, limit, instruction in (("無制限に開ける画面を作って", 50, "無制限に開ける画面を作って"), ("3 つ直して", 50, "3 つ直して"),
+                                             ("無制限 直して", float("inf"), "直して")):
+                self.team.command("/long " + text)
+                self.assertEqual((start.call_args.args[0], start.call_args.kwargs["long"]), (instruction, limit))
+            start.reset_mock()
+            for text in ("", "無制限", "@nobody 直して"):
+                self.team.command("/long " + text)
+            start.assert_not_called()
+
     def test_shared_out_paths_are_only_taken_from_real_paths(self):
         (self.path / "src").mkdir()
         for task, paths, read_only, work in (
