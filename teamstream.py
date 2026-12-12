@@ -67,7 +67,7 @@ HELP_PER_ROUND = 4
 CONTINUE = "続けます"
 LONG_TURNS = 50
 UNLIMITED = float("inf")
-LONG_LIMIT = re.compile(r"(?:(?P<unlimited>無制限|unlimited)|(?P<turns>[1-9]\d{0,4})回)(?:\s+|$)")
+LONG_LIMIT = re.compile(r"(?:(?P<unlimited>unlimited)|max=(?P<turns>[1-9]\d{0,4}))(?:\s+|$)")
 FINISH_GUIDE = ("利用者は作業をここで締めます。頼まれた締めの作業だけを、あなた一人ですぐに終えてください。\n"
                 "新しい実装・調査・レビューを始めず、他の担当に作業を依頼しないでください。途中の作業は仕上げずに、未完了として書いてください。\n"
                 "引き継ぎを頼まれた場合は、作業先の規約に決まりがあればその形で、なければ返信に、済んだこと・残り・次の一手を短く残してください。\n"
@@ -141,8 +141,8 @@ HELP = """Teamstream 共有メモ
   /now [@名前]                     ほかのAIの作業を待っている依頼を、待たずに始める
   /clear [@名前]                   会話の文脈を空にして、新しい会話を始める
   /order [@名前 ...]               AIの優先順を変える。/roles で決めていない担当は先頭のAIになる。省略すると今の順を表示する
-  /long [@名前] [無制限 | 回数回] 指示  終わるまで続ける。区切りごとに自動で次に進み、必要ならほかのAIと並行して作業する（Esc で中断）
-                                   省略すると50回で一度止まる。例 /long 無制限 指示、/long 100回 指示
+  /long [@名前] [unlimited | max=回数] 指示  終わるまで続ける。区切りごとに自動で次に進み、必要ならほかのAIと並行して作業する（Esc で中断）
+                                   省略すると50回で一度止まる。例 /long unlimited 指示、/long max=100 指示
   /parallel @名前 --read-only 指示  並行で読み取り専用の調査を依頼する
   /parallel @名前 パス -- 指示     担当パスを指定し、重ならない分担を並行実行する
   /note 内容                       共有メモに書く
@@ -2752,7 +2752,7 @@ class Team:
             else:
                 break
         if not text or owner is None and re.match(r"@" + NAME + r"(?:\s|$)", text) and not (self.cwd / text.split()[0][1:]).exists():
-            show("/long 依頼、/long @名前 依頼、/long 無制限 依頼、/long 100回 依頼 の形で指定してください")
+            show("/long 依頼、/long @名前 依頼、/long unlimited 依頼、/long max=100 依頼 の形で指定してください")
             return
         self.start_teamwork(text, raw_input=raw_input, owner=owner, together=True, long=limit or LONG_TURNS)
 
