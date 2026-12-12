@@ -85,7 +85,7 @@ SHORTCUT_HELP = """ショートカット一覧
   ← / →          入力中のカーソルを移動する
   ↑ / ↓          履歴・選択肢・再開候補を選ぶ。複数行の入力内では行を移動する
   Tab            候補の確定（/コマンド、@名前、@ファイル）。続けて押すと次の候補
-                 候補がなければ依頼先のAIを順に切り替える。回答欄では選択肢を移動する
+                 候補がなければ依頼先を各AI、全員の順に切り替える。回答欄では選択肢を移動する
   F4             AIの優先順（表示とチーム作業の担当の順）を一つずらす（/order）
   Space / 番号   回答欄でチェックを切り替える、または選択肢を選ぶ
   Enter          入力を送信、または選択を確定する
@@ -108,7 +108,7 @@ DISPLAY_SHORTCUTS = {
 HELP = """Teamstream 共有メモ
   そのまま入力                     入力欄の左に表示された相手に依頼する。作業中なら、その作業に追加で伝える
   @名前 指示 | @all 指示           指定したAI、または全員に依頼する
-  @名前                            そのまま入力したときの相手を切り替える
+  @名前 | @all                     そのまま入力したときの相手を、そのAIまたは全員に切り替える
   !コマンド                        作業先でコマンドを実行し、結果を次の依頼に添える
   /model [@名前] [モデルID]        モデルを切り替える。省略すると一覧から選ぶ
   /effort [@名前] [段階]           思考量を切り替える。省略すると一覧から選ぶ
@@ -863,6 +863,7 @@ class Team:
         self.teamwork_decisions = deque(maxlen=MAX_INBOX)
         self.teamwork_stage = None
         self.lead_name = None
+        self.broadcast = False
         self.quota_changed = asyncio.Event()
         for name, adapter, command in configuration:
             self.members[name] = self.make_member(name, adapter, command)
@@ -896,6 +897,16 @@ class Team:
         if chosen is not None and not chosen.agent.closed:
             return chosen
         return next((member for member in self.members.values() if not member.agent.closed), None)
+
+    def connected(self):
+        return [member for member in self.members.values() if not member.agent.closed]
+
+    def targets(self):
+        """Every AI that receives input without an address."""
+        available = self.connected()
+        if self.broadcast and len(available) > 1:
+            return available
+        return [self.lead] if self.lead is not None else []
 
     def run_task(self, work):
         """Run a command in the background and show why it failed."""
@@ -942,6 +953,8 @@ class Team:
         if not address.startswith("@"):
             if self.lead is None:
                 raise ValueError("参加中のAIがいません。/join で参加できます")
+            if len(self.targets()) > 1:
+                raise ValueError("依頼先が全員のときは、@名前 を付けて対象のAIを指定してください")
             return self.lead, text.strip()
         member = self.members.get(address[1:])
         if member is None:
@@ -1009,18 +1022,24 @@ class Team:
             show(f"{member.name} の思考量 {value}")
 
     def cycle_mode(self):
-        member = self.lead
-        if member is None or not member.ready:
+        try:
+            member, _ = self.addressed("")
+        except ValueError as error:
+            show(str(error))
+            return
+        if not member.ready:
             return
         current = MODES.index(member.permission_mode) if member.permission_mode in MODES else -1
         self.run_task(self.apply_setting(member, "/mode", MODES[(current + 1) % len(MODES)]))
 
     def cycle_target(self):
-        available = [member.name for member in self.members.values() if not member.agent.closed]
+        """Move to the next AI, and to all of them after the last one."""
+        available = self.connected()
         if not available:
             return
-        current = available.index(self.lead.name)
-        self.lead_name = available[(current + 1) % len(available)]
+        following = 0 if len(self.targets()) > 1 else available.index(self.lead) + 1
+        self.broadcast = following == len(available) > 1
+        self.lead_name = available[following % len(available)].name
 
     def reorder(self, text):
         """Set the order used by the status, the target rotation and the choice of a team's owner."""
@@ -1073,8 +1092,8 @@ class Team:
                 raise
             result = "\n".join(filter(None, (output, f"終了コード {code}" if code else "")))
             show(result or "（出力なし）")
-            if self.lead is not None:
-                self.lead.shell_results.append(f"$ {command}\n{result or '（出力なし）'}")
+            for member in self.targets():
+                member.shell_results.append(f"$ {command}\n{result or '（出力なし）'}")
 
         task = self.run_task(execute())
         self.shell_tasks.add(task)
@@ -1083,7 +1102,13 @@ class Team:
     def input_target(self):
         if self.teamwork_task is not None:
             return "チーム"
-        return self.lead.name if self.lead is not None else "依頼"
+        return self.target_label()
+
+    def target_label(self):
+        targets = self.targets()
+        if len(targets) > 1:
+            return "全員"
+        return targets[0].name if targets else "依頼"
 
     def start_member(self, member):
         task = asyncio.create_task(member.run())
@@ -1567,7 +1592,7 @@ class Team:
             return ()
         number, request = first
         others = f" ほか{len(self.questions) - 1}件" if len(self.questions) > 1 else ""
-        if request.member is self.lead or self.teamwork_task is not None:
+        if request.member in self.targets() or self.teamwork_task is not None:
             other_way = "そのまま入力で返信" if request.protocol_id is None else "そのまま入力すると答えずに次の指示"
         else:
             other_way = f"そのまま入力すると {self.input_target()} に依頼"
@@ -1639,7 +1664,7 @@ class Team:
             self.answer_approval(answer != "n", str(next(iter(self.approvals))), always=answer == "a")
             return
         if self.teamwork_task is None:
-            self.submit([self.lead] if self.lead else [], line, raw_input=line)
+            self.submit(self.targets(), line, raw_input=line)
             return
         if not self.valid_instruction(line):
             return
@@ -1950,9 +1975,13 @@ class Team:
                 self.clear_conversation(f"@{member.name}")
         elif rest:
             self.submit(targets, rest, raw_input=line)
+        elif targets == list(self.members.values()) and len(targets) > 1:
+            self.broadcast = True
+            show("そのまま入力した依頼は全員に送ります")
         elif len(targets) > 1:
-            show("相手は1人を指定してください。全員への依頼は @all 指示 です")
+            show("依頼先は1人か @all を指定してください")
         else:
+            self.broadcast = False
             self.lead_name = targets[0].name
             show(f"そのまま入力した依頼は {self.lead_name} に送ります")
 
@@ -2158,7 +2187,10 @@ class Team:
             case _ if command.startswith("@"):
                 self.address(line)
             case _ if self.lead is not None and self.lead.agent.is_command(line):
-                self.submit([self.lead], line, raw_input=line)
+                if len(self.targets()) > 1:
+                    show(f"依頼先が全員のときは @名前 {line} の形で送ってください")
+                else:
+                    self.submit([self.lead], line, raw_input=line)
             case _ if COMMAND.match(line):
                 show("不明なコマンドです。/help で確認できます")
             case _ if line:
@@ -2547,7 +2579,7 @@ async def screen_console(team, args):
                 elif not answering:
                     team.cycle_target()
                     if team.teamwork_task is not None:
-                        notice = f"チーム作業が終わった後の依頼先 {team.lead.name}" if team.lead else ""
+                        notice = f"チーム作業が終わった後の依頼先 {team.target_label()}"
             case _ if (isinstance(key, str) and (key.isprintable() or key == "\n") or key == Key.NEWLINE) \
                     and len(text) < MAX_INPUT_CHARS:
                 key = "\n" if key == Key.NEWLINE else key

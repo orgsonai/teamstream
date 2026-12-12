@@ -1168,9 +1168,21 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.command("/order @extra @editor")
         self.assertEqual(list(self.team.members), ["extra", "editor", "review", "design"])
         self.assertEqual(self.team.input_target(), "design")
-        for _ in range(2):
-            self.team.cycle_target()
-        self.assertEqual(self.team.input_target(), "editor")
+        self.team.cycle_target()
+        self.assertEqual(self.team.input_target(), "全員")
+        self.team.command("意見をください")
+        self.assertTrue(all(member.prompts.get_nowait() == "意見をください" for member in self.team.members.values()))
+        self.team.command("/clear")
+        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
+        self.team.cycle_target()
+        self.assertEqual(self.team.input_target(), "extra")
+        self.team.command("@all")
+        self.assertEqual(self.team.input_target(), "全員")
+        self.team.command("@review")
+        self.assertEqual(self.team.input_target(), "review")
+        self.team.members = {"review": self.team.members["review"]}
+        self.team.cycle_target()
+        self.assertEqual(self.team.input_target(), "review")
 
     async def test_screen_completes_a_picked_command_and_searches_old_input(self):
         terminal = Mock()
