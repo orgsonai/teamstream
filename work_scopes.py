@@ -37,6 +37,7 @@ class WorkScope:
 class WorkGate:
     def __init__(self):
         self.running = {}
+        self.paused = {}
         self.waiting = {}
         self.changed = asyncio.Event()
 
@@ -66,6 +67,17 @@ class WorkGate:
             del self.waiting[ticket]
             self.notify()
 
+    def pause(self, ticket):
+        """Let other work start while this turn waits for the user."""
+        if ticket in self.running:
+            self.paused[ticket] = self.running.pop(ticket)
+            self.notify()
+
+    def resume(self, ticket):
+        if ticket in self.paused:
+            self.running[ticket] = self.paused.pop(ticket)
+
     def release(self, ticket):
-        del self.running[ticket]
+        self.running.pop(ticket, None)
+        self.paused.pop(ticket, None)
         self.notify()

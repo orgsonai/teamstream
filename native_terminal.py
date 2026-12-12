@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from enum import Enum, auto
 import codecs
 import os
@@ -18,11 +19,22 @@ class Key(Enum):
     END = auto()
     DELETE = auto()
     SUBMIT = auto()
+    NEWLINE = auto()
+    WORD_LEFT = auto()
+    WORD_RIGHT = auto()
     F1 = auto()
     F2 = auto()
     F3 = auto()
     EOF = auto()
 
+
+@dataclass(frozen=True)
+class Paste:
+    text: str
+
+
+PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
+PASTE_TIMEOUT = 1
 
 KEYS = {
     "\x1b[D": Key.LEFT, "\x1bOD": Key.LEFT,
@@ -34,6 +46,9 @@ KEYS = {
     "\x1b[F": Key.END, "\x1bOF": Key.END, "\x1b[4~": Key.END, "\x1b[8~": Key.END,
     "\x1b[3~": Key.DELETE,
     "\x1b[13;5u": Key.SUBMIT, "\x1b[27;5;13~": Key.SUBMIT,
+    "\x1b\r": Key.NEWLINE, "\x1b[13;2u": Key.NEWLINE, "\x1b[27;2;13~": Key.NEWLINE, "\x1b[13;3u": Key.NEWLINE,
+    "\x1b[1;5D": Key.WORD_LEFT, "\x1b[1;3D": Key.WORD_LEFT, "\x1bb": Key.WORD_LEFT,
+    "\x1b[1;5C": Key.WORD_RIGHT, "\x1b[1;3C": Key.WORD_RIGHT, "\x1bf": Key.WORD_RIGHT,
     "\x1bOP": Key.F1, "\x1b[11~": Key.F1, "\x1b[[A": Key.F1,
     "\x1bOQ": Key.F2, "\x1b[12~": Key.F2, "\x1b[[B": Key.F2,
     "\x1bOR": Key.F3, "\x1b[13~": Key.F3, "\x1b[[C": Key.F3,
@@ -53,6 +68,7 @@ class NativeTerminal:
         self.decoder = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")(errors="replace")
         self.keys = ""
         self.escape_since = None
+        self.paste_since = None
         self.log_row = None
         self.overlay_row = None
         self.height = 0
@@ -64,10 +80,16 @@ class NativeTerminal:
         mode[0] &= ~(termios.ICRNL | termios.INLCR | termios.IGNCR)
         mode[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN)
         mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
+        # Ctrl+C reaches the input line instead of ending every running AI.
+        mode[6][termios.VINTR] = b"\0"
         termios.tcsetattr(self.input, termios.TCSANOW, mode)
+        self.output.write("\x1b[?2004h")
+        self.output.flush()
         return self
 
     def __exit__(self, exc_type, exc, traceback):
+        self.output.write("\x1b[?2004l")
+        self.output.flush()
         termios.tcsetattr(self.input, termios.TCSADRAIN, self.saved_mode)
 
     def size(self):
@@ -75,13 +97,18 @@ class NativeTerminal:
         return max(1, size.lines), max(5, size.columns)
 
     def read_key(self):
-        if (not self.keys or self.escape_since is not None) and select.select([self.input], [], [], 0)[0]:
-            data = os.read(self.input, 8192)
+        pasting = self.paste_since is not None
+        if (not self.keys or self.escape_since is not None or pasting) and select.select([self.input], [], [], 0)[0]:
+            data = os.read(self.input, 65_536)
             if not data:
                 return Key.EOF
             self.keys += self.decoder.decode(data)
+            if pasting:
+                self.paste_since = time.monotonic()
         if not self.keys:
             return None
+        if self.keys.startswith(PASTE_START):
+            return self.read_paste()
         if not self.keys.startswith("\x1b"):
             key, self.keys = self.keys[0], self.keys[1:]
             return key
@@ -112,6 +139,18 @@ class NativeTerminal:
             return key
         self.escape_since = None
         return None
+
+    def read_paste(self):
+        self.escape_since = None
+        body, closed, rest = self.keys[len(PASTE_START):].partition(PASTE_END)
+        now = time.monotonic()
+        if self.paste_since is None:
+            self.paste_since = now
+        if not closed and now - self.paste_since < PASTE_TIMEOUT:
+            return None
+        self.keys = rest
+        self.paste_since = None
+        return Paste(body.replace("\r\n", "\n").replace("\r", "\n"))
 
     def update(self, log, overlay, cursor, height):
         change = height - self.height

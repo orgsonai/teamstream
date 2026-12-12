@@ -4,14 +4,16 @@ from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import uuid
 
 from quotas import claude_quota, codex_quota
 from questions import parse_questions
+from tool_view import claude_approval, claude_tool, codex_approval, codex_tool, failure, result_text
 
 
-CLIENT = {"name": "teamstream", "title": "Teamstream", "version": "0.2.0"}
+CLIENT = {"name": "teamstream", "title": "Teamstream", "version": "0.3.0"}
 
 
 class ProtocolError(Exception):
@@ -24,6 +26,8 @@ class TurnInterrupted(Exception):
 
 class Agent:
     can_steer = False
+    can_interject = False
+    command_pattern = None
     provider = ""
     previous_session = None
     requested_model = None
@@ -51,8 +55,14 @@ class Agent:
     async def initialize(self):
         pass
 
+    def is_command(self, text):
+        return self.command_pattern is not None and self.command_pattern.match(text) is not None
+
     async def interrupt(self):
         raise ProtocolError("この接続は作業の中断に対応していません")
+
+    async def interject(self, text):
+        raise ProtocolError("この接続は作業中の追加指示に対応していません")
 
     async def compact(self):
         raise ProtocolError("この接続は会話の圧縮に対応していません")
@@ -187,6 +197,7 @@ class RpcAgent(Agent):
 
 class Codex(RpcAgent):
     can_steer = True
+    can_interject = True
     provider = "codex"
     thread = None
     turn = None
@@ -257,6 +268,12 @@ class Codex(RpcAgent):
             "threadId": self.thread, "expectedTurnId": self.turn, "input": self.input(text),
         }, timeout=5)
 
+    async def interject(self, text):
+        if self.turn_result is None or self.turn_result.done():
+            raise ProtocolError("Codex のターンは終了しています")
+        await asyncio.wait_for(self.turn_ready.wait(), 10)
+        await self.steer(text)
+
     def notification(self, method, params):
         if method == "account/rateLimits/updated":
             self.emit("quota", codex_quota(params))
@@ -308,9 +325,17 @@ class Codex(RpcAgent):
             self.emit("activity_boundary", item["id"])
             if kind in {"commandExecution", "mcpToolCall", "dynamicToolCall", "fileChange"}:
                 self.activity(kind, item.get("status") or "完了")
+            if kind == "webSearch":
+                self.emit("tool", codex_tool(item, self.cwd))
+            if item.get("exitCode"):
+                self.emit("tool", failure(item.get("aggregatedOutput") or "", f"終了コード {item['exitCode']}"))
+            elif kind == "fileChange" and item.get("status") == "failed":
+                self.emit("tool", failure("", "変更を適用できませんでした"))
         elif kind in {"commandExecution", "mcpToolCall", "dynamicToolCall", "fileChange", "webSearch"}:
             action = item.get("command") or item.get("tool") or item.get("query") or kind
             self.activity(kind, action)
+            if kind != "webSearch":
+                self.emit("tool", codex_tool(item, self.cwd))
 
     def server_request(self, message):
         request_id = message["id"]
@@ -324,12 +349,18 @@ class Codex(RpcAgent):
             def answer(answers):
                 self.respond(request_id, {"answers": {key: {"answers": value} for key, value in answers.items()}})
 
-            self.emit("question", (questions, answer, request_id))
+            self.emit("question", (questions, answer, request_id, lambda reason: answer(
+                {question.key: [reason] for question in questions},
+            )))
         elif method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
             tool = "コマンド" if method.startswith("item/commandExecution/") else "ファイル変更"
-            self.emit("approval", (str(params), lambda allow: self.respond(
+            decisions = params.get("availableDecisions")
+            always = None
+            if not decisions or "acceptForSession" in decisions:
+                always = lambda: self.respond(request_id, {"decision": "acceptForSession"})
+            self.emit("approval", (codex_approval(params), lambda allow: self.respond(
                 request_id, {"decision": "accept" if allow else "decline"},
-            ), request_id, tool))
+            ), request_id, tool, always))
         elif method == "item/permissions/requestApproval":
             self.respond(request_id, {"permissions": {}, "scope": "turn"})
             self.emit("diagnostic", "Codex からの追加権限要求を却下しました")
@@ -476,11 +507,15 @@ class Acp(RpcAgent):
             case "tool_call":
                 self.emit("boundary", None)
                 self.emit("thought_boundary", "acp-thought")
-                self.activity("ツール", update.get("title") or update.get("kind") or "実行")
+                title = update.get("title") or update.get("kind") or "実行"
+                self.activity("ツール", title)
+                self.emit("tool", f"ツール {title}")
             case "tool_call_update":
                 detail = [item["content"].get("text", "") for item in update.get("content") or []
                           if item.get("type") == "content" and item["content"].get("type") == "text"]
                 status = update.get("status", "")
+                if status == "failed":
+                    self.emit("tool", failure("\n".join(detail)))
                 if detail or status:
                     self.activity(update.get("title") or "ツール", "\n".join([status, *detail]).strip())
             case "plan":
@@ -511,11 +546,15 @@ class Acp(RpcAgent):
             self.permission_requests.discard(request_id)
 
         self.permission_requests.add(request_id)
-        self.emit("approval", (str(params["toolCall"]), respond, request_id, "ツール操作"))
+        call = params["toolCall"]
+        details = [call.get("title") or "", *(json.dumps(call[key], ensure_ascii=False, indent=2)
+                                               for key in ("rawInput", "content") if call.get(key))]
+        self.emit("approval", ("\n".join(filter(None, details)) or str(call), respond, request_id, "ツール操作"))
 
 
 class Agy(Acp):
     can_steer = True
+    can_interject = True
     provider = "agy"
 
     def model_info(self, value):
@@ -535,9 +574,16 @@ class Agy(Acp):
         if result.get("stopReason") == "refusal":
             raise ProtocolError(f"agy: {result['stopReason']}")
 
+    async def interject(self, text):
+        if not self.active_prompts:
+            raise ProtocolError("agy のターンは終了しています")
+        await self.steer(text)
+
 
 class Claude(Agent):
     provider = "claude"
+    can_interject = True
+    command_pattern = re.compile(r"/[A-Za-z0-9_:-]+(?:\s|$)")
     streamed = False
     model = None
 
@@ -547,6 +593,12 @@ class Claude(Agent):
         self.interrupted_turn = None
         self.compacted = False
         self.last_result = ""
+        self.replied = False
+        self.prompt_id = None
+        self.received = asyncio.Event()
+        self.background = False
+        self.queued = set()
+        self.dismissed = set()
 
     def active_model(self, model):
         if isinstance(model, str) and model and model != "<synthetic>":
@@ -571,12 +623,12 @@ class Claude(Agent):
         result = await self.control("initialize", timeout=20)
         self.emit("permission_mode", result.get("current_permission_mode"))
 
-    async def control(self, subtype, *, timeout, stop_turn=None):
+    async def control(self, subtype, *, timeout, stop_turn=None, **fields):
         future = asyncio.get_running_loop().create_future()
         request_id = str(uuid.uuid4())
         self.controls[request_id] = future, stop_turn
         try:
-            self.write({"type": "control_request", "request_id": request_id, "request": {"subtype": subtype}})
+            self.write({"type": "control_request", "request_id": request_id, "request": {"subtype": subtype, **fields}})
             return await asyncio.wait_for(future, timeout)
         finally:
             self.controls.pop(request_id, None)
@@ -592,19 +644,47 @@ class Claude(Agent):
         self.streamed = False
         self.compacted = False
         self.last_result = ""
+        self.replied = False
+        self.received.clear()
+        self.queued.clear()
         try:
-            self.write({
-                "type": "user", "message": {"role": "user", "content": text},
-                "parent_tool_use_id": None, "session_id": "", "client_composed": True,
-            })
+            self.prompt_id = self.send_user(text, command=self.is_command(text))
             await self.turn_result
         finally:
             self.turn_result = None
             self.interrupted_turn = None
+            self.prompt_id = None
+            self.queued.clear()
+            self.received.set()
+
+    def send_user(self, text, *, command=False):
+        message_id = str(uuid.uuid4())
+        # The CLI reads client_composed text literally, so a slash command has to go without the flag.
+        self.write({
+            "type": "user", "uuid": message_id, "message": {"role": "user", "content": text},
+            "parent_tool_use_id": None, "session_id": "", **({} if command else {"client_composed": True}),
+        })
+        return message_id
+
+    async def interject(self, text):
+        # The CLI reads a message sent during a turn at its next step, or starts another turn with it.
+        # Its replayed uuid tells the two apart, so wait until this turn has shown that it replays them.
+        turn = self.turn_result
+        if turn is not None and not turn.done():
+            await asyncio.wait_for(self.received.wait(), 10)
+        if turn is None or turn.done() or self.turn_result is not turn or turn is self.interrupted_turn:
+            raise ProtocolError("Claude のターンは終了しています")
+        self.queued.add(self.send_user(text))
 
     async def interrupt(self):
         pending = self.turn_result
         if pending is None or pending.done():
+            return False
+        for message_id in tuple(self.queued):
+            with suppress(ProtocolError):
+                await self.control("cancel_async_message", timeout=12, message_uuid=message_id)
+            self.queued.discard(message_id)
+        if pending.done():
             return False
         await self.control("interrupt", timeout=12, stop_turn=pending)
         return True
@@ -618,6 +698,7 @@ class Claude(Agent):
         match message.get("type"):
             case "system":
                 if message.get("subtype") == "init":
+                    self.background = self.background or self.turn_result is None
                     self.active_model(message.get("model"))
                     self.emit("permission_mode", message.get("permissionMode"))
                     self.emit("session", message.get("session_id"))
@@ -638,7 +719,7 @@ class Claude(Agent):
                         event.get("content_block", {}).get("type") == "thinking"):
                     self.emit("thought", "応答を検討中")
                 if event["type"] == "content_block_delta" and delta.get("type") == "text_delta":
-                    self.streamed = True
+                    self.streamed = self.replied = True
                     self.emit("text", (event["index"], delta["text"]))
                 if event["type"] == "content_block_stop":
                     self.emit("boundary", event["index"])
@@ -651,16 +732,33 @@ class Claude(Agent):
                 for index, block in enumerate(content.get("content", [])):
                     if block["type"] == "tool_use":
                         self.activity(block.get("name", "ツール"), block.get("input") or {})
+                        if not message.get("parent_tool_use_id"):
+                            summary = claude_tool(block.get("name", "ツール"), block.get("input") or {}, self.cwd)
+                            if summary:
+                                self.emit("tool", summary)
                     if block["type"] == "text" and not message.get("parent_tool_use_id"):
                         if not self.streamed or model == "<synthetic>":
+                            self.replied = True
                             self.emit("final_text", (index, block["text"]))
+            case "user" if message.get("isReplay"):
+                if message.get("uuid") == self.prompt_id:
+                    self.received.set()
+                self.queued.discard(message.get("uuid"))
             case "user":
                 body = message.get("message", {}).get("content")
                 if isinstance(body, list):
                     for block in body:
                         if block.get("type") == "tool_result":
                             self.activity("ツール結果", block.get("content") or "")
+                            dismissed = block.get("tool_use_id") in self.dismissed
+                            self.dismissed.discard(block.get("tool_use_id"))
+                            if block.get("is_error") and not dismissed and not message.get("parent_tool_use_id"):
+                                self.emit("tool", failure(result_text(block.get("content"))))
             case "result":
+                # A turn the CLI began by itself can end after the next prompt was written.
+                unrelated, self.background = self.background and not self.received.is_set(), False
+                if unrelated:
+                    return
                 self.last_result = message.get("result") or ""
                 if self.turn_result is not None and self.turn_result is self.interrupted_turn:
                     self.finish(TurnInterrupted())
@@ -674,9 +772,16 @@ class Claude(Agent):
                     self.emit("context", (None, model_usage.get("contextWindow")))
                 errors = message.get("errors") or []
                 failed = message.get("is_error") or message.get("subtype") != "success"
-                self.finish((", ".join(map(str, errors)) or message.get("result")
-                             or message.get("subtype") or "Claude CLI エラー")
-                            if failed else None)
+                error = ((", ".join(map(str, errors)) or message.get("result")
+                          or message.get("subtype") or "Claude CLI エラー") if failed else None)
+                if not failed and not self.replied and self.last_result:
+                    self.emit("final_text", ("result", self.last_result))
+                if self.queued and self.turn_result is not None:
+                    # An added instruction that missed this turn runs as the next one by itself.
+                    if error:
+                        self.emit("diagnostic", error)
+                    return
+                self.finish(error)
             case "control_request":
                 self.control_request(message)
             case "control_response":
@@ -720,14 +825,12 @@ class Claude(Agent):
                     **inputs, "answers": {key: ", ".join(values) for key, values in answers.items()},
                 }})
 
-            self.emit("question", (questions, answer, request_id))
+            def dismiss(reason):
+                self.dismissed.add(request.get("tool_use_id"))
+                send("success", response={"behavior": "deny", "message": reason})
+
+            self.emit("question", (questions, answer, request_id, dismiss))
             return
-        description = json.dumps(inputs, ensure_ascii=False, indent=2)
-        if tool == "Bash" and isinstance(inputs.get("command"), str):
-            extra = {key: value for key, value in inputs.items() if key != "command"}
-            description = inputs["command"]
-            if extra:
-                description += "\n" + json.dumps(extra, ensure_ascii=False)
 
         def respond(allow):
             result = {"behavior": "deny", "message": "利用者が拒否しました"}
@@ -735,4 +838,12 @@ class Claude(Agent):
                 result = {"behavior": "allow", "updatedInput": inputs}
             send("success", response=result)
 
-        self.emit("approval", (description, respond, request_id, tool))
+        suggestions = [{**item, "destination": "session"}
+                       for item in request.get("permission_suggestions") or [] if isinstance(item, dict)]
+
+        def always():
+            send("success", response={"behavior": "allow", "updatedInput": inputs,
+                                      "updatedPermissions": suggestions})
+
+        self.emit("approval", (claude_approval(tool, inputs, self.cwd), respond, request_id, tool,
+                               always if suggestions else None))

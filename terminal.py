@@ -150,6 +150,7 @@ def response_line(text, fence):
     return Line(text[title.end():] if title else text, style="1" if title else "", markdown=not fence), fence
 
 
+TOOL_STYLES = {"+": "32", "-": "31"}
 ANSI_COLORS = {1: 36, 2: 35, 3: 32, 4: 34}
 
 
@@ -291,6 +292,9 @@ class Entry:
             yield from formatter.finish()
         elif self.kind in {"instruction", "answer"}:
             yield Line(self.text[start:], style="97;100", fill=True)
+        elif self.kind == "tool":
+            for paragraph in self.text.split("\n"):
+                yield Line(paragraph, style=TOOL_STYLES.get(paragraph.strip()[:1], "2"))
         else:
             yield Line(self.text[start:], 0 if self.heading else self.color, self.model)
         if self.heading and self.kind not in {"activity", "thought"}:
@@ -322,6 +326,8 @@ class Display:
     def shows(self, entry):
         if entry.kind == "help":
             return True
+        if entry.kind == "tool":
+            return self.view == "chat"
         if entry.kind == "thought":
             return self.thoughts and (self.view in VIEW_LABELS or self.view == entry.author)
         if self.view == "history":
@@ -442,11 +448,12 @@ class Display:
         self.footer_view = 0
         self.last_status = None
 
-    def paint(self, status, input_text, cursor, approvals=(), question=(), menu=(), *, waiting=(), notice=""):
+    def paint(self, status, input_text, cursor, approvals=(), question=(), menu=(), *, waiting=(), notice="",
+              target="依頼"):
         height, width = self.terminal.size()
         columns = width - 1
         signature = (tuple(status), input_text, cursor, self.footer_view, height, width, approvals, question, menu,
-                     waiting, notice, self.partial, self.live is not None)
+                     waiting, notice, target, self.partial, self.live is not None)
         if not self.pending and signature == self.last_status:
             return
         self.last_status = signature
@@ -456,7 +463,7 @@ class Display:
             if menu:
                 prompt = "再開> "
             else:
-                prompt = "回答> " if question else "依頼> "
+                prompt = "回答> " if question else f"{target}> "
         editor, row, column = editor_rows(input_text, cursor, columns, prompt, min(6, max(1, height // 3)))
         available = max(0, height - len(editor) - 1)
         header, *members = status

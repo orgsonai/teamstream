@@ -11,10 +11,11 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from agents import Acp, Agy, Claude, Codex, ProtocolError, TurnInterrupted
 from chat_history import ChatHistory, Message, PROMPT_PREAMBLE, TEAM_RULES_CONTEXT, recover_messages, user_text
-from console_input import InputRecall, MentionCompletion
-from native_terminal import Key
+from console_input import InputRecall, MentionCompletion, word_left, word_right
+from native_terminal import Key, NativeTerminal, Paste
 from quotas import agy_quota, claude_quota, codex_quota
 from questions import parse_questions, text_questions
+from tool_view import claude_tool, codex_approval, codex_tool
 from terminal import Display, Line, editor_rows, visible, wrap, wrap_model
 from teamstream import (
     COMPACT, NOTES_PER_TURN, Notebook, Team, claude_flags, model_overrides, participants, screen_console, show,
@@ -110,7 +111,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         editor = self.connect("editor", edit)
         design = self.connect("design", review)
-        self.team.command("設定の変更をお願いします")
+        self.team.command("/all 設定の変更をお願いします")
         task = self.team.teamwork_task
         await asyncio.wait_for(question_shown.wait(), 1)
         self.assertEqual(len(self.team.questions), 1)
@@ -190,7 +191,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         editor = self.connect("editor", edit)
         reviewer = self.connect("design", review)
-        self.team.command("最初の依頼")
+        self.team.command("/team 最初の依頼")
         await asyncio.wait_for(planned.wait(), 1)
         self.team.command("@design 作業中に送った別の依頼")
         self.assertEqual(len(self.team.deferred), 1)
@@ -264,7 +265,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.approval(design, "承認対象の操作", respond, "request-a", "Bash")
         self.team.approval(design, "重複", respond, "request-a", "Bash")
         self.assertEqual(self.team.approval_banner(), (
-            "承認待ち #1 design Bash", "/allow 1  /deny 1  /approvals",
+            "承認待ち #1 design Bash", "承認対象の操作", "y 許可 · n 拒否（入力して Enter）  /approvals 全文",
         ))
         with patch("teamstream.show") as display:
             self.team.command("/approvals")
@@ -331,7 +332,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.add_question(claude, questions, second, "claude-question")
         terminal = Mock()
         terminal.size.return_value = (16, 48)
-        keys = ["下書き", "\r", Key.SHIFT_LEFT, Key.SHIFT_LEFT, "2", "\r"]
+        keys = ["下書き", Key.SHIFT_LEFT, Key.SHIFT_LEFT, "2", "\r"]
         terminal.read_key.side_effect = [value for key in keys for value in (key, None)] + [Key.EOF]
         with patch("teamstream.OUTPUT", Display(terminal)), patch("teamstream.show", wraps=show):
             await screen_console(self.team, SimpleNamespace())
@@ -340,9 +341,8 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         second.assert_called_once_with({"lang": ["Rust"]})
         self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
         overlays = [tuple(map(visible, call.args[1])) for call in terminal.update.call_args_list]
-        self.assertTrue(any("チームへの依頼は /all" in "".join(panel) for panel in overlays))
         self.assertTrue(any("質問 #2 · design（1/1）" in panel and "回答> " in panel for panel in overlays))
-        self.assertEqual(overlays[-1][-1], "依頼> 下書き")
+        self.assertEqual(overlays[-1][-1], "editor> 下書き")
         transcript = [visible(row) for call in terminal.update.call_args_list for row in call.args[0]]
         self.assertTrue(any("[利用者 → design] 回答" in row for row in transcript))
 
@@ -388,7 +388,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         transcript = [visible(row) for call in terminal.update.call_args_list for row in call.args[0]]
         self.assertIn("ショートカット一覧", transcript)
         self.assertTrue(any("F3" in row and "/thoughts" in row for row in transcript))
-        self.assertEqual(terminal.update.call_args.args[1][-1], "依頼> 下書き")
+        self.assertEqual(terminal.update.call_args.args[1][-1], "editor> 下書き")
 
     async def test_sharing_and_thoughts_shortcuts_toggle_independently(self):
         terminal = Mock()
@@ -406,16 +406,181 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.team.enabled)
             self.assertFalse(display.thoughts)
 
-    async def test_new_instruction_reports_when_a_question_blocks_the_target(self):
+    def ask_claude(self, member):
+        member.agent.control_request({"request_id": "ask", "request": {
+            "subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+            "input": {"questions": [{"question": "対象範囲は？", "options": [{"label": "全部"}]}]},
+        }})
+
+    async def test_plain_input_overtakes_a_question_and_reaches_the_same_turn(self):
         claude = self.team.members["design"]
         claude.ready = claude.active = True
-        questions = parse_questions([{"id": "scope", "question": "対象範囲は？"}], "id")
-        self.team.add_question(claude, questions, Mock(), "claude-question")
-        with patch("teamstream.show") as display:
-            self.team.command("@design 確認してください")
-        self.assertEqual(display.call_args.args[0], "依頼を保留 design（回答待ち #1）")
-        self.assertIn("依頼保留 1件", claude.status("/"))
-        self.assertEqual(claude.prompts.get_nowait(), "確認してください")
+        claude.agent.write = Mock()
+        # Closing the question first would let the AI ask again before it reads the instruction.
+        claude.agent.interject = AsyncMock(side_effect=lambda _: claude.agent.write.assert_not_called())
+        self.team.command("@design")
+        self.ask_claude(claude)
+        self.team.command("質問はいいので、先にテストを直して")
+        await asyncio.gather(*claude.interjections)
+
+        response = claude.agent.write.call_args.args[0]["response"]["response"]
+        self.assertEqual(response["behavior"], "deny")
+        self.assertIn("新しい指示", response["message"])
+        claude.agent.interject.assert_awaited_once_with("質問はいいので、先にテストを直して")
+        self.assertFalse(self.team.questions)
+        self.assertTrue(claude.prompts.empty())
+
+    async def test_question_of_one_ai_does_not_block_work_of_another(self):
+        asked, answered, other_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def ask(_):
+            self.ask_claude(design)
+            asked.set()
+            await answered.wait()
+
+        async def work(_):
+            other_started.set()
+
+        design = self.connect("design", ask)
+        design.agent.write = Mock(side_effect=lambda _: answered.set())
+        self.connect("editor", work)
+        self.team.command("@design 調べてください")
+        await asyncio.wait_for(asked.wait(), 1)
+        self.team.command("別の作業をお願いします")
+        await asyncio.wait_for(other_started.wait(), 1)
+        self.assertIn(1, self.team.questions)
+        self.team.command("/skip")
+        await asyncio.wait_for(answered.wait(), 1)
+        self.assertFalse(self.team.questions)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertFalse(self.team.turn_lock.locked())
+
+    async def test_screen_sends_plain_input_while_a_question_is_open(self):
+        editor = self.team.members["editor"]
+        self.team.add_text_questions(editor, text_questions("[[question: 旧設定を残しますか？]]"))
+        terminal = Mock()
+        terminal.size.return_value = (16, 60)
+        terminal.read_key.side_effect = [Paste("一行目\n二行目"), "\r", None, Key.EOF]
+        with patch("teamstream.OUTPUT", Display(terminal)):
+            await screen_console(self.team, SimpleNamespace())
+        self.assertEqual(editor.prompts.get_nowait(), "一行目\n二行目")
+        self.assertFalse(self.team.questions)
+
+    async def test_instruction_that_misses_the_turn_runs_next(self):
+        editor = self.team.members["editor"]
+        editor.ready = editor.active = True
+        editor.agent.interject = AsyncMock(side_effect=ProtocolError("終了"))
+        self.team.command("テストも追加して")
+        await asyncio.gather(*editor.interjections)
+        self.assertEqual(editor.prompts.get_nowait(), "テストも追加して")
+        self.team.command("取り消す指示")
+        pending = tuple(editor.interjections)
+        self.team.stop_generation += 1
+        await asyncio.gather(*pending)
+        self.assertTrue(editor.prompts.empty())
+
+    async def test_claude_turn_stays_open_until_an_added_instruction_is_read(self):
+        agent = self.team.members["design"].agent
+        sent = []
+        agent.write = Mock(side_effect=sent.append)
+        turn = asyncio.create_task(agent.prompt("最初の依頼"))
+        await asyncio.sleep(0)
+        agent.receive({"type": "user", "isReplay": True, "uuid": sent[0]["uuid"], "message": {"content": "最初の依頼"}})
+        await agent.interject("追加の指示")
+        agent.receive({"type": "result", "subtype": "success", "result": "一つ目"})
+        await asyncio.sleep(0)
+        self.assertFalse(turn.done())
+        agent.receive({"type": "user", "isReplay": True, "uuid": sent[1]["uuid"], "message": {"content": "追加の指示"}})
+        agent.receive({"type": "result", "subtype": "success", "result": "二つ目"})
+        await asyncio.wait_for(turn, 1)
+        with self.assertRaises(ProtocolError):
+            await agent.interject("終了後の指示")
+
+    async def test_claude_ignores_the_end_of_a_turn_it_started_by_itself(self):
+        agent = self.team.members["design"].agent
+        sent = []
+        agent.write = Mock(side_effect=sent.append)
+        agent.receive({"type": "system", "subtype": "init"})
+        turn = asyncio.create_task(agent.prompt("次の依頼"))
+        await asyncio.sleep(0)
+        agent.receive({"type": "result", "subtype": "success", "result": "裏の作業が完了"})
+        await asyncio.sleep(0)
+        self.assertFalse(turn.done())
+        agent.receive({"type": "user", "isReplay": True, "uuid": sent[0]["uuid"], "message": {"content": "次の依頼"}})
+        agent.receive({"type": "result", "subtype": "success", "result": "完了"})
+        await asyncio.wait_for(turn, 1)
+
+    async def test_short_keys_answer_the_displayed_approval_and_session_scope_is_explicit(self):
+        claude = self.team.members["design"]
+        claude.agent.write = Mock()
+        request = {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "npm test"}}
+        rule = {"type": "addRules", "behavior": "allow", "destination": "localSettings", "rules": []}
+        claude.agent.control_request({"request_id": "1", "request": {**request, "permission_suggestions": [rule]}})
+        claude.agent.control_request({"request_id": "2", "request": request})
+        self.assertIn("npm test", self.team.approval_banner()[1])
+        self.team.command("a")
+        response = claude.agent.write.call_args.args[0]["response"]["response"]
+        self.assertEqual(response["updatedPermissions"], [{**rule, "destination": "session"}])
+        self.team.command("a")
+        self.assertEqual(claude.agent.write.call_count, 1)
+        self.team.command("n")
+        self.assertEqual(claude.agent.write.call_args.args[0]["response"]["response"]["behavior"], "deny")
+        self.assertFalse(self.team.approvals)
+
+    async def test_addresses_select_the_default_target_or_several_ais(self):
+        self.team.command("@design")
+        self.assertEqual(self.team.input_target(), "design")
+        self.team.command("確認して")
+        self.assertEqual(self.team.members["design"].prompts.get_nowait(), "確認して")
+        self.assertTrue(self.team.members["editor"].prompts.empty())
+        self.team.command("@all 全員で確認して")
+        self.assertTrue(all(member.prompts.get_nowait() == "全員で確認して" for member in self.team.members.values()))
+
+    async def test_input_during_teamwork_reaches_the_current_stage_and_later_stages(self):
+        self.team.enabled = False
+        self.team.members = {name: self.team.members[name] for name in ("editor", "design")}
+        planning, release = asyncio.Event(), asyncio.Event()
+
+        async def edit(prompt):
+            if not planning.is_set():
+                planning.set()
+                await release.wait()
+            editor.emit("final_text", ("reply", "結果"))
+
+        async def review(_):
+            design.emit("final_text", ("reply", "問題ありません"))
+
+        editor = self.connect("editor", edit)
+        design = self.connect("design", review)
+        editor.agent.interject = AsyncMock()
+        self.team.command("/all 変更してください")
+        task = self.team.teamwork_task
+        await asyncio.wait_for(planning.wait(), 1)
+        self.team.command("ログは残して")
+        await asyncio.gather(*editor.interjections)
+        editor.agent.interject.assert_awaited_once_with("ログは残して")
+        release.set()
+        await asyncio.wait_for(task, 1)
+        self.assertIn("ログは残して", design.agent.prompt.call_args.args[0])
+        self.assertFalse(self.team.deferred)
+
+    async def test_claude_commands_are_sent_without_added_context(self):
+        claude = self.team.members["design"]
+        claude.agent.prompt = AsyncMock()
+        await claude.work("/cost")
+        claude.agent.prompt.assert_awaited_once_with("/cost")
+        await claude.work("/home/data/a.txt を確認して")
+        self.assertIn("あなたの名前は design", claude.agent.prompt.call_args.args[0])
+
+    async def test_ctrl_c_clears_input_then_stops_and_needs_a_second_press_to_quit(self):
+        terminal = Mock()
+        terminal.size.return_value = (16, 60)
+        terminal.read_key.side_effect = ["書きかけ", "\x03", "\x03", None, "\x03"]
+        with patch("teamstream.OUTPUT", Display(terminal)), patch.object(self.team, "stop_all") as stop:
+            await screen_console(self.team, SimpleNamespace())
+        stop.assert_called_once()
+        self.assertTrue(all(member.prompts.empty() for member in self.team.members.values()))
 
     async def test_secret_answers_stay_out_of_answer_history(self):
         self.team.history = ChatHistory(self.path / "memo.md")
@@ -558,6 +723,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
                 }})
                 agent.receive({"type": "result", "subtype": "success"})
             elif message["message"]["content"].startswith("/compact "):
+                self.assertNotIn("client_composed", message)
                 agent.receive({"type": "system", "subtype": "compact_boundary"})
                 agent.receive({"type": "result", "subtype": "success"})
 
@@ -1037,6 +1203,50 @@ class StatusAndResume(unittest.TestCase):
                 self.assertEqual(display.drain(50), [])
                 display.toggle_thoughts()
                 self.assertIn("公開された要約", [visible(row) for row in display.drain(50)])
+
+
+    def test_tool_calls_are_summarized_in_chat_only(self):
+        cwd = Path("/work")
+        edit = claude_tool("Edit", {"file_path": "/work/a.py", "old_string": "x\ny = 1\nz", "new_string": "x\ny = 2\nz"}, cwd)
+        self.assertEqual(edit, "Edit a.py\n- y = 1\n+ y = 2")
+        self.assertEqual(claude_tool("Bash", {"command": "npm test"}, cwd), "Bash npm test")
+        self.assertIsNone(claude_tool("AskUserQuestion", {}, cwd))
+        self.assertEqual(codex_tool({"type": "commandExecution", "command": "/usr/bin/zsh -lc 'git status'"}, cwd),
+                         "コマンド git status")
+        display = Display(Mock())
+        display.write("● claude " + edit, "claude", "tool")
+        self.assertEqual([visible(row) for row in display.drain(50)], ["● claude Edit a.py", "- y = 1", "+ y = 2"])
+        display.set_view("all")
+        display.drain(50)
+        display.write("● claude Bash ls", "claude", "tool")
+        self.assertEqual(display.drain(50), [])
+
+    def test_unknown_approval_fields_are_visible(self):
+        text = codex_approval({"command": "curl x", "threadId": "t", "networkApprovalContext": {"host": "example.com"}})
+        self.assertIn("curl x", text)
+        self.assertIn("example.com", text)
+        self.assertNotIn("threadId", text)
+
+    def test_terminal_reads_a_split_paste_as_one_input(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.addCleanup(os.close, write)
+        with patch("native_terminal.sys.stdin") as stdin:
+            stdin.fileno.return_value, stdin.encoding = read, "utf-8"
+            terminal = NativeTerminal()
+        os.write(write, "\x1b[200~一行目\r二".encode())
+        self.assertIsNone(terminal.read_key())
+        os.write(write, "行目\x1b[201~\r".encode())
+        self.assertEqual(terminal.read_key(), Paste("一行目\n二行目"))
+        self.assertEqual(terminal.read_key(), "\r")
+        self.assertIsNone(terminal.read_key())
+        os.write(write, b"\x1b\r")
+        self.assertEqual(terminal.read_key(), Key.NEWLINE)
+
+    def test_word_movement(self):
+        self.assertEqual(word_left("foo bar  ", 9), 4)
+        self.assertEqual(word_right("foo bar", 3), 7)
+        self.assertEqual(word_left("", 0), 0)
 
 
 class LaunchSelection(unittest.TestCase):
