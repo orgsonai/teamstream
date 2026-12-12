@@ -19,7 +19,9 @@ INLINE = re.compile(r"\\[\\`*]|" + INLINE_CODE + r"|\]\(" + LINK_TARGET
                     + r"\)|(?P<strong>(?<!\*)\*\*(?!\*))")
 LINKS = re.compile(r"\\[\[`]|" + INLINE_CODE + r"|\[(?P<label>[^\]\n]+)\]\((?P<url>" + LINK_TARGET + r")\)")
 TABLE_TOKEN = re.compile(INLINE_CODE + r"|\\\||(?P<pipe>\|)")
-MEMO = re.compile(r"\[\[memo(?: @[A-Za-z0-9_-]+)?:[^\r\n]*?\]\]")
+MEMO_START = r"\[\[memo(?: @(?P<target>[A-Za-z0-9][A-Za-z0-9_-]{0,23}))?:[ \t]*"
+MEMO_BODY = r"(?P<body>(?:(?!\[\[memo|\]\]|(?m:^ {0,3}(?:`{3,}|~{3,}))).)*?)"
+MEMO = re.compile(MEMO_START + MEMO_BODY + r"\]\]", re.DOTALL)
 MAX_REPLY = 200_000
 STAGE_LINES = 4
 TABLE_RULE = re.compile(r":?-{3,}:?")
