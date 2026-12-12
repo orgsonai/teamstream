@@ -20,7 +20,7 @@ from questions import parse_questions, text_questions
 from tool_view import claude_tool, codex_approval, codex_tool
 from terminal import Display, Line, editor_rows, visible, wrap, wrap_model, wrap_words
 from teamstream import (
-    COMPACT, FinishTurn, NOTES_PER_TURN, sharing_enabled, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, requested_scope, screen_console, show,
+    COMPACT, FinishTurn, HELP, NOTES_PER_TURN, sharing_enabled, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, requested_scope, screen_console, show,
 )
 from workspace import Workspace
 
@@ -343,6 +343,14 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 3)
         self.assertEqual(calls, ["design", "design", "editor", "design"])
 
+    def test_commands_are_written_without_japanese(self):
+        usages = [line.strip().partition("  ")[0] for line in HELP.partition("\n\n")[0].splitlines()]
+        usages = [usage for usage in usages if usage.startswith("/")]
+        self.assertGreater(len(usages), 30)
+        for usage in usages:
+            with self.subTest(usage=usage):
+                self.assertNotRegex(usage, "[\u3040-\u30ff\u4e00-\u9fff]")
+
     def test_only_plain_requests_to_stop_or_wrap_up_are_recognized(self):
         for kind, texts in {
             "stop": ("一旦終了して", "だから一旦終了してって", "停止", "止めて。"),
@@ -480,7 +488,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         for name in self.team.members:
             self.connect(name, answer(name))
-        self.team.command("/roles 計画=design レビュー=@review 実装=editor")
+        self.team.command("/roles plan=design review=@review build=editor")
         self.team.audience = "team"
         self.assertIn("design が計画 → review がレビュー → editor が実装", self.team.team_roles().describe())
         self.assertIn("役割は決めずに editor から", self.team.target_hint())
@@ -505,7 +513,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         describe = lambda: self.team.team_roles().describe()
         default = "editor が計画 → review・design・extra がレビュー → editor が実装"
         self.assertEqual(describe(), default)
-        for text in ("計画=nobody", "計画=editor,review", "担当=editor", "計画=editor レビュー=editor"):
+        for text in ("plan=nobody", "plan=editor,review", "lead=editor", "plan=editor review=editor", "計画=design", "review=なし", "既定"):
             self.team.command(f"/roles {text}")
             self.assertEqual(describe(), default)
         with patch("teamstream.OUTPUT", Display(Mock())):
