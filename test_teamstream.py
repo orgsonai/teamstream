@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from agents import Acp, Agy, Claude, Codex, ProtocolError, TurnInterrupted
+from closing import closing_request
 from chat_history import ChatHistory, Message, PROMPT_PREAMBLE, TEAM_RULES_CONTEXT, recover_messages, user_text
 from console_input import Completion, InputRecall, Menu, word_left, word_right
 from native_terminal import Key, NativeTerminal, Paste
@@ -19,7 +20,7 @@ from questions import parse_questions, text_questions
 from tool_view import claude_tool, codex_approval, codex_tool
 from terminal import Display, Line, editor_rows, visible, wrap, wrap_model, wrap_words
 from teamstream import (
-    COMPACT, NOTES_PER_TURN, sharing_enabled, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, screen_console, show,
+    COMPACT, FinishTurn, NOTES_PER_TURN, sharing_enabled, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, screen_console, show,
 )
 from workspace import Workspace
 
@@ -121,6 +122,97 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         release.set()
         await asyncio.wait_for(invoked.wait(), 1)
         editor.agent.prompt.assert_awaited_once()
+
+    async def test_a_request_to_wrap_up_stops_the_team_and_goes_to_one_ai(self):
+        started, interrupted, finished = (asyncio.Event() for _ in range(3))
+        calls = []
+
+        async def plan(text):
+            calls.append(text)
+            if len(calls) == 1:
+                started.set()
+                await interrupted.wait()
+                raise TurnInterrupted()
+            editor.emit("final_text", ("done", "引き継ぎました\n[[memo @design: 続きをお願いします]]"))
+            finished.set()
+
+        async def interrupt():
+            interrupted.set()
+            return True
+
+        editor = self.connect("editor", plan)
+        others = [self.connect(name, None) for name in ("review", "design", "extra")]
+        editor.agent.interrupt = AsyncMock(side_effect=interrupt)
+        self.team.command("/team 機能を追加してください")
+        await asyncio.wait_for(started.wait(), 1)
+        self.team.command("引き継ぎをしてpushして")
+        await asyncio.wait_for(finished.wait(), 1)
+        await asyncio.sleep(0.2)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1].endswith("利用者の依頼\n引き継ぎをしてpushして"))
+        self.assertIsNone(self.team.teamwork_task)
+        for other in others:
+            other.agent.prompt.assert_not_awaited()
+
+    async def test_wrapping_up_never_starts_teamwork_when_idle(self):
+        self.team.audience = "team"
+        self.team.last_worker = "design"
+        for text, kind in (("一旦停止して引き継ぎをお願いします", FinishTurn), ("コミットしてpushして", str)):
+            with patch.object(self.team, "start_teamwork") as start:
+                self.team.command(text)
+            start.assert_not_called()
+            self.assertIsInstance(self.team.members["design"].prompts.popleft(), kind)
+            self.assertFalse(any(member.prompts for member in self.team.members.values()))
+        self.team.command("/finish コミットまで")
+        self.assertEqual(self.team.members["design"].prompts.popleft().instruction, "コミットまで")
+
+    async def test_a_request_to_stop_stops_without_asking_an_ai(self):
+        editor = self.team.members["editor"]
+        editor.active = True
+        editor.agent.interrupt = AsyncMock(return_value=True)
+        editor.enqueue_prompt("次の依頼")
+        self.team.command("だから一旦終了してって")
+        await editor.stop_task
+        editor.agent.interrupt.assert_awaited_once()
+        self.assertFalse(any(member.prompts for member in self.team.members.values()))
+
+    async def test_requests_without_a_plan_skip_the_reviews_and_memos_add_no_turns(self):
+        calls = []
+
+        def worker(name, reply):
+            async def prompt(text):
+                calls.append(name)
+                self.team.members[name].emit("final_text", (f"{name}{len(calls)}", reply))
+            return self.connect(name, prompt)
+
+        for name in ("review", "design", "extra"):
+            worker(name, "問題ありません\n[[memo @editor: 計画に反映してください]]")
+        replies = iter(("計画不要", "答えです", "計画です", "実装しました"))
+
+        async def edit(_):
+            calls.append("editor")
+            self.team.members["editor"].emit("final_text", (f"editor{len(calls)}", next(replies)))
+
+        self.connect("editor", edit)
+        for expected in (["editor"] * 2, ["editor", "review", "design", "extra", "editor"]):
+            calls.clear()
+            self.team.command("/team 状況を教えてください")
+            await asyncio.wait_for(self.team.teamwork_task, 3)
+            await asyncio.sleep(0.1)
+            self.assertEqual(calls, expected)
+            self.assertFalse(self.team.deferred)
+
+    def test_only_plain_requests_to_stop_or_wrap_up_are_recognized(self):
+        for kind, texts in {
+            "stop": ("一旦終了して", "だから一旦終了してって", "停止", "止めて。"),
+            "handoff": ("引き継ぎお願いします", "引継ぎをしてpushして", "一旦停止して引き継ぎをお願いします", "終了してコミットして"),
+            "ship": ("コミットしてpushして", "プッシュお願いします"),
+            None: ("終了処理を実装して", "終了したら教えて", "終了しないで", "終了までお願いします", "最後までやって",
+                   "引き継いで", "停止ボタンを追加して", "もう終わり？", "pushできた？", "お願いします", ""),
+        }.items():
+            for text in texts:
+                with self.subTest(text=text):
+                    self.assertEqual(closing_request(text), kind)
 
     async def test_user_priority_interrupts_the_target_and_leaves_pending_requests(self):
         started, interrupted, finished = (asyncio.Event() for _ in range(3))

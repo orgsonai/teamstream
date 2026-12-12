@@ -31,6 +31,7 @@ from native_terminal import Key, Paste
 from project_tools import project_files, run_shell
 from quotas import agy_groups, agy_quota
 from questions import Question, QuestionPicker, text_questions
+from closing import closing_request
 from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, Display, Entry, split_memos, visible, wrap
 from workspace import TEAM_RULES_NAME, Workspace, init_team_rules, read_team_rules
 from work_scopes import WorkGate, WorkScope
@@ -59,6 +60,11 @@ ROLE_LABELS = {"plan": "計画", "review": "レビュー", "build": "実装"}
 CHANGES = {"Edit", "MultiEdit", "Write", "NotebookEdit", "変更", "作業一覧"}
 BELL_AFTER = 10
 TEAM_FINAL = "実装・取りまとめ"
+NO_PLAN = "計画不要"
+FINISH_GUIDE = ("利用者は作業をここで締めます。頼まれた締めの作業だけを、あなた一人ですぐに終えてください。\n"
+                "新しい実装・調査・レビューを始めず、他の担当に作業を依頼しないでください。途中の作業は仕上げずに、未完了として書いてください。\n"
+                "引き継ぎを頼まれた場合は、作業先の規約に決まりがあればその形で、なければ返信に、済んだこと・残り・次の一手を短く残してください。\n"
+                "コミットと push は、頼まれた場合だけ行ってください。結果は数行で返してください。")
 HANDOFF_BYTES = 8_000
 MAX_INSTRUCTION_BYTES = 200_000
 MAX_INPUT_CHARS = 60_000
@@ -144,7 +150,8 @@ HELP = """Teamstream 共有メモ
   /history                         保存した指示・公開応答・共有メモを表示する
   /resume                          再開する会話を選ぶ
   /rename 会話名                   再開一覧に表示する名前を付ける
-  /stop all                        全AIの作業を中断し、保留の依頼を取り消す
+  /finish [指示]                   全AIの作業を止め、AI1人だけで引き継ぎなどの締めをする（「引き継ぎしてpushして」と入力しても同じ）
+  /stop all                        全AIの作業を中断し、保留の依頼を取り消す（「一旦終了して」と入力しても同じ）
   /stop [@名前]                    指定したAIの実行中の作業を中断する
   /compact [@名前]                 会話を圧縮する
   /diff [パス]                     作業先のGit差分と未追跡ファイルを表示する
@@ -285,6 +292,11 @@ class ParallelTurn:
 @dataclass(frozen=True)
 class PriorityTurn:
     instruction: str
+
+
+@dataclass(frozen=True)
+class FinishTurn(PriorityTurn):
+    """The last step before the user leaves. One AI does it, and nothing follows from it."""
 
 
 @dataclass
@@ -473,6 +485,8 @@ class Member:
                 elif isinstance(prompt, DelegatedTurn):
                     self.say(f"AI依頼を開始 · @{prompt.note.author} から", "system")
                     await self.work(prompt.instruction(self.team.cwd), scope=prompt.scope, delegated=True)
+                elif isinstance(prompt, FinishTurn):
+                    await self.work(f"{FINISH_GUIDE}\n\n利用者の依頼\n{prompt.instruction}", delegated=True)
                 elif isinstance(prompt, PriorityTurn):
                     self.say("利用者の割り込み依頼を開始", "notice")
                     await self.work(prompt.instruction)
@@ -510,6 +524,7 @@ class Member:
                 team_turn.finish(False)
             return
         self.turn += 1
+        self.team.last_worker = self.name
         self.used = 0
         self.work_scope = team_turn.scope if team_turn else scope or WorkScope()
         self.delegated = delegated
@@ -1022,7 +1037,9 @@ class Member:
             target, body = marker["target"], marker["body"]
             line_start = pending.rfind("\n", 0, marker.start()) + 1
             standalone = not pending[line_start:marker.start()].strip()
-            kind = "AI依頼" if target and standalone and not self.delegated else "AIメモ"
+            # The team's own steps pass the work on. A request in one of them would add another turn afterwards.
+            passive = self.delegated or self.team_turn is not None
+            kind = "AI依頼" if target and standalone and not passive else "AIメモ"
             if self.team.publish(self.name, kind, target, body):
                 self.posted = True
             parts.append(pending[start:marker.start()])
@@ -1090,6 +1107,7 @@ class Team:
         self.teamwork_task = None
         self.teamwork_status = ""
         self.teamwork_decisions = deque(maxlen=MAX_INBOX)
+        self.last_worker = None
         self.teamwork_stage = None
         self.lead_name = None
         saved_roles = workspace.data.get("roles") if workspace else None
@@ -1464,7 +1482,7 @@ class Team:
     def target_hint(self):
         """One line that says what plain input will do when it goes to more than one AI."""
         if self.teamwork_task is not None:
-            return "入力は、進行中のチーム作業への追加の指示になります"
+            return "入力はチーム作業への追加の指示になります · 締めるには「引き継ぎして」か /finish · Esc で中断"
         names = [member.name for member in self.targets()]
         if len(names) < 2:
             return ""
@@ -2088,6 +2106,20 @@ class Team:
             answer = line.lower()
             self.answer_approval(answer != "n", str(next(iter(self.approvals))), always=answer == "a")
             return
+        match closing_request(line):
+            case "stop":
+                self.keep_input(line)
+                if not self.stop_all():
+                    show("実行中の作業はありません。アプリを閉じるには /quit")
+                return
+            case "handoff":
+                self.finish(line, raw_input=line)
+                return
+            case "ship" if self.teamwork_task is None and self.audience != "one":
+                # Nothing to plan or compare, and several AIs must not commit the same files.
+                if (member := self.finisher()) is not None:
+                    self.submit([member], line, raw_input=line)
+                    return
         if self.teamwork_task is None and self.audience == "team" and len(self.targets()) > 1:
             self.start_teamwork(line, raw_input=line)
             return
@@ -2114,6 +2146,29 @@ class Team:
             show(f"チーム作業中の {member.name} に伝えました")
         else:
             show("チーム作業の次の段階に伝えます")
+
+    def finisher(self):
+        """The one AI that knows best where the work stands."""
+        if self.teamwork_stage is not None and not self.teamwork_stage[0].agent.closed:
+            return self.teamwork_stage[0]
+        if self.teamwork_task is None and self.audience == "one" and self.lead is not None:
+            return self.lead
+        available = {member.name: member for member in self.connected()}
+        return available.get(self.last_worker) or self.lead
+
+    def finish(self, instruction, member=None, *, raw_input):
+        """Stop everything, then let one AI wrap up."""
+        if not self.valid_instruction(instruction):
+            return
+        member = member or self.finisher()
+        if member is None or member.agent.closed:
+            self.stop_all()
+            show("依頼先の AI に接続していません。/join で参加できます")
+            return
+        self.stop_all()
+        member.enqueue_prompt(FinishTurn(instruction))
+        self.record_instruction([member.name], instruction, kind="priority", raw_input=raw_input)
+        show(f"ほかの作業を止めて、{member.name} だけで締めます")
 
     @staticmethod
     def valid_instruction(instruction):
@@ -2297,6 +2352,8 @@ class Team:
         if stopped or queued or teamwork is not None:
             names = f" · {'、'.join(stopped)}" if stopped else ""
             show(f"全体の中断を依頼しました{names} · 保留の取り消し {queued}件")
+            return True
+        return any(member.active for member in self.members.values())
 
     def with_teamwork_decisions(self, prompt):
         if not self.teamwork_decisions:
@@ -2338,9 +2395,18 @@ class Team:
                                          + ("実装担当として、目的・変更範囲・確認方法をレビュー役向けに整理してください。" if same else
                                             f"計画担当として、目的・変更範囲・手順・確認方法を整理してください。実装は @{builder.name} が行います。"
                                             "計画だけを読んで作業できるように、対象のファイルと前提を具体的に書いてください。") +
-                                         "利用者の判断が必要なら質問してください。")
+                                         "利用者の判断が必要なら質問してください。\n"
+                                         "質問への回答、引き継ぎ、コミットや push、作業の終了だけの依頼なら、"
+                                         f"調査も計画もせずに「{NO_PLAN}」とだけ返してください。担当がすぐに行います。")
             if not plan:
                 show("担当の計画を受け取れなかったため、チーム作業を終了しました", kind="alert")
+                return
+            if plan.strip(" \n。.*「」") == NO_PLAN:
+                show("計画とレビューを省いて進めます")
+                outcome = await self.work_stage(builder, TEAM_FINAL, f"{request}\n\n計画とレビューは省きました。"
+                                                "頼まれたことだけをこの返信の中で終え、新しい作業を始めないでください。")
+                if not outcome:
+                    show("担当の完了報告を受け取れなかったため、チーム作業を終了しました", kind="alert")
                 return
             handoff = f"{request}\n\n担当 @{planner.name} の計画\n{plan}"
             reviews = []
@@ -2447,7 +2513,18 @@ class Team:
             for member in targets:
                 self.clear_conversation(f"@{member.name}")
         elif rest:
-            self.submit(targets, rest, raw_input=line)
+            closing = closing_request(rest)
+            if closing == "stop":
+                self.keep_input(line)
+                if set(targets) == set(self.members.values()):
+                    self.stop_all()
+                    return
+                for member in targets:
+                    self.member_command("/stop", f"@{member.name}")
+            elif closing == "handoff" and len(targets) == 1 and self.teamwork_task is not None:
+                self.finish(rest, targets[0], raw_input=line)
+            else:
+                self.submit(targets, rest, raw_input=line)
         elif targets == list(self.members.values()) and len(targets) > 1:
             self.audience = "each"
             show("そのまま入力した依頼を全員に送り、別々の回答をもらいます")
@@ -2599,6 +2676,8 @@ class Team:
                     show(f"会話名を変更しました   {text}")
                 except (OSError, ValueError) as error:
                     show(str(error))
+            case "/finish":
+                self.finish(text or "引き継ぎをお願いします", raw_input=line)
             case "/stop" if text == "all":
                 self.stop_all()
             case "/stop" | "/compact" | "/review":
