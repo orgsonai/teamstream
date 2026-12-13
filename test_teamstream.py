@@ -13,7 +13,7 @@ from agents import Acp, Agy, Claude, Codex, ProtocolError, TurnInterrupted
 from closing import closing_request
 from chat_history import ChatHistory, Message, PROMPT_PREAMBLE, TEAM_RULES_CONTEXT, recover_messages, user_text
 from console_input import Completion, InputRecall, Menu, word_left, word_right
-from overview import gist
+from overview import gist, timeline
 from native_terminal import Key, NativeTerminal, Paste
 from project_tools import project_files, run_shell
 from quotas import agy_quota, claude_quota, codex_quota
@@ -381,6 +381,64 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             display.close_page()
             self.team.command("/summary 9")
             self.assertIsNone(display.page)
+
+    def test_the_timeline_goes_back_a_number_of_replies_in_the_order_of_time(self):
+        long = "詳しい報告です。" * 20
+        for author, text, targets, kind in (
+                ("利用者", "最初の依頼", ["editor"], "message"), ("editor", "古い回答" + long, (), "message"),
+                ("利用者", "次の依頼", ["editor", "review"], "message"), ("editor", "計画" + long, (), "message"),
+                ("review", "指摘" + long, (), "message"), ("利用者", "はい", ["editor"], "answer"),
+                ("editor", "直しています", (), "message"), ("editor", "完成" + long, (), "message")):
+            self.team.save_message(Message.now(author, text, targets=targets, kind=kind))
+        display = Display(Mock())
+        display.terminal.size.return_value = (60, 60)
+        with patch("teamstream.OUTPUT", display):
+            def page():
+                return "\n".join(line.text for line in display.page.build())
+
+            self.team.command("/summary")
+            self.assertNotIn("計画", page())
+            self.team.toggle_timeline()
+            self.assertIn("古い回答", page())
+            self.team.command("/summary last=3")
+            text = page()
+            places = [text.index(word) for word in ("次の依頼", "計画", "指摘", "はい", "直しています", "完成")]
+            self.assertEqual(places, sorted(places))
+            self.assertNotIn("最初の依頼", text)
+            self.team.command("/summary last=1")
+            self.assertNotIn("指摘", page())
+            self.assertIn("次の依頼", page())
+            self.team.toggle_timeline()
+            self.assertEqual(self.team.timeline, 0)
+            self.team.command("/summary")
+            self.team.toggle_timeline()
+            self.assertEqual(self.team.timeline, 1)
+            self.team.command("/summary last=off")
+            self.assertEqual(self.team.timeline, 0)
+            display.close_page()
+            self.team.command("/summary last=0")
+            self.assertIsNone(display.page)
+        self.assertEqual(list(timeline([], {}, 5)), [])
+
+    def test_the_used_share_of_a_limit_is_green_orange_or_red(self):
+        editor = self.team.members["editor"]
+        editor.ready = True
+        for share, code in ((0, "38;5;71"), (69, "38;5;71"), (70, "38;5;208"), (90, "1;38;5;196")):
+            editor.quota = {"5h": share}
+            display = Display(Mock())
+            display.terminal.size.return_value = (30, 100)
+            display.paint(self.team.status_lines("|"), "", 0)
+            overlay = "\n".join(display.terminal.update.call_args.args[1])
+            self.assertIn(f"\x1b[{code}m5h枠 {share}%\x1b[0;", overlay)
+            with patch("teamstream.OUTPUT", display):
+                self.team.command("/status")
+                rows = "\n".join(row for line in display.page.build() for row in line.rows(200))
+                self.assertIn(f"\x1b[{code}m5h使用率 {share}%\x1b[0m", rows)
+        editor.quota_ends = {"5h": 1}
+        self.assertEqual(editor.quota_accents({"5h": "5h枠"}), ())
+        row, *_ = Line("作業中 5h枠 95% 続き", style="36", limit=1, accents=(("5h枠 95%", "31"),)).rows(14)
+        self.assertEqual(visible(row), "作業中 5h枠 9…")
+        self.assertTrue(row.endswith("\x1b[0m"))
 
     def test_only_plain_requests_to_stop_or_wrap_up_are_recognized(self):
         for kind, texts in {
@@ -818,7 +876,9 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
     async def test_reference_pages_close_without_a_trace_in_the_conversation(self):
         self.team.members["editor"].last_reply = "前の回答"
-        for opening, expected in ((["\x15", *"/status", "\r"], "共有メモ"), (["\x15", *"/help", "\r"], "Teamstream 共有メモ"),
+        self.team.messages.append(Message.now("editor", "報告"))
+        for opening, expected in (([Key.F5], "まとめ  t で時系列"), (["\x0c", "t"], "時系列 直近20件"),
+                                  (["\x15", *"/status", "\r"], "共有メモ"), (["\x15", *"/help", "\r"], "Teamstream 共有メモ"),
                                   (["\x15", *"/last", "\r"], "前の回答"), ([Key.F1], "ショートカット一覧"), ([Key.F2], "作業ログの行")):
             with self.subTest(opening=opening):
                 terminal = Mock()

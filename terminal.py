@@ -270,10 +270,20 @@ class Line:
     indent: int = 0
     rule: str = ""
     limit: int = 0
+    # Words of a plain line that stand out, each with its style.
+    accents: tuple[tuple[str, str], ...] = ()
 
     def rows(self, columns):
-        if self.limit:
+        if self.accents:
+            plain = replace(self, limit=0, style="", indent=0, accents=())
+            if not self.limit:
+                yield from accented(list(plain.rows(columns)), self.accents, self.style)
+                return
+            rows = list(islice(plain.rows(max(1, columns - self.indent - 1)), self.limit + 1))
+            rows = accented(rows, self.accents, self.style)
+        elif self.limit:
             rows = list(islice(replace(self, limit=0, style="", indent=0).rows(max(1, columns - self.indent - 1)), self.limit + 1))
+        if self.limit:
             if len(rows) > self.limit:
                 rows = rows[:self.limit]
                 rows[-1] += "…"
@@ -298,6 +308,24 @@ class Line:
                 line = (line[:first] + f"\x1b[{ANSI_COLORS[color]}m" + line[first:last]
                         + "\x1b[39m" + line[last:])
             yield prefix + line + ("\x1b[0m" if prefix else "")
+
+
+def accented(rows, accents, style):
+    """Set the last occurrence of some words in their own style, also where a row ends inside them."""
+    text = "".join(rows)
+    spans = sorted(((start, start + len(words), code) for words, code in accents if (start := text.rfind(words)) >= 0),
+                   reverse=True)
+    styled = []
+    offset = 0
+    for row in rows:
+        size = len(row)
+        for start, end, code in spans:
+            first, last = max(0, start - offset), min(size, end - offset)
+            if first < last:
+                row = f"{row[:first]}\x1b[{code}m{row[first:last]}\x1b[0{';' + style if style else ''}m{row[last:]}"
+        styled.append(row)
+        offset += size
+    return styled
 
 
 def table_cells(text):
@@ -806,9 +834,9 @@ class Display:
             self.toasts.clear()
         return " · ".join(dict.fromkeys(text for _, text in self.toasts))
 
-    def open_page(self, title, build, follow=False):
+    def open_page(self, title, build, follow=False, view=None):
         """Open something to read and close again. build returns its lines."""
-        self.page = Page(title, build, None if follow else 0, follow)
+        self.page = Page(title, build, None if follow else 0, follow, view)
 
     def open_text(self, title, text):
         lines = [Line(line, style=DIFF_STYLES.get(line[:1], "") if title == tr("変更") else "") for line in text.split("\n")]
@@ -820,8 +848,7 @@ class Display:
                 if entry.text.strip() and self.shows(entry, view):
                     yield from entry.lines()
 
-        self.open_page(tr(VIEW_LABELS.get(view, view)), build, follow=True)
-        self.page.view = view
+        self.open_page(tr(VIEW_LABELS.get(view, view)), build, follow=True, view=view)
 
     def close_page(self):
         self.page = None
@@ -960,8 +987,9 @@ class Display:
         limit = min(available - len(pinned) - len(panel_rows), max(1, height // 2))
         footer = list(islice(Line(header[0], style="7", limit=1).rows(columns), limit))
         if members:
-            for text, color, model in members:
-                line = Line(text, color, model) if model else Line(text, style=str(ANSI_COLORS.get(color, GRAY)), limit=1)
+            for text, color, model, *accents in members:
+                line = Line(text, color, model) if model else Line(text, style=str(ANSI_COLORS.get(color, GRAY)), limit=1,
+                                                                   accents=tuple(accents))
                 rows = list(line.rows(columns))
                 if len(footer) > 1 and len(footer) + len(rows) > limit:
                     break

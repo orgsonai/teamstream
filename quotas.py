@@ -6,6 +6,8 @@ import re
 
 # From this share on, work that goes on by itself moves to another AI. What is left of a week lasts longer.
 HANDOVER_AT = {"5h": 90, "週": 98}
+# The color of a window on the screen from each share on: red, orange and green.
+USAGE_STYLES = ((90, "1;38;5;196"), (70, "38;5;208"), (0, "38;5;71"))
 WINDOW_SECONDS = {"5h": 5 * 3600, "週": 7 * 24 * 3600}
 # A busy server ("rate limited, try again") or a full context is not a used up allowance.
 LIMIT_REACHED = re.compile(

@@ -170,7 +170,8 @@ TEXT = {
     "（今の作業が終わってから適用）": "（当前工作结束后生效）",
     "{0} の権限モード {1}{2}": "{0} 的权限模式 {1}{2}",
     "表示言語": "显示语言",
-    "/summary、または /summary N でまとめの番号を指定してください": "请使用 /summary，或用 /summary N 指定摘要中的编号",
+    "/summary、/summary N（まとめの番号）、/summary last=N（さかのぼる回答の数）、/summary last=off のどれかを指定してください":
+        "请使用 /summary、/summary N（摘要中的编号）、/summary last=N（回溯的回复数）或 /summary last=off",
     "まだ回答はありません": "还没有回答",
     "参加中のAIがいません。/join で参加できます": "没有已连接的 AI。可用 /join 加入",
     "チームの担当 {0}": "团队分工 {0}",
@@ -348,7 +349,8 @@ TEXT = {
     "待機": "空闲",
     "追加の報告": "追加报告",
     "#{0} の全文": "#{0} 全文",
-    "まとめ  /summary N で全文": "摘要  /summary N 查看全文",
+    "まとめ  t で時系列 · /summary N で全文": "摘要  t 切换时间线 · /summary N 查看全文",
+    "時系列 直近{0}件  t でまとめ": "时间线 最近 {0} 条  t 返回摘要",
     "優先順を保存できません: {0}": "无法保存优先顺序：{0}",
     "/roles plan=claude review=agy,codex build=codex の形で指定してください":
         "请使用 /roles plan=claude review=agy,codex build=codex 的形式",
@@ -499,6 +501,7 @@ PAGES = {
   @name | @all | /team             不附指示时，切换直接输入的请求对象
   /summary                         按请求列出各 AI 最后回复的要点
   /summary N                       显示摘要中第 N 个请求及最后回复的全文
+  /summary last=N                  按时间顺序显示所有 AI 最近的 N 条回复。/summary last=off 恢复
   /last                            再次显示各 AI 的最后回答
   !<command>                       在项目中执行命令，并将结果附在下一个请求中
   /model [@name] [model]           切换模型。省略则从列表中选择
@@ -547,6 +550,7 @@ PAGES = {
   F1 / Ctrl+K    显示此列表（/keys）
   F2             打开完整的工作日志（Esc 关闭）
   F5 / Ctrl+L    打开摘要，按请求列出各 AI 最后回复的要点（/summary）
+                 在该画面按 t 可切换到包含中途回复的时间线
   Ctrl+O         开启或关闭共享备忘
   Ctrl+Y / F3    切换公开思考与进度的显示（/thoughts）
   Shift+Tab      切换当前对象 AI 的权限模式（/mode）

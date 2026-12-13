@@ -181,7 +181,8 @@ TEXT = {
     "（今の作業が終わってから適用）": " (applies after the current work)",
     "{0} の権限モード {1}{2}": "{0} permission mode: {1}{2}",
     "表示言語": "Display language",
-    "/summary、または /summary N でまとめの番号を指定してください": "Use /summary, or /summary N with a number from the summary",
+    "/summary、/summary N（まとめの番号）、/summary last=N（さかのぼる回答の数）、/summary last=off のどれかを指定してください":
+        "Use /summary, /summary N (a number from the summary), /summary last=N (how many replies to go back) or /summary last=off",
     "まだ回答はありません": "No answers yet",
     "参加中のAIがいません。/join で参加できます": "No AI is connected. Add one with /join",
     "チームの担当 {0}": "Team roles: {0}",
@@ -374,7 +375,8 @@ TEXT = {
     "待機": "idle",
     "追加の報告": "Further report",
     "#{0} の全文": "#{0} in full",
-    "まとめ  /summary N で全文": "Summary  /summary N for the full text",
+    "まとめ  t で時系列 · /summary N で全文": "Summary  t for the timeline · /summary N for the full text",
+    "時系列 直近{0}件  t でまとめ": "Timeline, last {0} replies  t for the summary",
     "優先順を保存できません: {0}": "Could not save the order: {0}",
     "/roles plan=claude review=agy,codex build=codex の形で指定してください":
         "Use the form /roles plan=claude review=agy,codex build=codex",
@@ -529,6 +531,7 @@ After starting, /help shows the following.
   @name | @all | /team             without an instruction: change the target of plain input
   /summary                         list the gist of each AI's last reply, request by request
   /summary N                       show request N of the summary with the last replies in full
+  /summary last=N                  go back N replies of all AIs, in the order of time. /summary last=off turns it off
   /last                            show the last answer of each AI again
   !<command>                       run a command in the project and attach the result to the next request
   /model [@name] [model]           change the model. Without one, choose from a list
@@ -577,6 +580,7 @@ After starting, /help shows the following.
   F1 / Ctrl+K    show this list (/keys)
   F2             open the full work log (Esc closes)
   F5 / Ctrl+L    open the summary: the gist of each AI's last reply, request by request (/summary)
+                 press t there to switch to the timeline, which includes the replies in between
   Ctrl+O         turn the shared notes on or off
   Ctrl+Y / F3    show or hide thoughts and progress (/thoughts)
   Shift+Tab      change the permission mode of the target AI (/mode)

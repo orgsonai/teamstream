@@ -34,12 +34,12 @@ from i18n import (
 )
 from native_terminal import Key, Paste
 from project_tools import project_files, run_shell
-from quotas import HANDOVER_AT, WINDOW_SECONDS, agy_groups, agy_quota, limit_reached
+from quotas import HANDOVER_AT, USAGE_STYLES, WINDOW_SECONDS, agy_groups, agy_quota, limit_reached
 from questions import Question, QuestionPicker, text_questions
 import saved_queue
 from closing import closing_request
-from overview import exchanges, overview
-from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, Display, Entry, split_memos, visible, wrap
+from overview import TIMELINE_REPLIES, exchanges, overview, timeline
+from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, Display, Entry, Line, split_memos, visible, wrap
 from workspace import TEAM_RULES_NAME, Workspace, init_team_rules, read_team_rules
 from work_scopes import WorkGate, WorkScope
 
@@ -83,6 +83,7 @@ FINISH_GUIDE = ("利用者は作業をここで締めます。頼まれた締め
                 "コミットと push は、頼まれた場合だけ行ってください。結果は数行で返してください。")
 HANDOFF_BYTES = 8_000
 QUOTA_LABELS = {"5h": "5h枠", "週": "週枠"}
+USAGE_LABELS = {"5h": "5h使用率", "週": "週次使用率"}
 # The participants of these types share one allowance, whatever they are called.
 SHARED_QUOTA = {"claude", "codex"}
 LIMIT_PAUSE = 3600
@@ -108,6 +109,7 @@ SHORTCUT_HELP = """ショートカット一覧
   F1 / Ctrl+K    この一覧を表示する（/keys）
   F2             全体の作業ログを開く（Esc で閉じる）
   F5 / Ctrl+L    まとめを開く。依頼ごとに各AIの最後の返答の要点だけを並べる（/summary）
+                 開いた画面で t を押すと、途中の回答も含む時系列と切り替わる
   Ctrl+O         共有メモをオン／オフにする
   Ctrl+Y / F3    公開思考・進捗の表示を切り替える（/thoughts）
   Shift+Tab      相手のAIの権限モードを切り替える（/mode）
@@ -152,6 +154,7 @@ COMMAND_HELP = """Teamstream 共有メモ
   @name | @all | /team             指示を付けなければ、そのまま入力したときの依頼先を切り替える
   /summary                         依頼ごとに、各AIの最後の返答の要点だけを並べて表示する
   /summary N                       まとめの N 番の依頼と、最後の返答の全文を表示する
+  /summary last=N                  全員の回答を新しい方から N 件さかのぼり、時系列で表示する。/summary last=off で戻す
   /last                            各AIの最後の回答をもう一度表示する
   !<command>                       作業先でコマンドを実行し、結果を次の依頼に添える
   /model [@name] [model]           モデルを切り替える。省略すると一覧から選ぶ
@@ -733,6 +736,11 @@ class Member:
         # Claude Code reports only while it works, so an old figure has to expire by itself.
         return self.quota.get(label, 0) >= share and self.quota_ends.get(label, math.inf) > time.time()
 
+    def quota_accents(self, labels):
+        """The figures as they stand in a status line, with their colors. One from before a reset has none."""
+        return tuple((f"{tr(text)} {self.quota[window]:.0f}%", style) for window, text in labels.items() if window in self.quota
+                     if (style := next((style for share, style in USAGE_STYLES if self.over(window, share)), None)))
+
     def hit_limit(self):
         # The fullest window is the one that refused. The CLI does not always say when it starts again.
         full = [(self.quota[label], self.quota_ends[label]) for label in HANDOVER_AT
@@ -970,7 +978,7 @@ class Member:
         marker = f"{frame if state in {'作業中', '圧縮中', '中断処理中'} else ' '} " if frame else ""
         limits = "  ".join(
             f"{tr(label)} {self.quota[window]:.0f}%" if window in self.quota else f"{tr(label)} —"
-            for window, label in (("5h", "5h使用率"), ("週", "週次使用率"))
+            for window, label in USAGE_LABELS.items()
         )
         used = format_tokens(self.context_used, frame is not None)
         size = format_tokens(self.context_size, frame is not None)
@@ -1003,7 +1011,7 @@ class Member:
             share = f" {100 * self.context_used / self.context_size:.0f}%" if self.context_size else (
                 f" {format_tokens(self.context_used, True)}")
             details.append(tr("文脈{0}", share))
-        details.extend(f"{tr(label)} {self.quota[window]:.0f}%" for window, label in (("5h", "5h枠"), ("週", "週枠"))
+        details.extend(f"{tr(label)} {self.quota[window]:.0f}%" for window, label in QUOTA_LABELS.items()
                        if window in self.quota)
         details.append(self.model or tr("モデル未通知"))
         marker = frame if self.active and not self.wait_reason() else " "
@@ -1269,6 +1277,9 @@ class Team:
         self.roles = saved_roles if isinstance(saved_roles, dict) else {}
         # Who receives plain input: the lead ("one"), everybody separately ("each") or as a "team".
         self.audience = "one"
+        # How many replies the summary goes back in the order of time, or 0 for the last ones by request.
+        self.timeline = 0
+        self.timeline_replies = TIMELINE_REPLIES
         self.quota_changed = asyncio.Event()
         for name, adapter, command in configuration:
             self.members[name] = self.make_member(name, adapter, command)
@@ -1470,21 +1481,36 @@ class Team:
         self.audience = "each" if following == len(available) > 1 else "one"
         self.lead_name = available[following % len(available)].name
 
+    def summary_lines(self):
+        found = exchanges(self.messages)
+        return timeline(found, self.members, self.timeline) if self.timeline else overview(found, self.members)
+
+    def toggle_timeline(self):
+        self.timeline = 0 if self.timeline else self.timeline_replies
+        self.show_summary("")
+
     def show_summary(self, text):
         found = exchanges(self.messages)
+        if option := re.fullmatch(r"last=(off|[1-9][0-9]{0,2})", text):
+            self.timeline = 0 if option[1] == "off" else min(int(option[1]), VISIBLE_HISTORY_LIMIT)
+            self.timeline_replies = self.timeline or self.timeline_replies
+            text = ""
         number = int(text) if text.isascii() and text.isdecimal() and len(text) < 6 else None
         if text and (number is None or not 1 <= number <= len(found)):
-            show(tr("/summary、または /summary N でまとめの番号を指定してください"))
+            show(tr("/summary、/summary N（まとめの番号）、/summary last=N（さかのぼる回答の数）、/summary last=off のどれかを指定してください"))
         elif not found:
             show(tr("まだやり取りはありません"))
         elif not OUTPUT.interactive:
-            show("\n".join(line.text for line in overview(found, self.members, number)))
+            show("\n".join(line.text for line in (
+                self.summary_lines() if number is None else overview(found, self.members, number))))
         elif number is not None:
             lines = list(overview(found, self.members, number))
             OUTPUT.open_page(tr("#{0} の全文", number), lambda: lines)
         else:
             # Follows the work, with the latest request at the end.
-            OUTPUT.open_page(tr("まとめ  /summary N で全文"), lambda: overview(exchanges(self.messages), self.members), follow=True)
+            title = (tr("時系列 直近{0}件  t でまとめ", self.timeline) if self.timeline else
+                     tr("まとめ  t で時系列 · /summary N で全文"))
+            OUTPUT.open_page(title, self.summary_lines, follow=True, view="summary")
 
     def show_last(self):
         replies = [member for member in self.members.values() if member.last_reply]
@@ -1868,7 +1894,8 @@ class Team:
         header = tr("{0}{1} · 共有 {2} · 思考 {3}{4}  {5}", self.cwd.name or '/', label, share, thoughts, teamwork, self.cwd)
         if frame is not None:
             width = max(map(len, self.members), default=0)
-            return [(header, 0, None), *((member.brief_status(frame, width), member.color if member.has_work() else 0, None)
+            return [(header, 0, None), *((member.brief_status(frame, width), member.color if member.has_work() else 0, None,
+                                          *member.quota_accents(QUOTA_LABELS))
                                          for member in self.members.values())]
         return [(header, 0, None),
                 *((member.status(frame), member.color, member.model) for member in self.members.values())]
@@ -3211,7 +3238,12 @@ class Team:
                     lines.append(tr("チームの順番待ち {0}件", len(self.deferred)))
                 lines.extend(tr("{0} / メモ保留 {1} 件 / 受信枠超過 {2} 件 / 指示保留 {3} 件", member.status(), len(member.inbox), member.dropped, len(member.prompts))
                              for member in self.members.values())
-                show_page(tr("状態"), "\n".join(lines))
+                if OUTPUT.interactive:
+                    accents = {line: member.quota_accents(USAGE_LABELS)
+                               for line, member in zip(lines[-len(self.members):], self.members.values())}
+                    OUTPUT.open_page(tr("状態"), lambda: [Line(line, accents=accents.get(line, ())) for line in lines])
+                else:
+                    show("\n".join(lines))
             case "/approvals":
                 if self.approvals and OUTPUT.interactive:
                     show_page(tr("承認待ち"), "\n\n".join(
@@ -3511,6 +3543,8 @@ async def screen_console(team, args):
             match key:
                 case "\x1b" | "q" | "\r" | Key.SUBMIT | "\x07" | "\x03" | Key.F1 | Key.F2 | Key.F5 | "\x0b" | "\x0c":
                     OUTPUT.close_page()
+                case "t" if OUTPUT.page.view == "summary":
+                    team.toggle_timeline()
                 case Key.UP | "k":
                     OUTPUT.scroll(-1)
                 case Key.DOWN | "j":
