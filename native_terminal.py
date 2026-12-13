@@ -173,8 +173,11 @@ class NativeTerminal:
             self.output.write("\x1b[?25h\x1b[?1049l")
             self.output.flush()
 
-    def bell(self):
-        self.output.write("\a")
+    def bell(self, message=""):
+        """Ring, and ask the terminal for a notification. One that does not know the sequence ignores it."""
+        message = "".join(char if char.isprintable() and char != ";" else " " for char in message)
+        # The notification goes first: z2term shows only the first call of a tab within some seconds.
+        self.output.write((f"\x1b]777;notify;Teamstream;{message}\x1b\\" if message else "") + "\a")
         self.output.flush()
 
     def read_paste(self):

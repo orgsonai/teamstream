@@ -119,11 +119,9 @@ def timeline(found, members, count):
         if count <= 0:
             break
         exchange = found[index - 1]
-        following = found[index] if index < len(found) else None
         rows = []
         for message in reversed(exchange.said):
-            step = not message.targets and is_short(message) and (
-                message is not exchange.replies.get(message.author) or was_step(message, following))
+            step = not message.targets and is_short(message) and message is not exchange.replies.get(message.author)
             if not step and not message.targets:
                 if count <= 0:
                     break

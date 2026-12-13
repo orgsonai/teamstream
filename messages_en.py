@@ -1,6 +1,38 @@
 """English texts. The key is the Japanese text in the source, with its numbered fields."""
 
 TEXT = {
+    "{0} の作業が終わりました":
+        "{0} has finished",
+    "{0} の作業が止まりました":
+        "{0} has stopped",
+    "{0} が承認を待っています":
+        "{0} is waiting for your approval",
+    "{0} が質問への回答を待っています":
+        "{0} is waiting for your answer",
+    "/undo、/undo run、/undo redo のどれかを指定してください":
+        "Use /undo, /undo run or /undo redo",
+    "AIの作業が終わってから /undo を使ってください":
+        "Use /undo after the AIs have finished",
+    "やり直せる取り消しはありません":
+        "There is nothing to redo",
+    "変更を記録できないため取り消せません: {0}":
+        "Nothing to undo, because the changes could not be recorded: {0}",
+    "取り消せる変更はありません。この起動でAIがファイルを変えた依頼が対象です":
+        "There is nothing to undo. Only requests in which an AI changed files since this start count",
+    "この依頼の変更を取り消すには /undo run":
+        "/undo run takes back the changes of this request",
+    "この間にコミットまたはブランチの切り替えがあります。Git の履歴は変えず、ファイルだけを戻します":
+        "There was a commit or a change of branch meanwhile. Only the files go back, the Git history stays",
+    "取り消す変更  残り{0}件":
+        "Changes to undo, {0} left",
+    "取り消しました（{0}ファイル）: {1}":
+        "Undone ({0} files): {1}",
+    "取り消しを元に戻しました（{0}ファイル）: {1}":
+        "Redone ({0} files): {1}",
+    "後から変わったか、記録の対象外のため、触らなかったファイル: {0}":
+        "Left alone, because they changed later or are not recorded: {0}",
+    "ファイルはすでにその状態です":
+        "The files already are in that state",
     "この接続はモデルの切り替えに対応していません": "This connection cannot change the model",
     "この接続は思考量の切り替えに対応していません": "This connection cannot change the effort",
     "この接続は権限モードの切り替えに対応していません": "This connection cannot change the permission mode",
@@ -146,7 +178,7 @@ TEXT = {
     "AI間のメモ共有（既定はON）。OFFで始めるには --no-share":
         "share notes between the AIs (default: on). Use --no-share to start with it off",
     "画面下部の固定表示を使わず通常の端末出力": "plain terminal output without the fixed area at the bottom",
-    "作業の完了や確認待ちを端末のベルで知らせない": "do not ring the terminal bell when work ends or needs you",
+    "作業の完了や確認待ちを端末のベルと通知で知らせない": "do not ring the terminal bell or send notifications when work ends or needs you",
     "Claude Code と agy を、それぞれの自動承認モードで起動する（既定はON）":
         "start Claude Code and agy in their automatic approval modes (default: on)",
     "起動する codex、claude、agy を指定。繰り返し指定可": "AI to start: codex, claude or agy. Can be repeated",
@@ -567,6 +599,8 @@ After starting, /help shows the following.
   /stop [@name]                    interrupt the running work of one AI
   /compact [@name]                 compact the conversation
   /diff [path]                     show the Git diff and the untracked files of the project
+  /undo                            show the files that the AIs changed in the last request
+  /undo run | /undo redo           take those changes back, or bring them back again. Files changed later are left alone
   /review [@name] [text]           ask for a review of the changes
   /status                          show running and waiting work
   /approvals                       show the operations waiting for approval

@@ -617,9 +617,9 @@ class Display:
     def view_label(self):
         return tr(VIEW_LABELS.get(self.view, self.view))
 
-    def bell(self):
+    def bell(self, message=""):
         if self.interactive and not self.muted:
-            self.terminal.bell()
+            self.terminal.bell(message)
 
     def shows(self, entry, view=None):
         view = view or self.view

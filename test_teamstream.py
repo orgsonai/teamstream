@@ -551,7 +551,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         editor = self.connect("editor", edit)
         design = self.connect("design", review)
-        self.team.command("/all 設定の変更をお願いします")
+        self.team.command("/team 設定の変更をお願いします")
         task = self.team.teamwork_task
         await asyncio.wait_for(question_shown.wait(), 1)
         self.assertEqual(len(self.team.questions), 1)
@@ -633,7 +633,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         editor = self.connect("editor", plan)
         self.connect("design", review)
-        self.team.command("/all 変更を相談してください")
+        self.team.command("/team 変更を相談してください")
         await asyncio.wait_for(self.team.teamwork_task, 1)
         editor.agent.prompt.assert_awaited_once()
 
@@ -1089,7 +1089,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         editor = self.connect("editor", edit)
         design = self.connect("design", review)
         editor.agent.interject = AsyncMock()
-        self.team.command("/all 変更してください")
+        self.team.command("/team 変更してください")
         task = self.team.teamwork_task
         await asyncio.wait_for(planning.wait(), 1)
         self.team.command("ログは残して")

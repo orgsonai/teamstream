@@ -37,9 +37,10 @@ from project_tools import project_files, run_shell
 from quotas import HANDOVER_AT, USAGE_STYLES, WINDOW_SECONDS, agy_groups, agy_quota, limit_reached
 from questions import Question, QuestionPicker, text_questions
 import saved_queue
+from undo import Undo
 from closing import closing_request
 from overview import TIMELINE_REPLIES, exchanges, overview, timeline
-from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, Display, Entry, Line, split_memos, visible, wrap
+from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, DIFF_STYLES, Display, Entry, Line, split_memos, visible, wrap
 from workspace import TEAM_RULES_NAME, Workspace, init_team_rules, read_team_rules
 from work_scopes import WorkGate, WorkScope
 
@@ -87,6 +88,7 @@ USAGE_LABELS = {"5h": "5h使用率", "週": "週次使用率"}
 # The participants of these types share one allowance, whatever they are called.
 SHARED_QUOTA = {"claude", "codex"}
 LIMIT_PAUSE = 3600
+UNDO_NAMES = 50
 CONTINUE_GUIDE = ("前回はこの依頼の途中で止まりました。済んだ作業があるかもしれません。"
                   "ファイルと Git の状態で確かめ、やり直さずに残りを進めてください。")
 MAX_INSTRUCTION_BYTES = 200_000
@@ -190,6 +192,8 @@ COMMAND_HELP = """Teamstream 共有メモ
   /stop [@name]                    指定したAIの実行中の作業を中断する
   /compact [@name]                 会話を圧縮する
   /diff [path]                     作業先のGit差分と未追跡ファイルを表示する
+  /undo                            直前の依頼でAIが変えたファイルを表示する
+  /undo run | /undo redo           その変更を取り消す、または取り消しを元に戻す。後から変わったファイルには触らない
   /review [@name] [text]           変更のレビューを依頼する
   /status                          作業中のAIと保留を表示する
   /approvals                       承認待ちの操作内容を表示する
@@ -508,6 +512,7 @@ class Member:
         self.guided_language = None
         self.started = 0.0
         self.ticket = None
+        self.undoing = None
         self.forced = False
         self.interjections = set()
         self.shell_results = []
@@ -581,10 +586,11 @@ class Member:
                 self.waiting_for_workspace = False
                 if self.ticket is None:
                     continue
+                if not scope.read_only:
+                    self.undoing = await self.team.undo.begin(self.request_text(prompt))
                 await self.steer_idle.wait()
                 if not is_current():
-                    self.team.turn_lock.release(self.ticket)
-                    self.ticket = None
+                    self.release()
                     continue
                 self.prompts.popleft()
                 self.current = prompt
@@ -604,8 +610,7 @@ class Member:
                 else:
                     await self.work(prompt)
                 self.current = None
-                self.team.turn_lock.release(self.ticket)
-                self.ticket = None
+                self.release()
         except (OSError, TimeoutError, ProtocolError, KeyError, TypeError, ValueError) as error:
             action = tr("接続を終了しました") if self.ready else tr("接続できません")
             self.say(f"{action}: {error or tr('応答なし')}", "alert")
@@ -624,7 +629,26 @@ class Member:
             finally:
                 if self.ticket is not None:
                     # A cancelled turn can still have a CLI process until close() returns.
-                    self.team.turn_lock.release(self.ticket)
+                    self.release()
+
+    def release(self):
+        # First, so that the state of the files is noted before the next turn starts.
+        self.team.undo.end(self.undoing)
+        self.undoing = None
+        self.team.turn_lock.release(self.ticket)
+        self.ticket = None
+
+    @staticmethod
+    def request_text(prompt):
+        """What to call the changes of a turn. The work of a team already has the name of its request."""
+        match prompt:
+            case TeamTurn():
+                return ""
+            case DelegatedTurn():
+                return f"@{prompt.note.author}: {prompt.note.text}"
+            case str():
+                return prompt
+        return prompt.instruction
 
     @staticmethod
     def is_setting(prompt):
@@ -716,7 +740,7 @@ class Member:
         finally:
             if time.monotonic() - self.started > BELL_AFTER and not any(
                     other.active for other in self.team.members.values() if other is not self):
-                OUTPUT.bell()
+                OUTPUT.bell(tr("{0} の作業が終わりました", self.name) if success else tr("{0} の作業が止まりました", self.name))
             self.boundary()
             self.show_reply(team_turn, ending)
             self.finish_work()
@@ -1281,6 +1305,7 @@ class Team:
         self.timeline = 0
         self.timeline_replies = TIMELINE_REPLIES
         self.quota_changed = asyncio.Event()
+        self.undo = Undo(cwd)
         for name, adapter, command in configuration:
             self.members[name] = self.make_member(name, adapter, command)
 
@@ -1737,6 +1762,7 @@ class Team:
         for task in commands:
             task.cancel()
         await asyncio.gather(*running.values(), *commands, return_exceptions=True)
+        await self.undo.close()
 
     def join(self, name, adapter, command, model=None):
         if not re.fullmatch(NAME, name):
@@ -2094,7 +2120,7 @@ class Team:
             self.turn_lock.pause(member.ticket)
         if not OUTPUT.interactive:
             self.show_approval(number, request)
-        OUTPUT.bell()
+        OUTPUT.bell(tr("{0} が承認を待っています", member.name))
 
     def show_approval(self, number, request):
         request.member.say(tr("承認待ち #{0} {1}\n{2}\n/allow {0}  ", number, tr(request.tool), request.description) + (f"/always {number}  " if request.always else "")
@@ -2232,7 +2258,7 @@ class Team:
         if protocol_id is not None and member.ticket is not None:
             self.turn_lock.pause(member.ticket)
         if OUTPUT.interactive:
-            OUTPUT.bell()
+            OUTPUT.bell(tr("{0} が質問への回答を待っています", member.name))
             for index in range(len(questions)):
                 heading, *body = self.question_lines(number, index)
                 show("\n".join(body), member.name, heading=heading)
@@ -2868,8 +2894,10 @@ class Team:
         """
         request = f"利用者の依頼\n{instruction}"
         self.teamwork_lead = member
+        undoing = None
         try:
             await self.everyone_idle()
+            undoing = await self.undo.begin(instruction)
             if self.out_of_quota(member) and (relief := self.relief(member)):
                 self.hand_over(member, relief)
                 self.teamwork_lead = member = relief
@@ -2923,6 +2951,7 @@ class Team:
                     parts.append("これ以上はほかの担当に頼めません。この返信で仕上げて、利用者に結果を返してください。")
                 prompt = "\n\n".join(parts)
         finally:
+            self.undo.end(undoing)
             self.teamwork_status = ""
             self.teamwork_task = None
             self.teamwork_lead = None
@@ -2970,8 +2999,10 @@ class Team:
         read_only = ("今は実行前の段階です。依頼された作業そのものはまだ行わず、後の実装段階に任せてください。"
                      "調査は読み取りのみで行い、ファイルや Git の状態に変更を加えないでください。"
                      "引き継ぐ文章には秘密情報や非表示の回答を含めないでください。")
+        undoing = None
         try:
             await self.everyone_idle()
+            undoing = await self.undo.begin(instruction)
             planner, plan = await self.covered_stage(planner, "計画", f"{request}\n\n{read_only}\n"
                                          + ("実装担当として、目的・変更範囲・確認方法をレビュー役向けに整理してください。" if same else
                                             f"計画担当として、目的・変更範囲・手順・確認方法を整理してください。実装は @{builder.name} が行います。"
@@ -3014,6 +3045,7 @@ class Team:
             else:
                 self.end_teamwork(tr("担当の完了報告を受け取れなかったため、チーム作業を終了しました"), builder)
         finally:
+            self.undo.end(undoing)
             self.teamwork_status = ""
             self.teamwork_task = None
             self.teamwork_decisions.clear()
@@ -3160,6 +3192,53 @@ class Team:
             show_page(tr("変更"), await working_diff(self.cwd, path))
         except (OSError, TimeoutError, ValueError) as error:
             show(tr("差分を表示できませんでした: {0}", error or tr("Git から応答がありません")))
+
+    async def manage_undo(self, text):
+        undo = self.undo
+        if text not in {"", "run", "redo"}:
+            show(tr("/undo、/undo run、/undo redo のどれかを指定してください"))
+            return
+        if self.teamwork_task is not None or any(member.active for member in self.members.values()):
+            show(tr("AIの作業が終わってから /undo を使ってください"))
+            return
+        # The last state of the files may still be on its way.
+        await undo.settled()
+        if not (undo.undone if text == "redo" else undo.spans):
+            if text == "redo":
+                show(tr("やり直せる取り消しはありません"))
+            elif undo.problem:
+                show(tr("変更を記録できないため取り消せません: {0}", undo.problem))
+            else:
+                show(tr("取り消せる変更はありません。この起動でAIがファイルを変えた依頼が対象です"))
+            return
+        if not text:
+            span = undo.spans[-1]
+            changes, patch = await undo.describe(span)
+            lines = [Line(tr("この依頼の変更を取り消すには /undo run"), style="1"), Line("")]
+            lines += [Line(" ".join(request.split()), limit=2) for request in span.requests]
+            if span.before.head != span.after.head:
+                lines += [Line(""), Line(tr("この間にコミットまたはブランチの切り替えがあります。Git の履歴は変えず、ファイルだけを戻します"), style="1;33")]
+            lines += [Line(""), *(Line(f"{change.status} {change.path}") for change in changes), Line("")]
+            lines += [Line(line, style=DIFF_STYLES.get(line[:1], "")) for line in patch.split("\n")]
+            if OUTPUT.interactive:
+                OUTPUT.open_page(tr("取り消す変更  残り{0}件", len(undo.spans)), lambda: lines)
+            else:
+                show("\n".join(line.text for line in lines))
+            return
+        span, done, kept = await (undo.undo() if text == "run" else undo.redo())
+        title = " ".join(" / ".join(span.requests).split())
+        title = title[:60] + ("…" if len(title) > 60 else "")
+        rows = []
+        if done:
+            rows.append(tr("取り消しました（{0}ファイル）: {1}", len(done), title) if text == "run" else
+                        tr("取り消しを元に戻しました（{0}ファイル）: {1}", len(done), title))
+            action = "直前の依頼の変更を取り消しました" if text == "run" else "取り消した変更を元に戻しました"
+            for member in self.members.values():
+                member.shell_results.append(f"$ /undo {text}\n利用者が{action}。対象のファイルは読み直してください。\n"
+                                            + "\n".join(done[:UNDO_NAMES]) + ("\n…" if len(done) > UNDO_NAMES else ""))
+        if kept:
+            rows.append(tr("後から変わったか、記録の対象外のため、触らなかったファイル: {0}", tr("、").join(kept[:UNDO_NAMES])))
+        show("\n".join(rows) or tr("ファイルはすでにその状態です"), kind="alert" if kept else "system")
 
     def start_long(self, text, raw_input):
         owner, limit = None, None
@@ -3316,6 +3395,8 @@ class Team:
                     task = asyncio.create_task(self.show_diff(paths[0] if paths else "."))
                     self.command_tasks.add(task)
                     task.add_done_callback(self.command_tasks.discard)
+            case "/undo":
+                self.run_task(self.manage_undo(text))
             case "/resume":
                 show(tr("会話一覧は端末画面で開けます。起動時の --resume でも再開できます"))
             case "/view" if text in {"chat", "all", "notes"} or text in self.members:
@@ -3354,8 +3435,6 @@ class Team:
                 self.submit_parallel(text, line)
             case "/interrupt":
                 self.submit_priority(text, line)
-            case "/all":
-                self.start_teamwork(text, raw_input=line)
             case "/join" | "/join-acp" | "/kick":
                 self.change_participants(command, text)
             case "/decide":
@@ -4043,7 +4122,7 @@ def main():
     parser.add_argument("--share", action=argparse.BooleanOptionalAction, default=None,
                         help=tr("AI間のメモ共有（既定はON）。OFFで始めるには --no-share"))
     parser.add_argument("--plain", action="store_true", help=tr("画面下部の固定表示を使わず通常の端末出力"))
-    parser.add_argument("--no-bell", action="store_true", help=tr("作業の完了や確認待ちを端末のベルで知らせない"))
+    parser.add_argument("--no-bell", action="store_true", help=tr("作業の完了や確認待ちを端末のベルと通知で知らせない"))
     parser.add_argument("--auto", "--claude-auto", dest="claude_auto", action=argparse.BooleanOptionalAction, default=True,
                         help=tr("Claude Code と agy を、それぞれの自動承認モードで起動する（既定はON）"))
     agent_args = parser.add_mutually_exclusive_group()
