@@ -9,7 +9,7 @@ import signal
 import uuid
 
 from i18n import tr
-from quotas import claude_quota, codex_quota
+from quotas import claude_quota, claude_resets, codex_quota, codex_resets
 from questions import parse_questions
 from tool_view import (
     claude_approval, claude_lookup, claude_tool, codex_approval, codex_lookup, codex_tool, failure, result_text,
@@ -268,7 +268,9 @@ class Codex(RpcAgent):
         self.emit("permission_mode", "default")
 
     async def quota(self):
-        return codex_quota(await self.request("account/rateLimits/read", {}, timeout=12))
+        limits = await self.request("account/rateLimits/read", {}, timeout=12)
+        self.emit("quota_resets", codex_resets(limits))
+        return codex_quota(limits)
 
     @staticmethod
     def input(text):
@@ -388,6 +390,7 @@ class Codex(RpcAgent):
 
     def notification(self, method, params):
         if method == "account/rateLimits/updated":
+            self.emit("quota_resets", codex_resets(params))
             self.emit("quota", codex_quota(params))
             return
         if params.get("threadId") != self.thread:
@@ -937,7 +940,9 @@ class Claude(Agent):
                 elif message.get("subtype") == "compact_boundary":
                     self.compacted = True
             case "rate_limit_event":
-                self.emit("quota", claude_quota(message.get("rate_limit_info") or {}))
+                limits = message.get("rate_limit_info") or {}
+                self.emit("quota_resets", claude_resets(limits))
+                self.emit("quota", claude_quota(limits))
             case "stream_event" if not message.get("parent_tool_use_id"):
                 event = message["event"]
                 delta = event.get("delta", {})

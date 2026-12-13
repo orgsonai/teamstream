@@ -9,6 +9,7 @@ from datetime import datetime
 from functools import lru_cache
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -33,8 +34,9 @@ from i18n import (
 )
 from native_terminal import Key, Paste
 from project_tools import project_files, run_shell
-from quotas import agy_groups, agy_quota
+from quotas import HANDOVER_AT, WINDOW_SECONDS, agy_groups, agy_quota, limit_reached
 from questions import Question, QuestionPicker, text_questions
+import saved_queue
 from closing import closing_request
 from overview import exchanges, overview
 from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, Display, Entry, split_memos, visible, wrap
@@ -80,6 +82,12 @@ FINISH_GUIDE = ("利用者は作業をここで締めます。頼まれた締め
                 "引き継ぎを頼まれた場合は、作業先の規約に決まりがあればその形で、なければ返信に、済んだこと・残り・次の一手を短く残してください。\n"
                 "コミットと push は、頼まれた場合だけ行ってください。結果は数行で返してください。")
 HANDOFF_BYTES = 8_000
+QUOTA_LABELS = {"5h": "5h枠", "週": "週枠"}
+# The participants of these types share one allowance, whatever they are called.
+SHARED_QUOTA = {"claude", "codex"}
+LIMIT_PAUSE = 3600
+CONTINUE_GUIDE = ("前回はこの依頼の途中で止まりました。済んだ作業があるかもしれません。"
+                  "ファイルと Git の状態で確かめ、やり直さずに残りを進めてください。")
 MAX_INSTRUCTION_BYTES = 200_000
 MAX_INPUT_CHARS = 60_000
 MAX_QUEUED_PROMPTS = 16
@@ -149,6 +157,9 @@ COMMAND_HELP = """Teamstream 共有メモ
   /model [@name] [model]           モデルを切り替える。省略すると一覧から選ぶ
   /effort [@name] [level]          思考量を切り替える。省略すると一覧から選ぶ
   /mode [@name] [plan | default | acceptEdits | auto]  権限モードを切り替える
+  /queue                           順番待ちの依頼と、再起動や利用枠切れで止まった依頼を表示する
+  /queue run [@name]               止まった依頼を再開する。@name を付けると、そのAIが続きを引き継ぐ
+  /queue clear                     止まった依頼を取り消す
   /now [@name]                     ほかのAIの作業を待っている依頼を、待たずに始める
   /clear [@name]                   会話の文脈を空にして、新しい会話を始める
   /order [@name ...]               AIの優先順を変える。/roles で決めていない担当は先頭のAIになる。省略すると今の順を表示する
@@ -277,6 +288,13 @@ def localized(header):
     return NOTE_WORDS.sub(lambda match: tr(match[0]), header)
 
 
+def handover(name, report):
+    """Tell an AI that it goes on with the work of another one, which has no conversation to share."""
+    return (f"この依頼は @{name} が進めていましたが、続けられなくなったため、あなたが引き継ぎます。"
+            "済んだ変更をファイルと Git の状態で確かめ、やり直さずに残りを進めてください。\n"
+            f"@{name} の最後の報告\n{MARKER.sub('', report or '').strip() or 'なし'}")
+
+
 def wants_to_continue(reply):
     """Whether an AI ended its report by saying that work is left."""
     return MARKER.sub("", reply).strip().rpartition("\n")[2].strip(" 。.*「」“”\"").casefold() in {
@@ -362,6 +380,8 @@ class QueuedRequest:
     roles: "TeamRoles | None" = None
     # After how many turns a long request stops. 0 for an ordinary request.
     long: float = 0
+    # What the AI has to know when the work was already under way.
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -465,10 +485,15 @@ class Member:
         self.color = COLORS[adapter.provider]
         self.model = None
         self.quota = {}
+        self.quota_resets = {}
+        self.quota_ends = {}
+        self.limited_until = 0.0
+        self.current = None
         self.context_size = None
         self.context_used = None
         self.permission_mode = None
         self.posted = False
+        self.turn_reply = None
         self.digest = ""
         self.digest_key = None
         self.streamed = set()
@@ -559,6 +584,7 @@ class Member:
                     self.ticket = None
                     continue
                 self.prompts.popleft()
+                self.current = prompt
                 if isinstance(prompt, TeamTurn):
                     if not prompt.result.done():
                         await self.work(prompt.instruction, team_turn=prompt)
@@ -574,6 +600,7 @@ class Member:
                     await self.work(prompt.instruction)
                 else:
                     await self.work(prompt)
+                self.current = None
                 self.team.turn_lock.release(self.ticket)
                 self.ticket = None
         except (OSError, TimeoutError, ProtocolError, KeyError, TypeError, ValueError) as error:
@@ -617,6 +644,7 @@ class Member:
         self.steer_blocked = False
         self.steer_interrupted = False
         self.posted = False
+        self.turn_reply = None
         self.digest = ""
         self.digest_key = None
         self.streamed.clear()
@@ -674,10 +702,14 @@ class Member:
             self.say(tr("作業終了"))
             ending = ""
             success = True
+            self.limited_until = 0.0
         except TurnInterrupted:
             self.say(tr("作業を中断しました"), "system")
         except ProtocolError as error:
             self.say(tr("作業を終了しました: {0}", error or tr("応答なし")), "alert")
+            if limit_reached(str(error)):
+                self.hit_limit()
+                self.team.pause_requests(self, current=team_turn is None)
         finally:
             if time.monotonic() - self.started > BELL_AFTER and not any(
                     other.active for other in self.team.members.values() if other is not self):
@@ -688,6 +720,31 @@ class Member:
             self.team_turn = None
             if team_turn and not waiting_for_answer:
                 team_turn.finish(success)
+
+    def update_quota(self, values):
+        now = time.time()
+        for label in values:
+            reset = self.quota_resets.get(label, 0)
+            self.quota_ends[label] = reset if reset > now else now + WINDOW_SECONDS[label]
+        self.quota.update(values)
+        self.team.check_quota(self)
+
+    def over(self, label, share):
+        # Claude Code reports only while it works, so an old figure has to expire by itself.
+        return self.quota.get(label, 0) >= share and self.quota_ends.get(label, math.inf) > time.time()
+
+    def hit_limit(self):
+        # The fullest window is the one that refused. The CLI does not always say when it starts again.
+        full = [(self.quota[label], self.quota_ends[label]) for label in HANDOVER_AT
+                if self.over(label, 95) and label in self.quota_ends]
+        self.limited_until = max(full)[1] if full else time.time() + LIMIT_PAUSE
+
+    def limited(self):
+        """Whether the CLI itself refused to work because the allowance is used up."""
+        return self.limited_until > time.time()
+
+    def spent(self):
+        return self.limited() or any(self.over(label, share) for label, share in HANDOVER_AT.items())
 
     def take_shell_results(self):
         results, self.shell_results = self.shell_results, []
@@ -1041,8 +1098,10 @@ class Member:
                 self.model = value
                 if self.team.workspace:
                     self.remember("model", value)
+            case "quota_resets":
+                self.quota_resets.update(value)
             case "quota":
-                self.quota.update(value)
+                self.update_quota(value)
             case "permission_mode" if isinstance(value, str) and value:
                 self.permission_mode = value
             case "context":
@@ -1148,6 +1207,8 @@ class Member:
             OUTPUT.boundary(self.name, ("text", current))
             if reply := MARKER.sub("", public).strip():
                 self.last_reply = reply
+                if self.active and not limit_reached(reply[:300]):
+                    self.turn_reply = reply
                 if not self.active:
                     self.show_reply(ending=tr("追加の報告"))
             if text.strip() and not OUTPUT.interactive:
@@ -1189,6 +1250,14 @@ class Team:
         self.stop_generation = 0
         self.turn_lock = WorkGate()
         self.deferred = deque()
+        # Requests that wait for the user's word: they were cut off by a restart or by a used up allowance.
+        self.paused = []
+        self.stored_queue = None
+        self.queue_closed = False
+        self.warned_quotas = set()
+        self.teamwork_job = None
+        self.teamwork_turns = 0
+        self.teamwork_report = ""
         self.teamwork_task = None
         self.teamwork_status = ""
         self.teamwork_decisions = deque(maxlen=MAX_INBOX)
@@ -1794,6 +1863,8 @@ class Team:
         label = f" · {title}" if isinstance(title, str) and title.isprintable() else ""
         teamwork = f" · {self.teamwork_status}" if self.teamwork_status else ""
         thoughts = "ON" if OUTPUT.thoughts else "OFF"
+        if self.paused:
+            teamwork += tr(" · 止まった依頼 {0}件 /queue", len(self.paused))
         header = tr("{0}{1} · 共有 {2} · 思考 {3}{4}  {5}", self.cwd.name or '/', label, share, thoughts, teamwork, self.cwd)
         if frame is not None:
             width = max(map(len, self.members), default=0)
@@ -1911,11 +1982,12 @@ class Team:
                 if provider == "agy":
                     groups = await agy_groups(members[0].agent.command[0], self.cwd)
                     for member in members:
-                        member.quota = agy_quota(groups, member.model)
+                        member.quota = {}
+                        member.update_quota(agy_quota(groups, member.model))
                 else:
                     quota = await members[0].agent.quota()
                     for member in members:
-                        member.quota.update(quota)
+                        member.update_quota(quota)
             except (OSError, asyncio.TimeoutError, ValueError, ProtocolError):
                 pass
 
@@ -1949,6 +2021,7 @@ class Team:
             while True:
                 await asyncio.sleep(0.4)
                 self.dispatch_deferred()
+                self.save_queue()
                 for member in self.members.values():
                     if (not member.ready or not member.agent.can_steer or not member.steer_idle.is_set()
                             or any(request.member is member for request in self.questions.values())
@@ -2350,7 +2423,7 @@ class Team:
     def send_individual(self, targets, instruction, *, raw_input=None, recorded=False, separate=False):
         accepted, added, delayed = [], [], []
         # Work handed over by another AI is its own turn and never overrules the user's open questions.
-        separate = separate or isinstance(instruction, DelegatedTurn)
+        separate = separate or isinstance(instruction, (DelegatedTurn, ParallelTurn))
         for member in targets:
             try:
                 taken, dismissals = (False, ()) if separate else self.pass_questions(member, instruction)
@@ -2441,9 +2514,7 @@ class Team:
                 if not {roles.planner, roles.builder} <= set(available) or roles.reviewers and not reviewers:
                     show(tr("保留していたチーム依頼は担当者またはレビュー役の接続が終了しました"), kind="alert")
                 else:
-                    self.launch_teamwork(QueuedRequest(
-                        available, job.instruction, teamwork=True, roles=replace(roles, reviewers=reviewers),
-                    ))
+                    self.launch_teamwork(replace(job, members=available, roles=replace(roles, reviewers=reviewers)))
             elif available:
                 self.send_individual(available, job.instruction, recorded=True)
             else:
@@ -2453,9 +2524,12 @@ class Team:
         first = job.roles.planner if job.roles else job.members[0]
         self.teamwork_status = tr("チーム作業 順番待ち @{0}", first.name)
         show(self.teamwork_status)
-        task = asyncio.create_task(self.coordinate(job.roles, job.instruction) if job.roles
-                                   else self.cooperate(first, job.instruction, long=job.long))
+        task = asyncio.create_task(self.coordinate(job.roles, job.instruction, note=job.note) if job.roles
+                                   else self.cooperate(first, job.instruction, long=job.long, note=job.note))
         self.teamwork_task = task
+        self.teamwork_job = job
+        self.teamwork_turns = 0
+        self.teamwork_report = ""
         self.command_tasks.add(task)
         task.add_done_callback(self.teamwork_finished)
 
@@ -2465,6 +2539,210 @@ class Team:
             self.teamwork_status = ""
             self.teamwork_task = None
         self.dispatch_deferred()
+
+    def saved_prompt(self, member, prompt, *, started=False):
+        """Describe a request of one AI for the file, or None for what only made sense in this session."""
+        details = {"started": started, "report": (member.turn_reply or "")[-HANDOFF_BYTES:] if started else ""}
+        if isinstance(prompt, (ParallelTurn, DelegatedTurn)):
+            details.update(paths=[str(path) for path in prompt.scope.paths], read_only=prompt.scope.read_only)
+        match prompt:
+            case ParallelTurn():
+                return saved_queue.entry("parallel", [member.name], prompt.instruction, **details)
+            case DelegatedTurn():
+                return saved_queue.entry("delegated", [member.name], prompt.note.text, author=prompt.note.author, **details)
+            case PriorityTurn():
+                return saved_queue.entry("message", [member.name], prompt.instruction, **details)
+            case str() if not member.is_setting(prompt) and not (started and member.agent.is_command(prompt)):
+                return saved_queue.entry("message", [member.name], prompt, **details)
+        return None
+
+    @staticmethod
+    def saved_teamwork(job, *, started=False, lead=None, turns=0, report=""):
+        roles = job.roles and {"plan": job.roles.planner.name, "build": job.roles.builder.name,
+                               "review": [member.name for member in job.roles.reviewers]}
+        left = "unlimited" if job.long == UNLIMITED else max(1, job.long - turns) if job.long else 0
+        return saved_queue.entry("team", [lead.name] if lead else [member.name for member in job.members], job.instruction,
+                                 started=started or bool(job.note), roles=roles, long=left, report=report[-HANDOFF_BYTES:])
+
+    def running_teamwork(self):
+        return self.saved_teamwork(self.teamwork_job, started=True, lead=self.teamwork_lead,
+                                   turns=self.teamwork_turns, report=self.teamwork_report)
+
+    def waiting_requests(self):
+        """What runs or waits now, in the order in which it goes on after a restart."""
+        members = self.members.values()
+        found = [self.saved_prompt(member, member.current, started=True) for member in members
+                 if member.current is not None and not member.interrupt_requested]
+        if self.teamwork_task is not None and self.teamwork_job is not None:
+            found.append(self.running_teamwork())
+        found += [self.saved_prompt(member, prompt) for member in members for prompt in member.prompts]
+        for job in self.deferred:
+            if job.teamwork:
+                found.append(self.saved_teamwork(job))
+            else:
+                found += [self.saved_prompt(member, job.instruction) for member in job.members]
+        return [item for item in found if item is not None]
+
+    def save_queue(self, *, closing=False):
+        if self.workspace is None or self.queue_closed:
+            return
+        self.queue_closed = closing
+        entries = [*self.paused, *self.waiting_requests()]
+        if entries == self.stored_queue:
+            return
+        self.stored_queue = entries
+        try:
+            saved_queue.store(self.notebook.path, entries)
+        except OSError as error:
+            show(tr("順番待ちを保存できません: {0}", error), kind="alert")
+
+    def load_queue(self):
+        self.paused = saved_queue.load(self.notebook.path)
+        if self.paused:
+            show(tr("前回の依頼が{0}件止まっています。/queue で確認、/queue run で再開、/queue clear で取り消せます",
+                    len(self.paused)), kind="welcome")
+
+    def pause_requests(self, member, *, current):
+        """Keep what an AI without allowance still had to do, instead of failing one request after the other."""
+        kept = [self.saved_prompt(member, member.current, started=True)] if current and member.current is not None else []
+        if current:
+            member.current = None
+        left = deque()
+        for prompt in member.prompts:
+            item = None if isinstance(prompt, TeamTurn) else self.saved_prompt(member, prompt)
+            if item is None:
+                left.append(prompt)
+            else:
+                kept.append(item)
+        member.prompts = left
+        kept = [item for item in kept if item is not None]
+        if not kept:
+            return
+        self.paused += kept
+        relief = self.relief(member)
+        show(tr("{0} は利用枠の上限に達しました。依頼を{1}件残しています。{2}枠が戻ってから続けるには /queue run", member.name, len(kept),
+                tr("{0} に続きを頼むには /queue run @{0}、", relief.name) if relief else ""), kind="alert")
+
+    def out_of_quota(self, member):
+        shared = member.agent.provider in SHARED_QUOTA
+        return any(other.spent() for other in self.members.values()
+                   if other is member or shared and other.agent.provider == member.agent.provider)
+
+    def relief(self, member):
+        """The first AI in the user's order that can go on with the work of another one."""
+        return next((other for other in self.connected()
+                     if other is not member and other.ready and not self.out_of_quota(other)), None)
+
+    def check_quota(self, member):
+        for label, share in HANDOVER_AT.items():
+            key = (member.agent.provider if member.agent.provider in SHARED_QUOTA else member.name, label)
+            if not member.over(label, share):
+                self.warned_quotas.discard(key)
+            elif key not in self.warned_quotas:
+                self.warned_quotas.add(key)
+                text = tr("{0} は{1}を {2:.0f}% 使いました", member.name, tr(QUOTA_LABELS[label]), member.quota[label])
+                if relief := self.relief(member):
+                    text += tr("。チームの作業は区切りで {0} が引き継ぎます", relief.name)
+                show(text, kind="alert")
+
+    def hand_over(self, member, relief):
+        show(tr("{0} の利用枠が足りないため、{1} が引き継ぎます", member.name, relief.name), kind="alert")
+
+    def end_teamwork(self, message, *workers):
+        """Report that the team stopped early. Work that only lacks allowance can go on later."""
+        show(message, kind="alert")
+        if self.teamwork_job is not None and any(worker.limited() for worker in workers):
+            self.paused.append(self.running_teamwork())
+            show(tr("利用枠が戻ったら /queue run で続けられます"), kind="alert")
+
+    def saved_job(self, item, relief=None):
+        """Turn a saved request back into work, or None when none of its AIs takes part."""
+        names = {member.name: member for member in self.connected()}
+        present = (relief,) if relief else tuple(names[name] for name in item["members"] if name in names)
+        text, note = item["text"], ""
+        if item["started"]:
+            previous = item["members"][0] if item["members"] else ""
+            same = not previous or any(member.name == previous for member in present)
+            note = CONTINUE_GUIDE if same else handover(previous, item["report"])
+        if item["kind"] == "team":
+            long = UNLIMITED if item["long"] == "unlimited" else item["long"]
+            first = present[0] if present else self.finisher()
+            if first is None:
+                return None
+            if item["started"] and not present:
+                note = handover(item["members"][0], item["report"]) if item["members"] else CONTINUE_GUIDE
+            if item["roles"] is None:
+                return QueuedRequest((first,), text, teamwork=True, long=long, note=note)
+            planner, builder = (names.get(item["roles"][role]) for role in ("plan", "build"))
+            reviewers = tuple(names[name] for name in item["roles"]["review"] if name in names)
+            roles = (self.team_roles(relief) if relief or not planner or not builder
+                     else TeamRoles(planner, reviewers, builder))
+            return QueuedRequest(roles.members(), text, teamwork=True, roles=roles, note=note)
+        if not present:
+            return None
+        if note and CONTINUE_GUIDE not in text:
+            text = f"{text}\n\n{note}"
+        if item["kind"] != "message":
+            scope = WorkScope()
+            if item["paths"] or item["read_only"]:
+                scope = WorkScope.from_paths(self.cwd, item["paths"], read_only=item["read_only"])
+            if item["kind"] == "parallel":
+                return QueuedRequest(present, ParallelTurn(text, scope))
+            return QueuedRequest(present, DelegatedTurn(Note(item["author"], "AI依頼", present[0].name, text),
+                                                        scope, self.generation))
+        return QueuedRequest(present, text)
+
+    def run_queue(self, relief=None):
+        waiting, self.paused = self.paused, []
+        started = 0
+        for item in waiting:
+            try:
+                job = self.saved_job(item, relief)
+            except (OSError, RuntimeError, ValueError) as error:
+                show(str(error))
+                job = None
+            if job is None or isinstance(job.instruction, DelegatedTurn) and not self.enabled:
+                self.paused.append(item)
+                continue
+            self.deferred.append(job)
+            started += 1
+        show(tr("止まった依頼を{0}件再開します", started))
+        if self.paused:
+            show(tr("{0}件は再開できません。宛先のAIが参加していないか、共有が OFF です。/queue run @name で別のAIに頼めます",
+                    len(self.paused)), kind="alert")
+        self.dispatch_deferred()
+
+    @staticmethod
+    def queue_line(item):
+        text = item["text"].partition("\n\n")[2] if item["kind"] == "parallel" else item["text"]
+        text = " ".join(text.partition(CONTINUE_GUIDE)[0].split())
+        label = tr("（途中）") if item["started"] else ""
+        return f"  {tr('、').join(item['members'])}{label}  {text[:200]}"
+
+    def manage_queue(self, text):
+        action, _, name = text.partition(" ")
+        relief = self.members.get(name.strip().removeprefix("@"))
+        if action == "run" and name and (relief is None or relief.agent.closed):
+            show(tr("参加者が見つかりません: {0}", name))
+        elif action not in {"", "run", "clear"} or action != "run" and name:
+            show(tr("/queue、/queue run [@name]、/queue clear の形で指定してください"))
+        elif action and not self.paused:
+            show(tr("止まった依頼はありません"))
+        elif action == "run":
+            self.run_queue(relief)
+        elif action == "clear":
+            show(tr("止まった依頼を{0}件取り消しました", len(self.paused)))
+            self.paused = []
+        else:
+            lines = []
+            for title, items in ((tr("止まった依頼  /queue run [@name] で再開、/queue clear で取り消し"), self.paused),
+                                 (tr("作業中と順番待ち  Esc で取り消し"), self.waiting_requests())):
+                if items:
+                    lines += [title, *(self.queue_line(item) for item in items), ""]
+            if lines:
+                show_page(tr("依頼の一覧"), "\n".join(lines[:-1]))
+            else:
+                show(tr("順番待ちの依頼はありません"))
 
     def stop_all(self):
         self.stop_generation += 1
@@ -2476,6 +2754,7 @@ class Team:
         teamwork = self.teamwork_task
         if teamwork is not None:
             teamwork.cancel()
+            self.teamwork_job = None
         stopped = []
         for member in self.members.values():
             while member.prompts:
@@ -2528,7 +2807,34 @@ class Team:
         while self.turn_lock.locked() or any(member.has_work() for member in self.members.values()):
             await asyncio.sleep(0.1)
 
-    async def cooperate(self, member, instruction, *, long=0):
+    def briefing(self, member, long):
+        """How the AI in charge may involve the others and report that work is left."""
+        others = "、".join(f"@{other.name}" for other in self.helpers(member))
+        parts = []
+        if others:
+            parts.append(
+                "チームで協力できる依頼です。決まった役割や手順はありません。計画だけで止めず、すぐに作業を始めてください。\n"
+                "一人で十分にできることは、一人で最後まで終えてください。形だけのレビューや確認は頼まないでください。\n"
+                f"利用者が分担を望んでいるとき、または分担、得意分野、別の視点が結果をはっきり良くするときは、{others} に頼めます。"
+                "実装を任せてもかまいません。")
+            parts.append(
+                "ほかの担当への依頼は、独立した行に [[memo @name: 頼む作業と前提]] と書きます"
+                f"（1件600バイト以内、一度に{HELP_PER_ROUND}件まで。詳しい前提は同じ返信の本文に書けば相手にも渡ります）。\n"
+                "並行して進めてもらうには、担当パスを先に書きます: [[memo @name: src/a.py src/b/ -- 頼む作業]]。"
+                "調査だけなら [[memo @name: --read-only 頼む作業]] です。パスが重なる依頼とパスのない依頼は、順番に実行します。\n"
+                "あなたがこの返信を終えると相手が作業を始め、全員の結果がそろってからあなたに渡します。")
+        if long:
+            parts.append(
+                "長く続ける依頼です。区切りのよいところまで進めて返信を終え、まだ残りがあれば、"
+                f"返信の最後の行に「{tr(CONTINUE)}」とだけ書いてください。すぐに次の番を渡します。\n"
+                "すべて終えたとき、利用者の判断がないと進めないとき、同じ失敗を繰り返しているときは、それを書かずに結果や理由を返してください。")
+        return parts
+
+    def helpers(self, member):
+        return [other for other in self.connected()
+                if other is not member and not self.out_of_quota(other)] if self.enabled else []
+
+    async def cooperate(self, member, instruction, *, long=0, note=""):
         """One AI starts without any fixed roles. It decides whether others help, and finishes with their results.
 
         A long request goes on, for up to that many turns, as long as the AI reports that work is left.
@@ -2537,51 +2843,51 @@ class Team:
         self.teamwork_lead = member
         try:
             await self.everyone_idle()
-            others = "、".join(f"@{other.name}" for other in self.connected() if other is not member)
-            helpers = bool(self.enabled and others)
-            parts = [request]
-            if helpers:
-                parts.append(
-                    "チームで協力できる依頼です。決まった役割や手順はありません。計画だけで止めず、すぐに作業を始めてください。\n"
-                    "一人で十分にできることは、一人で最後まで終えてください。形だけのレビューや確認は頼まないでください。\n"
-                    f"利用者が分担を望んでいるとき、または分担、得意分野、別の視点が結果をはっきり良くするときは、{others} に頼めます。"
-                    "実装を任せてもかまいません。")
-                parts.append(
-                    "ほかの担当への依頼は、独立した行に [[memo @name: 頼む作業と前提]] と書きます"
-                    f"（1件600バイト以内、一度に{HELP_PER_ROUND}件まで。詳しい前提は同じ返信の本文に書けば相手にも渡ります）。\n"
-                    "並行して進めてもらうには、担当パスを先に書きます: [[memo @name: src/a.py src/b/ -- 頼む作業]]。"
-                    "調査だけなら [[memo @name: --read-only 頼む作業]] です。パスが重なる依頼とパスのない依頼は、順番に実行します。\n"
-                    "あなたがこの返信を終えると相手が作業を始め、全員の結果がそろってからあなたに渡します。")
-            if long:
-                parts.append(
-                    "長く続ける依頼です。区切りのよいところまで進めて返信を終え、まだ残りがあれば、"
-                    f"返信の最後の行に「{tr(CONTINUE)}」とだけ書いてください。すぐに次の番を渡します。\n"
-                    "すべて終えたとき、利用者の判断がないと進めないとき、同じ失敗を繰り返しているときは、それを書かずに結果や理由を返してください。")
-            prompt = "\n\n".join(parts)
+            if self.out_of_quota(member) and (relief := self.relief(member)):
+                self.hand_over(member, relief)
+                self.teamwork_lead = member = relief
+            prompt = "\n\n".join([request, *([note] if note else []), *self.briefing(member, long)])
             rounds = turns = 0
             while True:
                 turns += 1
+                helpers = bool(self.helpers(member))
                 may_ask = helpers and (long or rounds < HELP_ROUNDS)
                 requests = []
                 outcome = await self.work_stage(member, TOGETHER, prompt, requests=requests,
                                                 room=HELP_PER_ROUND if may_ask else 0, long=bool(long),
                                                 label=tr("{0}回目", turns) if long else "")
                 if not outcome:
-                    show(tr("完了報告を受け取れなかったため、チーム作業を終了しました"), kind="alert")
-                    return
+                    relief = self.relief(member) if member.limited() else None
+                    self.teamwork_report = member.turn_reply or self.teamwork_report
+                    if relief is None:
+                        self.end_teamwork(tr("完了報告を受け取れなかったため、チーム作業を終了しました"), member)
+                        return
+                    # The turn did not count: another AI does it.
+                    turns -= 1
+                    self.hand_over(member, relief)
+                    prompt = "\n\n".join([request, handover(member.name, self.teamwork_report), *self.briefing(relief, long)])
+                    self.teamwork_lead = member = relief
+                    continue
+                self.teamwork_turns, self.teamwork_report = turns, outcome
                 if not requests and not (long and wants_to_continue(outcome)):
                     show(tr("チーム作業を完了しました"))
                     return
                 if long and turns >= long:
                     show(tr("{0}回続けたので、ここで一度止めました。続けるには /long 続きをお願いします", turns), kind="alert")
                     return
-                parts = [request] if long else []
                 if requests:
                     rounds += 1
-                    parts += ["頼んだ協力の結果が届きました。", *await self.help_out(member, request, outcome, requests),
-                              "結果を確かめて取り込み、残りの作業を進めてください。"]
+                    parts = ["頼んだ協力の結果が届きました。", *await self.help_out(member, request, outcome, requests),
+                             "結果を確かめて取り込み、残りの作業を進めてください。"]
                 else:
-                    parts.append("続きを進めてください。")
+                    parts = ["続きを進めてください。"]
+                relief = self.relief(member) if self.out_of_quota(member) else None
+                if relief is not None:
+                    self.hand_over(member, relief)
+                    parts = [request, handover(member.name, outcome), *self.briefing(relief, long), *parts]
+                    self.teamwork_lead = member = relief
+                elif long:
+                    parts.insert(0, request)
                 if long:
                     parts.append(f"まだ残りがあれば、今回も最後の行に「{tr(CONTINUE)}」とだけ書いてください。終わったら書かずに結果を返してください。")
                 elif helpers and rounds < HELP_ROUNDS:
@@ -2615,16 +2921,31 @@ class Team:
 
         return await asyncio.gather(*(ask(helper, task) for helper, task in requests))
 
-    async def coordinate(self, roles, instruction):
+    async def covered_stage(self, member, phase, prompt):
+        """Run a step that cannot be left out, with another AI when the assigned one has no allowance left."""
+        if self.out_of_quota(member) and (relief := self.relief(member)):
+            self.hand_over(member, relief)
+            member = relief
+        original = prompt
+        while True:
+            reply = await self.work_stage(member, phase, prompt)
+            relief = self.relief(member) if not reply and member.limited() else None
+            if relief is None:
+                return member, reply
+            self.hand_over(member, relief)
+            prompt = f"{original}\n\n{handover(member.name, member.turn_reply)}"
+            member = relief
+
+    async def coordinate(self, roles, instruction, *, note=""):
         planner, builder = roles.planner, roles.builder
         same = planner is builder
-        request = f"利用者の依頼\n{instruction}"
+        request = f"利用者の依頼\n{instruction}" + (f"\n\n{note}" if note else "")
         read_only = ("今は実行前の段階です。依頼された作業そのものはまだ行わず、後の実装段階に任せてください。"
                      "調査は読み取りのみで行い、ファイルや Git の状態に変更を加えないでください。"
                      "引き継ぐ文章には秘密情報や非表示の回答を含めないでください。")
         try:
             await self.everyone_idle()
-            plan = await self.work_stage(planner, "計画", f"{request}\n\n{read_only}\n"
+            planner, plan = await self.covered_stage(planner, "計画", f"{request}\n\n{read_only}\n"
                                          + ("実装担当として、目的・変更範囲・確認方法をレビュー役向けに整理してください。" if same else
                                             f"計画担当として、目的・変更範囲・手順・確認方法を整理してください。実装は @{builder.name} が行います。"
                                             "計画だけを読んで作業できるように、対象のファイルと前提を具体的に書いてください。") +
@@ -2632,18 +2953,19 @@ class Team:
                                          "質問への回答、引き継ぎ、コミットや push、作業の終了だけの依頼なら、"
                                          f"調査も計画もせずに「{tr(NO_PLAN)}」とだけ返してください。担当がすぐに行います。")
             if not plan:
-                show(tr("担当の計画を受け取れなかったため、チーム作業を終了しました"), kind="alert")
+                self.end_teamwork(tr("担当の計画を受け取れなかったため、チーム作業を終了しました"), planner)
                 return
             if plan.strip(" \n。.*「」“”\"").casefold() in {text.casefold() for text in variants(NO_PLAN)}:
                 show(tr("計画とレビューを省いて進めます"))
-                outcome = await self.work_stage(builder, TEAM_FINAL, f"{request}\n\n計画とレビューは省きました。"
+                builder, outcome = await self.covered_stage(builder, TEAM_FINAL, f"{request}\n\n計画とレビューは省きました。"
                                                 "頼まれたことだけをこの返信の中で終え、新しい作業を始めないでください。")
                 if not outcome:
-                    show(tr("担当の完了報告を受け取れなかったため、チーム作業を終了しました"), kind="alert")
+                    self.end_teamwork(tr("担当の完了報告を受け取れなかったため、チーム作業を終了しました"), builder)
                 return
             handoff = f"{request}\n\n担当 @{planner.name} の計画\n{plan}"
             reviews = []
-            for member in roles.reviewers:
+            reviewers = [member for member in roles.reviewers if member is not planner]
+            for member in reviewers:
                 opinion = await self.work_stage(member, "計画レビュー", f"{handoff}\n\n{read_only}\n"
                                                 "担当の計画をレビューし、不足・競合・確認が必要な点を根拠付きで返してください。"
                                                 "修正が不要な場合は、その理由を返してください。")
@@ -2651,19 +2973,19 @@ class Team:
                     reviews.append(f"@{member.name} のレビュー\n{opinion}")
                 else:
                     show(tr("@{0} のレビューを受け取れませんでした", member.name), kind="alert")
-            if roles.reviewers and not reviews:
-                show(tr("レビューを受け取れなかったため、実装に進まずチーム作業を終了しました"), kind="alert")
+            if reviewers and not reviews:
+                self.end_teamwork(tr("レビューを受け取れなかったため、実装に進まずチーム作業を終了しました"), *reviewers)
                 return
             prompt = "\n\n".join([handoff, *reviews,
                                   "利用者の依頼と作業先の規約を優先し、レビューの指摘を突き合わせて対応を決めてください。"
                                   "判断が必要な相違点は質問し、採用した指摘と判断理由を結果に含めてください。"
                                   "計画とレビューの読み取り専用の指定は、この段階で終わりです。計画の説明で止めず、実装担当として、"
                                   "ファイルの変更・コマンドの実行・Git の操作など、依頼の完了に必要な作業をこの返信の中で最後まで進めてください。"])
-            outcome = await self.work_stage(builder, TEAM_FINAL, prompt)
+            builder, outcome = await self.covered_stage(builder, TEAM_FINAL, prompt)
             if outcome:
                 show(tr("チーム作業を完了しました"))
             else:
-                show(tr("担当の完了報告を受け取れなかったため、チーム作業を終了しました"), kind="alert")
+                self.end_teamwork(tr("担当の完了報告を受け取れなかったため、チーム作業を終了しました"), builder)
         finally:
             self.teamwork_status = ""
             self.teamwork_task = None
@@ -2943,6 +3265,8 @@ class Team:
                 self.show_summary(text)
             case "/last":
                 self.show_last()
+            case "/queue":
+                self.manage_queue(text)
             case "/now":
                 self.start_now(text)
             case "/clear":
@@ -3466,17 +3790,22 @@ async def run(args, configuration, workspace, models, opened=None):
                 team.load_input_history(workspace.directory / "input-history.jsonl")
                 if workspace.resume:
                     team.restore_history()
+                    team.load_queue()
                 elif OUTPUT.interactive:
                     show(tr("入力して依頼  Tab 依頼先  / コマンド  @ 相手・ファイル  ! シェル  Shift+Tab 権限モード  Esc 中断  /help 使い方"),
                          kind="welcome")
                 else:
                     show(help_page())
+                if not workspace.resume and any(saved_queue.load(path) for path in workspace.resume_notebooks()[:2]
+                                                if path != notebook.path):
+                    show(tr("前回の会話に止まった依頼が残っています。/resume で会話を開くと再開できます"), kind="welcome")
                 for member in team.members.values():
                     team.start_member(member)
                 tasks = [asyncio.create_task(team.pump()), asyncio.create_task(team.refresh_quotas())]
                 try:
                     return await console(team, args)
                 finally:
+                    team.save_queue(closing=True)
                     for task in tasks:
                         task.cancel()
                     await asyncio.gather(*tasks, team.close(), return_exceptions=True)

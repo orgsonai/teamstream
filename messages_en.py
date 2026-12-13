@@ -477,6 +477,31 @@ TEXT = {
     "共有メモ": "Shared notes",
     "履歴": "History",
     "選択": "Choose",
+    "順番待ちを保存できません: {0}": "Could not save the queue: {0}",
+    "前回の依頼が{0}件止まっています。/queue で確認、/queue run で再開、/queue clear で取り消せます":
+        "Requests left from last time: {0}. /queue shows them, /queue run resumes them, /queue clear drops them",
+    "{0} は利用枠の上限に達しました。依頼を{1}件残しています。{2}枠が戻ってから続けるには /queue run":
+        "{0} has reached its usage limit. Requests kept: {1}. {2}/queue run continues once the limit has reset",
+    "{0} に続きを頼むには /queue run @{0}、": "/queue run @{0} lets {0} go on. ",
+    "{0} は{1}を {2:.0f}% 使いました": "{0} has used {2:.0f}% of its {1} limit",
+    "。チームの作業は区切りで {0} が引き継ぎます": ". {0} takes over team work at the next break",
+    "{0} の利用枠が足りないため、{1} が引き継ぎます": "{0} is short of its usage limit, so {1} takes over",
+    "利用枠が戻ったら /queue run で続けられます": "Once the limit has reset, /queue run continues",
+    "止まった依頼を{0}件再開します": "Resuming requests: {0}",
+    "{0}件は再開できません。宛先のAIが参加していないか、共有が OFF です。/queue run @name で別のAIに頼めます":
+        "Could not resume: {0}. Their AI is not connected, or sharing is OFF. /queue run @name gives them to another AI",
+    "（途中）": " (unfinished)",
+    "/queue、/queue run [@name]、/queue clear の形で指定してください": "Use /queue, /queue run [@name] or /queue clear",
+    "止まった依頼はありません": "No request was cut off",
+    "止まった依頼を{0}件取り消しました": "Dropped requests: {0}",
+    "止まった依頼  /queue run [@name] で再開、/queue clear で取り消し":
+        "Cut off  /queue run [@name] to resume, /queue clear to drop",
+    "作業中と順番待ち  Esc で取り消し": "Running and waiting  Esc to cancel",
+    "順番待ちの依頼はありません": "No request is waiting",
+    "前回の会話に止まった依頼が残っています。/resume で会話を開くと再開できます":
+        "The previous conversation still has requests that were cut off. Open it with /resume to go on",
+    " · 止まった依頼 {0}件 /queue": " · cut off: {0} /queue",
+    "依頼の一覧": "Requests",
 }
 
 PAGES = {
@@ -509,6 +534,9 @@ After starting, /help shows the following.
   /model [@name] [model]           change the model. Without one, choose from a list
   /effort [@name] [level]          change the effort. Without one, choose from a list
   /mode [@name] [plan | default | acceptEdits | auto]  change the permission mode
+  /queue                           show waiting requests, and those cut off by a restart or a usage limit
+  /queue run [@name]               resume the requests that were cut off. With @name, that AI goes on with them
+  /queue clear                     drop the requests that were cut off
   /now [@name]                     start a request now instead of waiting for another AI to finish
   /clear [@name]                   empty the context and start a new conversation
   /order [@name ...]               change the order of the AIs. Roles not set with /roles go to the first one. Without names, show the order
