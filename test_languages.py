@@ -67,6 +67,20 @@ class Languages(unittest.IsolatedAsyncioTestCase):
             for line in help_page().splitlines():
                 self.assertFalse(line.startswith("  /") and not line.isascii() and "  " not in line.strip(), line)
 
+    def test_every_readme_has_the_same_sections_and_commands(self):
+        def outline(name):
+            text = (FOLDER / name).read_text(encoding="utf-8")
+            lines = text.splitlines()
+            commands = {found for code in re.findall(r"`([^`\n]+)`", text) for found in re.findall(r"(?:^| )(/[a-z-]+|--[a-z-]+)", code)}
+            return ([line.split()[0] for line in lines if line.startswith("#")],
+                    sum(line.startswith("|") for line in lines), sum(line.startswith("- ") for line in lines), commands)
+
+        expected = outline("README.md")
+        for code in TRANSLATED:
+            with self.subTest(code=code):
+                self.assertEqual(outline(f"README.{code}.md"), expected)
+                self.assertNotRegex((FOLDER / f"README.{code}.md").read_text(encoding="utf-8").replace("日本語", ""), JAPANESE)
+
     def make_team(self):
         team = Team(self.path, Mock(), True, [("claude", Claude, []), ("codex", Codex, [])], self.path / "hook.sock")
         for member in team.members.values():

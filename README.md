@@ -1,5 +1,7 @@
 # Teamstream
 
+日本語 · [English](README.en.md) · [简体中文](README.zh.md)
+
 Claude Code、Codex、Google Antigravity CLI（agy）を同じ作業ディレクトリにつなぎ、一つの画面から使う端末用のアプリです。入力した依頼は選んだAIがそのまま実行し、必要なときだけ複数のAIで計画・レビュー・実装を引き継げます。AIの公開応答と利用者が入力した追記・判断が、同じ時系列に並びます。
 
 ## 起動
@@ -37,7 +39,7 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project \
 
 Claude Code と agy は、既定でそれぞれの自動承認モードで起動します。通常起動、`--resume`、`/join` に適用されます。安全と判断された操作はそのまま進み、個別確認が必要な操作は入力欄の上に表示されます。agy 側で別のモードを設定している場合は、その設定を使います。Codex は Codex 自身の設定に従います。今の権限モードは下部の各AIの行に出ます。起動時に `--no-auto` を付けると、その回は各CLI側の権限設定を使います。
 
-## 表示言語を切り替える (Language / 语言)
+## 表示言語を切り替える
 
 画面・ヘルプ・エラー文は日本語、英語、簡体字中国語で表示できます。既定は日本語です。
 
@@ -49,9 +51,6 @@ Claude Code と agy は、既定でそれぞれの自動承認モードで起動
 | `--lang en` | その回の起動だけ切り替えます。 |
 
 切り替えた後の次の依頼から、AIにもその言語で返信するように伝えます。すでに会話に出ている文章は元の言語のままです。共有メモのファイルに書く見出しや区分と、Teamstream がAIに渡す手順の文章は、どの言語でも日本語です。コマンドの名前と書式は全言語で共通です。設定は `$XDG_STATE_HOME/teamstream/settings.json` に保存します。
-
-In English: start with `--lang en`, or type `/lang en` to keep it. `/help` explains everything.
-中文：用 `--lang zh` 启动，或输入 `/lang zh` 保存设置。使用方法请见 `/help`。
 
 ## 依頼する
 
