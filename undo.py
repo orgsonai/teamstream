@@ -28,6 +28,8 @@ class Snapshot:
     head: str
     # Files and folders that are not in the tree although they may exist: ignored, very large, or another repository.
     left_out: frozenset[str] = frozenset()
+    # Those among them that Git does not ignore.
+    unrecorded: tuple[str, ...] = ()
 
     def covers(self, path):
         return path not in self.left_out and not any(
@@ -51,8 +53,10 @@ class Change:
 
 
 class Undo:
-    def __init__(self, cwd):
+    def __init__(self, cwd, *, private=True):
         self.cwd = cwd
+        # Whether the objects stay out of the repository. They are gone with the session then.
+        self.private = private
         self.folder = None
         self.objects = None
         self.lock = asyncio.Lock()
@@ -116,11 +120,14 @@ class Undo:
         if self.folder is not None:
             shutil.rmtree(self.folder, ignore_errors=True)
 
-    async def git(self, *args, index="index", data=None, success=(0,)):
-        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-        if self.objects is not None:
-            env.update(GIT_INDEX_FILE=str(self.folder / index), GIT_OBJECT_DIRECTORY=str(self.folder / "objects"),
-                       GIT_ALTERNATE_OBJECT_DIRECTORIES=str(self.objects))
+    async def git(self, *args, index="index", data=None, success=(0,), extra=None):
+        """Run Git with an index of our own, or with the one of the repository if index is None."""
+        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", **(extra or {})}
+        if self.objects is not None and index is not None:
+            env["GIT_INDEX_FILE"] = str(self.folder / index)
+            if self.private:
+                env.update(GIT_OBJECT_DIRECTORY=str(self.folder / "objects"),
+                           GIT_ALTERNATE_OBJECT_DIRECTORIES=str(self.objects))
         process = await asyncio.create_subprocess_exec(
             "git", "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.safecrlf=false", *args,
             cwd=self.cwd, env=env, stdin=asyncio.subprocess.DEVNULL if data is None else asyncio.subprocess.PIPE,
@@ -159,7 +166,7 @@ class Undo:
         if await self.git("ls-files", "-z", "--", "."):
             await self.git("add", "-u", "--", ".")
         left_out = set(await self.names("--ignored", "--directory"))
-        added = []
+        added, unrecorded = [], []
         for name in await self.names():
             path = self.cwd / name
             try:
@@ -170,9 +177,10 @@ class Undo:
                 added.append(os.fsencode(name) + b"\0")
             else:
                 left_out.add(name)
+                unrecorded.append(name)
         await self.git("update-index", "--add", "--remove", "-z", "--stdin", data=b"".join(added))
         tree = (await self.git("write-tree")).decode().strip()
-        return Snapshot(tree, head, frozenset(left_out))
+        return Snapshot(tree, head, frozenset(left_out), tuple(unrecorded))
 
     async def changes(self, before, after):
         output = await self.git("diff-tree", "-r", "-z", "--no-renames", "--relative", before.tree, after.tree)

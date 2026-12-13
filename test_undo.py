@@ -12,7 +12,7 @@ import undo
 from undo import Undo
 
 
-class UndoRequests(unittest.IsolatedAsyncioTestCase):
+class GitProject(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         folder = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(folder.cleanup)
@@ -50,6 +50,8 @@ class UndoRequests(unittest.IsolatedAsyncioTestCase):
     def read(self, name):
         return (self.cwd / name).read_text()
 
+
+class UndoRequests(GitProject):
     async def settle(self):
         for task in tuple(self.undo.tasks):
             await task

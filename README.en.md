@@ -278,6 +278,26 @@ Use `/parallel @name --read-only <text>` to run investigations side by side. If 
 
 All AIs use the same working directory. Within one Teamstream the turns of the AIs run one at a time, individual requests included. An AI that waits for your answer or approval gives up its place, so another one can work first; if you answer meanwhile, two AIs may run at the same time. Use `/now` to start a request without waiting for another AI. If you edit the same files from another terminal or app, choose the moment with care.
 
+### Change the same files side by side
+
+`/worktree [@name] <text>` makes a copy of the project (a git worktree) and carries out the request there. Meanwhile the other AIs and you can go on in the project itself. The project has to be a Git repository, and Git 2.40 or later is needed.
+
+| Input | What it does |
+| --- | --- |
+| `/worktree @claude Fix the settings screen` | Another Claude Code named `claude-w1` works in the copy. Up to 4 can run at the same time. |
+| `@claude-w1 <text>` | Sends an additional instruction to it while it works. |
+| `/worktree` | Shows the copies that are left and where they are. |
+| `/worktree merge N` | Merges the changes of a copy that is left into the project. |
+| `/worktree drop N` | Discards a copy that is left, together with its changes. |
+
+The copy starts from the current state, uncommitted changes included. A newly started AI of the same type does the work, with the same model and permission mode. It does not know the conversation so far, so write what it needs into the request.
+
+When the work is done, the changes are merged at the next break of the other AIs, and the copy is removed. They are not committed, and `/undo run` takes them back. If the same places changed in the project too, the same AI first brings both sides together in the copy. Marks of a conflict are never written to the files of the project.
+
+- **What the copy lacks:** files that Git ignores, such as installed packages and settings. Tests and builds may not run there.
+- **When it stops early:** a copy with changes is kept. `/worktree` shows it, also after quitting and restarting.
+- **What is written to the repository:** the data about the copy and the contents of files used for comparing go into `.git`. No branch is created.
+
 ### When the usage limit runs short
 
 You are told once when 90% of the 5-hour window or 98% of the weekly window is used.

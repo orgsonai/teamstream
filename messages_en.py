@@ -1,6 +1,54 @@
 """English texts. The key is the Japanese text in the source, with its numbered fields."""
 
 TEXT = {
+    "別フォルダで作業中のAIのモデルは変えられません":
+        "The model of an AI in a separate folder cannot be changed",
+    "{0} は別フォルダの依頼専用です。追加の指示は @{0} <text> で送ってください":
+        "{0} is there only for the request in its separate folder. Add instructions with @{0} <text>",
+    "未取り込み":
+        "not merged",
+    "別フォルダの作業":
+        "Work in separate folders",
+    "/worktree merge N で作業先に取り込む · /worktree drop N で捨てる":
+        "/worktree merge N brings it into the project · /worktree drop N discards it",
+    "別フォルダの作業はありません。始めるには /worktree [@name] <text>":
+        "There is no work in separate folders. Start some with /worktree [@name] <text>",
+    "/worktree で番号を確認して、/worktree {0} N で指定してください":
+        "See the numbers with /worktree, then use /worktree {0} N",
+    "{0} が作業中です。止めるには /stop @{0}":
+        "{0} is still working. Stop it with /stop @{0}",
+    "作業先に参加しているAIを指定してください":
+        "Name an AI that takes part in the project",
+    "別フォルダで同時に作業できるのは{0}件までです":
+        "At most {0} requests can run in separate folders at the same time",
+    "別フォルダ #{0} を捨てました":
+        "Discarded separate folder #{0}",
+    "別フォルダの作業を始められませんでした":
+        "Could not start the work in a separate folder",
+    "{0} が別フォルダで始めます {1}":
+        "{0} starts in a separate folder {1}",
+    "変更は別フォルダに残しています。取り込むには /worktree merge {0}、捨てるには /worktree drop {0}\n{1}":
+        "The changes are kept in the separate folder. Merge them with /worktree merge {0} or discard them with /worktree drop {0}\n{1}",
+    "{0} の作業が途中で終わりました":
+        "The work of {0} ended early",
+    "{0} の作業が終わりました。ファイルの変更はありません":
+        "{0} has finished without changing any files",
+    "同じ箇所が作業先でも変わっていました。{0} が別フォルダで直します: {1}":
+        "The same places changed in the project too. {0} sorts it out in the separate folder: {1}",
+    "競合の印が残っています: {0}":
+        "There are still conflict marks in: {0}",
+    "別フォルダ #{0} の変更は、作業先の作業の区切りで取り込みます":
+        "The changes of separate folder #{0} are merged at the next break of the work in the project",
+    "別フォルダ #{0} の変更を作業先に取り込みました（{1}ファイル）。取り消すには /undo run":
+        "Merged the changes of separate folder #{0} into the project ({1} files). /undo run takes them back",
+    "別フォルダ #{0} の変更は、すでに作業先にあります":
+        "The project already has the changes of separate folder #{0}",
+    "取り込めなかったファイル: {0}":
+        "Files that could not be merged: {0}",
+    "同じ箇所が作業先でも変わっていました。次のファイルの印を直してから、もう一度 /worktree merge {0} を使ってください: {1}\n{2}":
+        "The same places changed in the project too. Resolve the marks in these files, then use /worktree merge {0} again: {1}\n{2}",
+    "取り込んでいない別フォルダの作業が{0}件あります。/worktree で確認できます":
+        "Work in {0} separate folders has not been merged. See /worktree",
     "{0} の作業が終わりました":
         "{0} has finished",
     "{0} の作業が止まりました":
@@ -579,6 +627,8 @@ After starting, /help shows the following.
                                    pauses after 50 turns by default. E.g. /long unlimited <text>, /long max=100 <text>
   /parallel @name --read-only <text>  ask for a read-only investigation alongside other work
   /parallel @name path -- <text>   give an AI its own paths, so that separate parts run side by side
+  /worktree [@name] <text>         work side by side in a copy of the project and merge the changes at the end, even in the same files
+  /worktree | /worktree merge N | /worktree drop N  show the copies that are left, merge one or discard it
   /note <text>                     write to the shared notes
   /decide <text>                   record a decision of yours
   /interrupt [@name] <text>        interrupt the AI and put this request first

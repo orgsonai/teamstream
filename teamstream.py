@@ -38,6 +38,7 @@ from quotas import HANDOVER_AT, USAGE_STYLES, WINDOW_SECONDS, agy_groups, agy_qu
 from questions import Question, QuestionPicker, text_questions
 import saved_queue
 from undo import Undo
+from worktrees import Worktree
 from closing import closing_request
 from overview import TIMELINE_REPLIES, exchanges, overview, timeline
 from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, DIFF_STYLES, Display, Entry, Line, split_memos, visible, wrap
@@ -89,6 +90,10 @@ USAGE_LABELS = {"5h": "5h使用率", "週": "週次使用率"}
 SHARED_QUOTA = {"claude", "codex"}
 LIMIT_PAUSE = 3600
 UNDO_NAMES = 50
+MAX_WORKTREES = 4
+MERGE_ROUNDS = 3
+# The step of an AI that works on its own copy of the project.
+COPY_STAGE = "別フォルダ"
 CONTINUE_GUIDE = ("前回はこの依頼の途中で止まりました。済んだ作業があるかもしれません。"
                   "ファイルと Git の状態で確かめ、やり直さずに残りを進めてください。")
 MAX_INSTRUCTION_BYTES = 200_000
@@ -172,6 +177,8 @@ COMMAND_HELP = """Teamstream 共有メモ
                                    省略すると50回で一度止まる。例 /long unlimited <text>、/long max=100 <text>
   /parallel @name --read-only <text>  並行で読み取り専用の調査を依頼する
   /parallel @name path -- <text>   担当パスを指定し、重ならない分担を並行実行する
+  /worktree [@name] <text>         作業先のコピーで並行して進め、終わったら変更を作業先に取り込む。同じファイルも同時に変えられる
+  /worktree | /worktree merge N | /worktree drop N  残っているコピーを表示する、取り込む、捨てる
   /note <text>                     共有メモに書く
   /decide <text>                   利用者の判断を記録する
   /interrupt [@name] <text>        宛先の作業を中断し、依頼を優先する
@@ -340,7 +347,7 @@ class TeamTurn:
     long: bool = False
 
     def is_final(self):
-        return self.phase == TEAM_FINAL or self.phase == TOGETHER and not self.requests and not (
+        return self.phase in {TEAM_FINAL, COPY_STAGE} or self.phase == TOGETHER and not self.requests and not (
             self.long and wants_to_continue(self.reply.decode("utf-8", errors="ignore")))
 
     def capture(self, text):
@@ -484,11 +491,17 @@ class Notebook:
 
 
 class Member:
-    def __init__(self, team, name, adapter, command):
+    def __init__(self, team, name, adapter, command, worktree=None):
         self.team = team
         self.name = name
         self.hook_id = None
-        self.agent = adapter(command, team.cwd, self.emit)
+        self.launch = command
+        # An AI with a copy of the project is there for one request: it has its own turns and is not saved.
+        self.worktree = worktree
+        self.gate = WorkGate() if worktree else team.turn_lock
+        self.workspace = None if worktree else team.workspace
+        self.first_mode = None
+        self.agent = adapter(command, worktree.cwd if worktree else team.cwd, self.emit)
         self.color = COLORS[adapter.provider]
         self.model = None
         self.quota = {}
@@ -519,7 +532,7 @@ class Member:
         self.operations = []
         self.operation = ""
         self.last_reply = None
-        if team.workspace:
+        if self.workspace:
             saved = team.workspace.data["participants"].get(name, {})
             self.agent.previous_session = saved.get("session")
             self.agent.requested_model = saved.get("requested_model")
@@ -554,6 +567,9 @@ class Member:
     async def run(self):
         try:
             await self.agent.open()
+            if self.first_mode is not None:
+                with suppress(ProtocolError, TimeoutError):
+                    await self.agent.set_mode(self.first_mode)
             self.ready = True
             self.team.quota_changed.set()
             self.say(tr("会話を再開しました") if self.agent.previous_session else tr("接続しました"))
@@ -582,11 +598,11 @@ class Member:
                     return (self.prompts and self.prompts[0] is prompt and generation == self.team.stop_generation
                             and (not isinstance(prompt, DelegatedTurn) or prompt.generation == self.team.generation))
 
-                self.ticket = await self.team.turn_lock.acquire(scope, is_current, lambda: self.forced)
+                self.ticket = await self.gate.acquire(scope, is_current, lambda: self.forced)
                 self.waiting_for_workspace = False
                 if self.ticket is None:
                     continue
-                if not scope.read_only:
+                if not scope.read_only and self.worktree is None:
                     self.undoing = await self.team.undo.begin(self.request_text(prompt))
                 await self.steer_idle.wait()
                 if not is_current():
@@ -635,7 +651,7 @@ class Member:
         # First, so that the state of the files is noted before the next turn starts.
         self.team.undo.end(self.undoing)
         self.undoing = None
-        self.team.turn_lock.release(self.ticket)
+        self.gate.release(self.ticket)
         self.ticket = None
 
     @staticmethod
@@ -660,7 +676,8 @@ class Member:
                 team_turn.finish(False)
             return
         self.turn += 1
-        self.team.last_worker = self.name
+        if self.worktree is None:
+            self.team.last_worker = self.name
         self.used = 0
         self.work_scope = team_turn.scope if team_turn else scope or WorkScope()
         self.delegated = delegated
@@ -707,7 +724,7 @@ class Member:
                 self.sent_rules = rules
             if self.reapply_context and not native_command:
                 self.reapply_context = False
-                if self.team.workspace:
+                if self.workspace:
                     self.remember("compact_context", "no")
             # agy may acknowledge the original request before the steered reply streams.
             while self.interjections:
@@ -736,7 +753,8 @@ class Member:
             self.say(tr("作業を終了しました: {0}", error or tr("応答なし")), "alert")
             if limit_reached(str(error)):
                 self.hit_limit()
-                self.team.pause_requests(self, current=team_turn is None)
+                if self.worktree is None:
+                    self.team.pause_requests(self, current=team_turn is None)
         finally:
             if time.monotonic() - self.started > BELL_AFTER and not any(
                     other.active for other in self.team.members.values() if other is not self):
@@ -830,7 +848,7 @@ class Member:
         if team_turn is not None and not team_turn.is_final():
             OUTPUT.settle(self.name, "stage", tr("{0} の{1}{2}", self.name, tr(team_turn.phase), details))
             return
-        title = tr("チームの結果 · {0}", self.name) if team_turn is not None else tr("{0} の回答", self.name)
+        title = tr("チームの結果 · {0}", self.name) if team_turn is not None and self.worktree is None else tr("{0} の回答", self.name)
         OUTPUT.settle(self.name, "reply", title + details)
 
     async def clear(self):
@@ -844,8 +862,8 @@ class Member:
             self.introduced = self.reapply_context = False
             self.sent_rules = ""
             self.context_used = None
-            if self.team.workspace:
-                self.team.workspace.forget(self.name, "session", "compact_context")
+            if self.workspace:
+                self.workspace.forget(self.name, "session", "compact_context")
             self.say(tr("新しい会話を始めました。以前の会話の文脈は引き継ぎません"), "system")
         except TurnInterrupted:
             self.say(tr("新しい会話への切り替えを中断しました"), "system")
@@ -866,7 +884,7 @@ class Member:
             await self.agent.compact()
             compacted = True
             self.reapply_context = True
-            if self.team.workspace:
+            if self.workspace:
                 self.remember("compact_context", "yes")
             self.say(tr("会話を圧縮しました"), "system")
         except TurnInterrupted:
@@ -1128,7 +1146,7 @@ class Member:
                 if self.model != value:
                     self.context_size = self.context_used = None
                 self.model = value
-                if self.team.workspace:
+                if self.workspace:
                     self.remember("model", value)
             case "quota_resets":
                 self.quota_resets.update(value)
@@ -1142,7 +1160,7 @@ class Member:
                     self.context_used = used
                 if type(size) is int and size > 0:
                     self.context_size = size
-            case "session" if self.team.workspace and self.active and not self.compacting:
+            case "session" if self.workspace and self.active and not self.compacting:
                 self.remember("session", value)
             case "approval":
                 self.team.approval(self, *value)
@@ -1162,7 +1180,7 @@ class Member:
 
     def remember(self, field, value):
         try:
-            self.team.workspace.remember(self.name, field, value)
+            self.workspace.remember(self.name, field, value)
         except OSError as error:
             self.say(tr("会話情報を保存できません: {0}", error), "system")
 
@@ -1213,7 +1231,7 @@ class Member:
             line_start = pending.rfind("\n", 0, marker.start()) + 1
             standalone = not pending[line_start:marker.start()].strip()
             # The steps of a team pass the work on themselves. Only a turn with room for it may ask for help.
-            passive = self.delegated or self.team_turn is not None and not self.team_turn.room
+            passive = self.delegated or self.worktree is not None or self.team_turn is not None and not self.team_turn.room
             kind = "AI依頼" if target and standalone and not passive else "AIメモ"
             if self.team.publish(self.name, kind, target, body):
                 self.posted = True
@@ -1276,6 +1294,7 @@ class Team:
         self.shell_tasks = set()
         self.answer_history = deque(maxlen=VISIBLE_HISTORY_LIMIT)
         self.members = {}
+        self.worktrees_folder = (workspace.directory if workspace else hook_socket.parent) / "worktrees"
         self.member_tasks = {}
         self.command_tasks = set()
         self.stopping = set()
@@ -1306,11 +1325,12 @@ class Team:
         self.timeline_replies = TIMELINE_REPLIES
         self.quota_changed = asyncio.Event()
         self.undo = Undo(cwd)
+        self.starting_worktrees = 0
         for name, adapter, command in configuration:
             self.members[name] = self.make_member(name, adapter, command)
 
-    def make_member(self, name, adapter, command):
-        member = Member(self, name, adapter, command)
+    def make_member(self, name, adapter, command, worktree=None):
+        member = Member(self, name, adapter, command, worktree)
         if adapter is Claude:
             member.hook_id = f"{name}:{secrets.token_hex(8)}"
             member.agent.command = command + claude_flags(self.hook_socket, member.hook_id, auto=self.claude_auto)
@@ -1339,10 +1359,14 @@ class Team:
         chosen = self.members.get(self.lead_name)
         if chosen is not None and not chosen.agent.closed:
             return chosen
-        return next((member for member in self.members.values() if not member.agent.closed), None)
+        return next(iter(self.connected()), None)
+
+    def regulars(self):
+        """Everybody who works in the project itself, not in a copy of it."""
+        return [member for member in self.members.values() if member.worktree is None]
 
     def connected(self):
-        return [member for member in self.members.values() if not member.agent.closed]
+        return [member for member in self.regulars() if not member.agent.closed]
 
     def targets(self):
         """Every AI that receives input without an address."""
@@ -1446,6 +1470,8 @@ class Team:
             show("\n".join([title, *(f"  {value}  {detail}".rstrip() for value, detail in items)]))
 
     async def apply_setting(self, member, command, value):
+        if member.worktree is not None and command == "/model":
+            raise ValueError(tr("別フォルダで作業中のAIのモデルは変えられません"))
         if command == "/mode":
             mode = next((mode for mode in MODES if mode.casefold() == value.replace("-", "").casefold()), None)
             if mode is None:
@@ -1456,7 +1482,7 @@ class Team:
         elif command == "/model":
             await member.agent.set_model(value)
             if self.workspace:
-                self.workspace.set_roster(self.members, {member.name: member.agent.provider}, {member.name: value})
+                self.workspace.set_roster(self.names_in_order(), {member.name: member.agent.provider}, {member.name: value})
             show(tr("{0} のモデル {1}", member.name, member.model or value))
         elif member.agent.provider == "claude":
             member.enqueue_prompt(f"/effort {value}")
@@ -1551,22 +1577,23 @@ class Team:
 
     def reorder(self, text):
         """Set the order used by the status, the target rotation and the choice of a team's owner."""
-        names = list(self.members)
+        names = self.names_in_order()
         if text == "next":
             names = names[1:] + names[:1]
         elif text:
             first = list(dict.fromkeys(name.removeprefix("@") for name in text.split()))
-            if unknown := [name for name in first if name not in self.members]:
+            if unknown := [name for name in first if name not in names]:
                 show(tr("参加者が見つかりません: {0}", tr("、").join(unknown)))
                 return
             names = first + [name for name in names if name not in first]
-        if names != list(self.members):
+        if names != self.names_in_order():
             if self.lead is not None:
                 self.lead_name = self.lead.name
-            self.members = {name: self.members[name] for name in names}
+            copies = [name for name in self.members if name not in names]
+            self.members = {name: self.members[name] for name in [*names, *copies]}
             if self.workspace:
                 try:
-                    self.workspace.set_roster(self.members)
+                    self.workspace.set_roster(names)
                 except OSError as error:
                     show(tr("優先順を保存できません: {0}", error))
         show(tr("AIの優先順 {0}", ' → '.join(names)))
@@ -1601,7 +1628,7 @@ class Team:
                         raise ValueError(tr("/roles plan=claude review=agy,codex build=codex の形で指定してください"))
                     if role == "review" and people == ["none"]:
                         people = []
-                    if unknown := [name for name in people if name not in self.members]:
+                    if unknown := [name for name in people if name not in self.names_in_order()]:
                         raise ValueError(tr("参加者が見つかりません: {0}", tr("、").join(unknown)))
                     if role != "review" and len(people) != 1:
                         raise ValueError(tr("{0}は1人を指定してください", tr(ROLE_LABELS[role])))
@@ -1617,7 +1644,7 @@ class Team:
         self.roles = roles
         if self.workspace:
             try:
-                self.workspace.set_roster(self.members, roles=roles)
+                self.workspace.set_roster(self.names_in_order(), roles=roles)
             except OSError as error:
                 show(tr("担当を保存できません: {0}", error))
         if self.connected():
@@ -1778,7 +1805,7 @@ class Team:
             if adapter is Acp:
                 self.workspace.save_acp_launches({name: command})
             self.workspace.set_roster(
-                [*self.members, name], {name: adapter.provider}, {name: model} if model else None,
+                [*self.names_in_order(), name], {name: adapter.provider}, {name: model} if model else None,
             )
         member = self.make_member(name, adapter, command)
         if model and not self.workspace:
@@ -1797,7 +1824,7 @@ class Team:
         if member is None:
             raise ValueError(tr("参加者が見つかりません: {0}", name))
         if self.workspace:
-            self.workspace.set_roster(item for item in self.members if item != name)
+            self.workspace.set_roster(item for item in self.names_in_order() if item != name)
         del self.members[name]
         self.remove_interactions(member)
         member.inbox.clear()
@@ -1815,7 +1842,7 @@ class Team:
 
     def roster_changed(self, joined=None):
         if self.enabled:
-            names = tr("、").join(self.members)
+            names = tr("、").join(self.names_in_order())
             note = Note("Teamstream", "参加者更新", None, names)
             for member in self.members.values():
                 if member is not joined:
@@ -1837,7 +1864,7 @@ class Team:
                 show(tr("メモは空白を除いて1〜600 UTF-8バイトで入力してください"))
             return
         recipient = self.members.get(target)
-        if target is not None and (recipient is None or target == author):
+        if target is not None and (recipient is None or delegation and recipient.worktree is not None or target == author):
             show(tr("[{0}] {1}の宛先を確認してください @{2}", author, tr("AI依頼") if delegation else tr("メモ"), target))
             return
         fingerprint = (author, target, body, actor.turn if delegation else None)
@@ -2117,7 +2144,7 @@ class Team:
         request = Approval(member, description, respond, protocol_id, tool, always)
         self.approvals[number] = request
         if member.ticket is not None:
-            self.turn_lock.pause(member.ticket)
+            member.gate.pause(member.ticket)
         if not OUTPUT.interactive:
             self.show_approval(number, request)
         OUTPUT.bell(tr("{0} が承認を待っています", member.name))
@@ -2166,7 +2193,7 @@ class Team:
 
     def resume_after_wait(self, member):
         if member.ticket is not None and not self.waits_for_user(member):
-            self.turn_lock.resume(member.ticket)
+            member.gate.resume(member.ticket)
 
     def pass_questions(self, member, instruction):
         """Close the member's questions and refuse its pending operations for a new instruction.
@@ -2256,7 +2283,7 @@ class Team:
         request = QuestionRequest(member, questions, respond, protocol_id, {}, team_turn, dismiss)
         self.questions[number] = request
         if protocol_id is not None and member.ticket is not None:
-            self.turn_lock.pause(member.ticket)
+            member.gate.pause(member.ticket)
         if OUTPUT.interactive:
             OUTPUT.bell(tr("{0} が質問への回答を待っています", member.name))
             for index in range(len(questions)):
@@ -2391,7 +2418,7 @@ class Team:
             return
         # Later stages read the instruction from the decisions, so only the last one needs a retry.
         self.teamwork_decisions.append(line)
-        names = [member.name] if member is not None else list(self.members)
+        names = [member.name] if member is not None else self.names_in_order()
         self.record_instruction(names, line, raw_input=line)
         if member is not None and member.can_interject():
             member.interject(line, requeue=last)
@@ -2515,7 +2542,7 @@ class Team:
         """Let the team work on one request: freely together, or in the fixed steps of /team."""
         if not self.valid_instruction(instruction):
             return
-        available = [member for member in self.members.values() if not member.agent.closed]
+        available = self.connected()
         if owner is not None and owner not in available:
             show(tr("担当 @{0} の接続は終了しました", owner.name))
             return
@@ -2623,7 +2650,7 @@ class Team:
 
     def waiting_requests(self):
         """What runs or waits now, in the order in which it goes on after a restart."""
-        members = self.members.values()
+        members = self.regulars()
         found = [self.saved_prompt(member, member.current, started=True) for member in members
                  if member.current is not None and not member.interrupt_requested]
         if self.teamwork_task is not None and self.teamwork_job is not None:
@@ -2857,7 +2884,7 @@ class Team:
                 result.cancel()
 
     async def everyone_idle(self):
-        while self.turn_lock.locked() or any(member.has_work() for member in self.members.values()):
+        while self.turn_lock.locked() or any(member.has_work() for member in self.regulars()):
             await asyncio.sleep(0.1)
 
     def briefing(self, member, long):
@@ -3110,7 +3137,7 @@ class Team:
             if name in self.members:
                 targets.append(self.members[name])
             elif name == "all":
-                targets.extend(self.members.values())
+                targets.extend(self.regulars())
             else:
                 break
             rest = rest[match.end():]
@@ -3130,7 +3157,7 @@ class Team:
             closing = closing_request(rest)
             if closing == "stop":
                 self.keep_input(line)
-                if set(targets) == set(self.members.values()):
+                if set(targets) == set(self.regulars()):
                     self.stop_all()
                     return
                 for member in targets:
@@ -3139,11 +3166,13 @@ class Team:
                 self.finish(rest, targets[0], raw_input=line)
             else:
                 self.submit(targets, rest, raw_input=line)
-        elif targets == list(self.members.values()) and len(targets) > 1:
+        elif targets == self.regulars() and len(targets) > 1:
             self.audience = "each"
             show(tr("そのまま入力した依頼を全員に送り、別々の回答をもらいます"))
         elif len(targets) > 1:
             show(tr("依頼先は1人か @all を指定してください"))
+        elif targets[0].worktree is not None:
+            show(tr("{0} は別フォルダの依頼専用です。追加の指示は @{0} <text> で送ってください", targets[0].name))
         else:
             self.audience = "one"
             self.lead_name = targets[0].name
@@ -3198,7 +3227,7 @@ class Team:
         if text not in {"", "run", "redo"}:
             show(tr("/undo、/undo run、/undo redo のどれかを指定してください"))
             return
-        if self.teamwork_task is not None or any(member.active for member in self.members.values()):
+        if self.teamwork_task is not None or any(member.active for member in self.regulars()):
             show(tr("AIの作業が終わってから /undo を使ってください"))
             return
         # The last state of the files may still be on its way.
@@ -3239,6 +3268,170 @@ class Team:
         if kept:
             rows.append(tr("後から変わったか、記録の対象外のため、触らなかったファイル: {0}", tr("、").join(kept[:UNDO_NAMES])))
         show("\n".join(rows) or tr("ファイルはすでにその状態です"), kind="alert" if kept else "system")
+
+    def names_in_order(self):
+        return [member.name for member in self.regulars()]
+
+    def manage_worktrees(self, text, raw_input):
+        """A request on a copy of the project, or one of the copies that are left."""
+        left = Worktree.load(self.cwd, self.worktrees_folder)
+        busy = {member.worktree.number: member for member in self.members.values() if member.worktree is not None}
+        if not text:
+            rows = [f"{number}  @{tree.data['author']} · " + (tr("作業中") if number in busy else tr("未取り込み"))
+                    + f"  {tree.path}\n   {' '.join(tree.data['request'].split())[:200]}" for number, tree in left.items()]
+            show_page(tr("別フォルダの作業"), "\n".join(
+                [*rows, "", tr("/worktree merge N で作業先に取り込む · /worktree drop N で捨てる")] if rows else
+                [tr("別フォルダの作業はありません。始めるには /worktree [@name] <text>")]))
+            return
+        if found := re.fullmatch(r"(merge|drop)(?:\s+#?([0-9]{1,3}))?", text):
+            number = int(found[2] or 0)
+            if number not in left:
+                show(tr("/worktree で番号を確認して、/worktree {0} N で指定してください", found[1]))
+            elif number in busy:
+                show(tr("{0} が作業中です。止めるには /stop @{0}", busy[number].name))
+            elif found[1] == "merge":
+                self.run_task(self.merge_left_worktree(left[number]))
+            else:
+                self.run_task(self.drop_worktree(left[number]))
+            return
+        try:
+            source, instruction = self.addressed(text)
+            if source.worktree is not None or source.agent.closed:
+                raise ValueError(tr("作業先に参加しているAIを指定してください"))
+        except ValueError as error:
+            show(str(error))
+            return
+        if not self.valid_instruction(instruction):
+            return
+        if len(busy) + self.starting_worktrees >= MAX_WORKTREES:
+            show(tr("別フォルダで同時に作業できるのは{0}件までです", MAX_WORKTREES))
+            return
+        self.run_task(self.work_in_worktree(source, instruction, raw_input))
+
+    async def drop_worktree(self, tree):
+        await tree.remove()
+        show(tr("別フォルダ #{0} を捨てました", tree.number))
+
+    async def work_in_worktree(self, source, instruction, raw_input):
+        """Let another AI of the same type do a request in a copy of the project and merge the result."""
+        generation = self.stop_generation
+        self.starting_worktrees += 1
+        try:
+            tree = await Worktree.create(self.cwd, self.worktrees_folder, source.name, instruction)
+        finally:
+            self.starting_worktrees -= 1
+        name = f"{source.name[:19]}-w{tree.number}"
+        if generation != self.stop_generation or name in self.members or name in self.member_tasks:
+            await tree.remove()
+            show(tr("別フォルダの作業を始められませんでした"), kind="alert")
+            return
+        member = self.make_member(name, type(source.agent), source.launch, tree)
+        member.agent.requested_model = source.agent.requested_model
+        member.model = source.agent.requested_model
+        member.first_mode = source.permission_mode if source.permission_mode in MODES else None
+        self.members[name] = member
+        self.start_member(member)
+        self.record_instruction([name], instruction, raw_input=raw_input)
+        show(tr("{0} が別フォルダで始めます {1}", name, tree.path))
+        finished = False
+        try:
+            finished = await self.finish_worktree(tree, instruction, generation, member)
+        finally:
+            worker = self.member_tasks.get(name)
+            if self.members.get(name) is member:
+                member.boundary()
+                del self.members[name]
+            self.remove_interactions(member)
+            self.stop_member(name)
+            if worker is not None:
+                await asyncio.wait((worker,))
+            if not finished:
+                # Nothing worth keeping if the AI did not get to change anything.
+                with suppress(OSError, TimeoutError, ValueError):
+                    finished = not await tree.changed()
+            if finished:
+                await tree.remove()
+            else:
+                await tree.close()
+                show(tr("変更は別フォルダに残しています。取り込むには /worktree merge {0}、捨てるには /worktree drop {0}\n{1}",
+                        tree.number, tree.path), kind="alert")
+
+    async def finish_worktree(self, tree, instruction, generation, member):
+        guide = (f"あなたは作業先のコピー（{tree.cwd}）で作業しています。ほかのAIは元の作業先（{self.cwd}）で並行して作業しています。\n"
+                 "ファイルの変更はこのコピーの中だけで行ってください。終わると、変更は Teamstream が元の作業先に取り込みます。\n"
+                 "コミット、ブランチの切り替え、push はしないでください。\n"
+                 "Git が無視するファイル（依存パッケージ、設定、ビルド結果など）はコピーにありません。必要なら元の作業先のものを読み取りだけで参照してください。")
+        reply = await self.work_stage(member, COPY_STAGE, f"{guide}\n\n利用者の依頼\n{instruction}", side_by_side=True)
+        for attempt in range(MERGE_ROUNDS):
+            if not reply:
+                show(tr("{0} の作業が途中で終わりました", member.name), kind="alert")
+                return False
+            if not await tree.changed():
+                show(tr("{0} の作業が終わりました。ファイルの変更はありません", member.name))
+                return True
+            merge = await self.merge_worktree(tree, instruction, lambda: generation == self.stop_generation)
+            if merge is None:
+                return False
+            if not merge.conflicts:
+                self.report_merge(tree, merge, reply)
+                return not merge.kept
+            if attempt + 1 < MERGE_ROUNDS:
+                show(tr("同じ箇所が作業先でも変わっていました。{0} が別フォルダで直します: {1}", member.name, tr("、").join(merge.conflicts)))
+                reply = await self.work_stage(
+                    member, COPY_STAGE, "あなたの作業中に、元の作業先でも同じファイルが変わりました。コピーに元の作業先の最新の変更を合わせましたが、"
+                    "次のファイルは自動でまとめられませんでした。\n" + "\n".join(merge.conflicts) + "\n\n"
+                    "「<<<<<<<」から「=======」までが元の作業先の変更、「>>>>>>>」までがあなたの変更です。両方の意図を残してまとめ、印をすべて消してください。"
+                    "片方だけが削除または追加したファイルには印がありません。残すかどうかを決めてください。"
+                    "ほかのファイルとのつじつまも確かめ、最後に結果を短く返してください。", side_by_side=True)
+        return False
+
+    async def merge_worktree(self, tree, request, still_needed=lambda: True):
+        """Merge while nobody works in the project. Returns None if that is not possible now."""
+        if unresolved := tree.unresolved():
+            show(tr("競合の印が残っています: {0}", tr("、").join(unresolved)), kind="alert")
+            return None
+        if self.turn_lock.locked():
+            show(tr("別フォルダ #{0} の変更は、作業先の作業の区切りで取り込みます", tree.number))
+        ticket = await self.turn_lock.acquire(WorkScope(), still_needed)
+        if ticket is None:
+            return None
+        undoing = None
+        try:
+            undoing = await self.undo.begin(request)
+            return await tree.merge()
+        finally:
+            self.undo.end(undoing)
+            self.turn_lock.release(ticket)
+
+    def report_merge(self, tree, merge, reply=""):
+        author = tree.data["author"]
+        if merge.done:
+            show(tr("別フォルダ #{0} の変更を作業先に取り込みました（{1}ファイル）。取り消すには /undo run", tree.number, len(merge.done)))
+            names = "\n".join(merge.done[:UNDO_NAMES]) + ("\n…" if len(merge.done) > UNDO_NAMES else "")
+            result = f"\n\n結果の報告\n{MARKER.sub('', reply).strip()[-2000:]}" if reply else ""
+            for member in self.regulars():
+                member.shell_results.append(
+                    f"$ /worktree merge\n@{author} と同じ種類のAIが別フォルダで進めた依頼の変更を、作業先に取り込みました。対象のファイルは読み直してください。\n"
+                    f"依頼\n{tree.data['request'][:1000]}\n\n変わったファイル\n{names}{result}")
+        elif not merge.kept:
+            show(tr("別フォルダ #{0} の変更は、すでに作業先にあります", tree.number))
+        if merge.kept:
+            show(tr("取り込めなかったファイル: {0}", tr("、").join(merge.kept[:UNDO_NAMES])), kind="alert")
+
+    async def merge_left_worktree(self, tree):
+        try:
+            merge = await self.merge_worktree(tree, tree.data["request"])
+            if merge is None:
+                return
+            if merge.conflicts:
+                show(tr("同じ箇所が作業先でも変わっていました。次のファイルの印を直してから、もう一度 /worktree merge {0} を使ってください: {1}\n{2}",
+                        tree.number, tr("、").join(merge.conflicts), tree.path), kind="alert")
+                return
+            self.report_merge(tree, merge)
+            if not merge.kept:
+                await tree.remove()
+        finally:
+            await tree.close()
 
     def start_long(self, text, raw_input):
         owner, limit = None, None
@@ -3395,6 +3588,8 @@ class Team:
                     task = asyncio.create_task(self.show_diff(paths[0] if paths else "."))
                     self.command_tasks.add(task)
                     task.add_done_callback(self.command_tasks.discard)
+            case "/worktree":
+                self.manage_worktrees(text, line)
             case "/undo":
                 self.run_task(self.manage_undo(text))
             case "/resume":
@@ -3912,6 +4107,8 @@ async def run(args, configuration, workspace, models, opened=None):
                 if not workspace.resume and any(saved_queue.load(path) for path in workspace.resume_notebooks()[:2]
                                                 if path != notebook.path):
                     show(tr("前回の会話に止まった依頼が残っています。/resume で会話を開くと再開できます"), kind="welcome")
+                if left := Worktree.load(workspace.cwd, team.worktrees_folder):
+                    show(tr("取り込んでいない別フォルダの作業が{0}件あります。/worktree で確認できます", len(left)), kind="welcome")
                 for member in team.members.values():
                     team.start_member(member)
                 tasks = [asyncio.create_task(team.pump()), asyncio.create_task(team.refresh_quotas())]
