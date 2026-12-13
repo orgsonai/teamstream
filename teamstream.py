@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import lru_cache
 import fcntl
 import json
 import os
@@ -27,6 +28,9 @@ from chat_history import (
 )
 from console_input import Completion, InputRecall, Menu, word_left, word_right
 from git_changes import working_diff
+from i18n import (
+    LANGUAGES, REPLY_LANGUAGE, language, page, save_language, saved_language, set_language, tr, variants,
+)
 from native_terminal import Key, Paste
 from project_tools import project_files, run_shell
 from quotas import agy_groups, agy_quota
@@ -59,6 +63,8 @@ SETTINGS = {"/model": "モデル", "/effort": "思考量", "/mode": "権限モ�
 FILE_REFRESH = 10
 ROLE_LABELS = {"plan": "計画", "review": "レビュー", "build": "実装"}
 CHANGES = {"Edit", "MultiEdit", "Write", "NotebookEdit", "変更", "作業一覧"}
+TOOL_WORDS = {"変更", "作業一覧", "コマンド", "ツール", "検索"}
+NOTE_WORDS = re.compile("利用者|応答抜粋|AIメモ|AI依頼|参加者更新|判断|メモ")
 BELL_AFTER = 10
 TEAM_FINAL = "実装・取りまとめ"
 NO_PLAN = "計画不要"
@@ -128,7 +134,7 @@ DISPLAY_SHORTCUTS = {
     Key.F5: "/summary", "\x0c": "/summary",
 }
 
-HELP = """Teamstream 共有メモ
+COMMAND_HELP = """Teamstream 共有メモ
   そのまま入力                     入力欄の左に表示された相手に依頼する。作業中なら、その作業に追加で伝える
   @name <text>                     指定したAIに依頼する
   @all <text>                      全員に同じ依頼をして、別々の回答をもらう（意見の比較向け）
@@ -158,6 +164,7 @@ HELP = """Teamstream 共有メモ
   /kick name                       AIを除名する
   /share on | off | toggle         AI間のメモ共有を切り替える
   /rules | /rules init             共通ルールの場所を表示、またはひな形を作成する
+  /lang [ja | en | zh]             表示言語を切り替えて、次回の起動でも使う。省略すると一覧から選ぶ
   /keys                            ショートカット一覧を表示する
   /thoughts                        公開思考・進捗の表示を切り替える
   /view all | notes | name         全体・共有メモ・指定AIの作業ログを開く（Esc で閉じる）
@@ -177,8 +184,16 @@ HELP = """Teamstream 共有メモ
   /skip [N]                        質問に答えず、AIの判断で進めてもらう
   y | a | n                        承認待ちの操作を許可、この会話の間は許可、拒否する
   /allow [N] | /always [N] | /deny [N]  番号を指定して承認・拒否する
-  /quit                            終了する""" + "\n\n" + SHORTCUT_HELP
+  /quit                            終了する"""
+HELP = COMMAND_HELP + "\n\n" + SHORTCUT_HELP
 
+
+def shortcut_page():
+    return page("shortcuts", SHORTCUT_HELP)
+
+
+def help_page():
+    return page("commands", COMMAND_HELP) + "\n\n" + shortcut_page()
 
 
 def command_help(text):
@@ -190,7 +205,10 @@ def command_help(text):
     return commands
 
 
-COMMANDS = command_help(HELP)
+@lru_cache
+def commands_in(_language):
+    return command_help(help_page())
+
 
 STARTUP_HELP = """起動例
   python3 teamstream.py --cwd /path/to/project
@@ -200,12 +218,12 @@ STARTUP_HELP = """起動例
 
 AI選択
   端末から起動し、参加するAIを番号か名前で選びます（例 2 または 1 3）。
-  a で標準AIの別名や ACP v1 対応AIを追加できます。Enter で前回と同じ構成（初回は全員）、q で終了します。
+  a で標準AIの別名や ACP v1 対応AIを追加、l で表示言語を変更できます。Enter で前回と同じ構成（初回は全員）、q で終了します。
   続くモデル入力で Enter を押すと、各CLIの既定モデルを使います。
   --agent、--all、--acp で参加者を指定した場合は、起動時の選択を省略します。
 
 起動後は /help で以下の操作を確認できます。
-""" + HELP
+"""
 
 
 def show(text, author=None, kind="system", color=0, model=None, *, heading=None):
@@ -245,9 +263,24 @@ class Approval:
     always: Callable[[], None] | None = None
 
 
+def tool_text(value):
+    """Translate the words the adapters put before an operation. The rest is the AI's own text."""
+    lines = []
+    for line in value.split("\n"):
+        verb, separator, detail = line.partition(" ")
+        lines.append((tr(verb) if verb in TOOL_WORDS else verb) + separator + detail)
+    return "\n".join(lines)
+
+
+def localized(header):
+    """Translate the author and the kind in the header of a note. The notebook itself keeps one form."""
+    return NOTE_WORDS.sub(lambda match: tr(match[0]), header)
+
+
 def wants_to_continue(reply):
     """Whether an AI ended its report by saying that work is left."""
-    return MARKER.sub("", reply).strip().rpartition("\n")[2].strip(" 。.*「」") == CONTINUE
+    return MARKER.sub("", reply).strip().rpartition("\n")[2].strip(" 。.*「」“”\"").casefold() in {
+        text.casefold() for text in variants(CONTINUE)}
 
 
 def requested_scope(cwd, task):
@@ -317,8 +350,8 @@ class TeamRoles:
         return tuple(dict.fromkeys((self.planner, *self.reviewers, self.builder)))
 
     def describe(self):
-        review = f"{'・'.join(member.name for member in self.reviewers)} がレビュー → " if self.reviewers else ""
-        return f"{self.planner.name} が計画 → {review}{self.builder.name} が実装"
+        review = tr("{0} がレビュー → ", tr("・").join(member.name for member in self.reviewers)) if self.reviewers else ""
+        return tr("{0} が計画 → {1}{2} が実装", self.planner.name, review, self.builder.name)
 
 
 @dataclass(frozen=True)
@@ -373,7 +406,7 @@ def format_tokens(value, compact):
 
 def format_elapsed(seconds):
     minutes, seconds = divmod(int(seconds), 60)
-    return f"{minutes}分{seconds:02}秒" if minutes else f"{seconds}秒"
+    return tr("{0}分{1:02}秒", minutes, seconds) if minutes else tr("{0}秒", seconds)
 
 
 def context(notes):
@@ -398,7 +431,7 @@ class Notebook:
             fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             self.file.close()
-            raise ValueError(f"このメモは別の Teamstream で開かれています: {path}") from error
+            raise ValueError(tr("このメモは別の Teamstream で開かれています: {0}", path)) from error
         if resume:
             self.recent = self.note_lines(self.file)
             self.file.seek(0, os.SEEK_END)
@@ -444,6 +477,7 @@ class Member:
         self.native_question = False
         self.reapply_context = False
         self.introduced = False
+        self.guided_language = None
         self.started = 0.0
         self.ticket = None
         self.forced = False
@@ -489,7 +523,7 @@ class Member:
             await self.agent.open()
             self.ready = True
             self.team.quota_changed.set()
-            self.say("会話を再開しました" if self.agent.previous_session else "接続しました")
+            self.say(tr("会話を再開しました") if self.agent.previous_session else tr("接続しました"))
             while not self.agent.closed:
                 if not self.prompts:
                     self.prompt_available.clear()
@@ -531,20 +565,20 @@ class Member:
                 elif isinstance(prompt, ParallelTurn):
                     await self.work(prompt.instruction, scope=prompt.scope)
                 elif isinstance(prompt, DelegatedTurn):
-                    self.say(f"AI依頼を開始 · @{prompt.note.author} から", "system")
+                    self.say(tr("AI依頼を開始 · @{0} から", prompt.note.author), "system")
                     await self.work(prompt.instruction(self.team.cwd), scope=prompt.scope, delegated=True)
                 elif isinstance(prompt, FinishTurn):
                     await self.work(f"{FINISH_GUIDE}\n\n利用者の依頼\n{prompt.instruction}", delegated=True)
                 elif isinstance(prompt, PriorityTurn):
-                    self.say("利用者の割り込み依頼を開始", "notice")
+                    self.say(tr("利用者の割り込み依頼を開始"), "notice")
                     await self.work(prompt.instruction)
                 else:
                     await self.work(prompt)
                 self.team.turn_lock.release(self.ticket)
                 self.ticket = None
         except (OSError, TimeoutError, ProtocolError, KeyError, TypeError, ValueError) as error:
-            action = "接続を終了しました" if self.ready else "接続できません"
-            self.say(f"{action}: {error or '応答なし'}", "alert")
+            action = tr("接続を終了しました") if self.ready else tr("接続できません")
+            self.say(f"{action}: {error or tr('応答なし')}", "alert")
         finally:
             self.ready = False
             self.waiting_for_workspace = False
@@ -590,7 +624,7 @@ class Member:
         self.native_question = False
         self.team_turn = team_turn
         success = waiting_for_answer = False
-        ending = "途中まで"
+        ending = tr("途中まで")
         # A slash command only reaches the CLI as one when it is sent without our own context.
         native_command = team_turn is None and self.agent.is_command(prompt)
         notes = [] if native_command else self.take()
@@ -602,14 +636,16 @@ class Member:
             update = rules or "共通ルールファイルは空、または削除されました。従来の共通ルールの適用を終了します。"
             parts.insert(1, f"{TEAM_RULES_CONTEXT}\n"
                          f"利用者の最新の指示と作業先の既存ルールに従って適用してください。\n{update}")
-        if not native_command and (not self.introduced or self.reapply_context):
+        if not native_command and (
+                not self.introduced or self.reapply_context or self.guided_language != language()):
             self.introduced = True
+            self.guided_language = language()
             names = "、".join(name for name in self.team.members if name != self.name)
-            guidance = f"{RULES}\nあなたの名前は {self.name}。他の参加者は {names}。"
+            guidance = f"{RULES}\nあなたの名前は {self.name}。他の参加者は {names}。{REPLY_LANGUAGE[language()]}"
             if self.agent.provider == "claude":
                 guidance += "\nファイルの中身を確認するときは Read を使ってください。"
             parts.insert(0, guidance)
-        self.say("作業開始")
+        self.say(tr("作業開始"))
         try:
             await self.agent.prompt("\n\n".join(part for part in parts if part))
             if rules is not None:
@@ -635,13 +671,13 @@ class Member:
                     text = excerpt[:216].decode("utf-8", errors="ignore")
                     self.team.publish(self.name, "応答抜粋", None,
                                       text + ("…" if len(excerpt) > 216 else ""))
-            self.say("作業終了")
+            self.say(tr("作業終了"))
             ending = ""
             success = True
         except TurnInterrupted:
-            self.say("作業を中断しました", "system")
+            self.say(tr("作業を中断しました"), "system")
         except ProtocolError as error:
-            self.say(f"作業を終了しました: {error or '応答なし'}", "alert")
+            self.say(tr("作業を終了しました: {0}", error or tr("応答なし")), "alert")
         finally:
             if time.monotonic() - self.started > BELL_AFTER and not any(
                     other.active for other in self.team.members.values() if other is not self):
@@ -663,19 +699,19 @@ class Member:
         verb, _, detail = head.partition(" ")
         if verb in CHANGES:
             self.show_step()
-            self.operation = head
-            show(f"  ● {self.name} " + value.replace("\n", "\n    "), self.name, "tool")
+            self.operation = tool_text(head)
+            show(f"  ● {self.name} " + tool_text(value).replace("\n", "\n    "), self.name, "tool")
         elif verb in {"失敗", "終了コード", "変更を適用できませんでした"}:
             self.record_operation("失敗", head)
         else:
-            self.record_operation("実行", detail if verb in {"Bash", "コマンド", "ツール"} else head)
+            self.record_operation("実行", detail if verb in {"Bash", "コマンド", "ツール"} else tool_text(head))
 
     def record_operation(self, kind, detail):
         if self.name in OUTPUT.held:
             self.show_step()
         self.operations.append((kind, detail))
         if kind != "失敗":
-            self.operation = f"{kind} {detail}"
+            self.operation = f"{tr(kind)} {detail}"
 
     def flush_operations(self):
         """Sum up the commands and lookups since the last text in a single line."""
@@ -684,11 +720,11 @@ class Member:
         found = {kind: [detail for other, detail in self.operations if other == kind] for kind in ("調査", "実行", "失敗")}
         parts = []
         if names := list(dict.fromkeys(found["調査"])):
-            parts.append(f"調査 {'、'.join(names[:3])}" + (f" ほか{len(names) - 3}件" if len(names) > 3 else ""))
+            parts.append(tr("調査 {0}", tr("、").join(names[:3])) + (tr(" ほか{0}件", len(names) - 3) if len(names) > 3 else ""))
         if commands := found["実行"]:
-            parts.append(f"実行 {commands[0] if len(commands) == 1 else f'{len(commands)}件'}")
+            parts.append(tr("実行 {0}", commands[0] if len(commands) == 1 else tr("{0}件", len(commands))))
         if found["失敗"]:
-            parts.append(f"失敗 {len(found['失敗'])}件")
+            parts.append(tr("失敗 {0}件", len(found['失敗'])))
         show(f"  ● {self.name} {' · '.join(parts)}", self.name, "tool")
         self.operations = []
 
@@ -703,9 +739,9 @@ class Member:
         details = " · ".join(filter(None, (ending, elapsed)))
         details = f"  {details}" if details else ""
         if team_turn is not None and not team_turn.is_final():
-            OUTPUT.settle(self.name, "stage", f"{self.name} の{team_turn.phase}{details}")
+            OUTPUT.settle(self.name, "stage", tr("{0} の{1}{2}", self.name, tr(team_turn.phase), details))
             return
-        title = f"チームの結果 · {self.name}" if team_turn is not None else f"{self.name} の回答"
+        title = tr("チームの結果 · {0}", self.name) if team_turn is not None else tr("{0} の回答", self.name)
         OUTPUT.settle(self.name, "reply", title + details)
 
     async def clear(self):
@@ -721,11 +757,11 @@ class Member:
             self.context_used = None
             if self.team.workspace:
                 self.team.workspace.forget(self.name, "session", "compact_context")
-            self.say("新しい会話を始めました。以前の会話の文脈は引き継ぎません", "system")
+            self.say(tr("新しい会話を始めました。以前の会話の文脈は引き継ぎません"), "system")
         except TurnInterrupted:
-            self.say("新しい会話への切り替えを中断しました", "system")
+            self.say(tr("新しい会話への切り替えを中断しました"), "system")
         except (OSError, TimeoutError, KeyError, ProtocolError) as error:
-            self.say(f"新しい会話を始められませんでした: {error or '応答なし'}", "system")
+            self.say(tr("新しい会話を始められませんでした: {0}", error or tr("応答なし")), "system")
         finally:
             self.finish_work()
 
@@ -736,18 +772,18 @@ class Member:
         self.streamed.clear()
         prior_usage, self.context_used = self.context_used, None
         compacted = False
-        self.say("会話を圧縮しています", "notice")
+        self.say(tr("会話を圧縮しています"), "notice")
         try:
             await self.agent.compact()
             compacted = True
             self.reapply_context = True
             if self.team.workspace:
                 self.remember("compact_context", "yes")
-            self.say("会話を圧縮しました", "system")
+            self.say(tr("会話を圧縮しました"), "system")
         except TurnInterrupted:
-            self.say("会話の圧縮を中断しました", "system")
+            self.say(tr("会話の圧縮を中断しました"), "system")
         except ProtocolError as error:
-            self.say(f"圧縮できませんでした: {error or '応答なし'}", "system")
+            self.say(tr("圧縮できませんでした: {0}", error or tr("応答なし")), "system")
         finally:
             if not compacted and self.context_used is None:
                 self.context_used = prior_usage
@@ -764,9 +800,9 @@ class Member:
 
     def request_stop(self):
         if not self.active:
-            raise ValueError("実行中の作業はありません")
+            raise ValueError(tr("実行中の作業はありません"))
         if self.interrupt_requested:
-            raise ValueError("すでに中断を依頼しています")
+            raise ValueError(tr("すでに中断を依頼しています"))
         self.interrupt_requested = True
         self.stop_task = asyncio.create_task(self.interrupt(self.work_token))
 
@@ -776,11 +812,11 @@ class Member:
         try:
             if await self.agent.interrupt():
                 if self.work_token is token:
-                    self.say("中断を依頼しました", "notice")
+                    self.say(tr("中断を依頼しました"), "notice")
                 return
-            self.say("対象の作業はすでに終了しています", "notice")
+            self.say(tr("対象の作業はすでに終了しています"), "notice")
         except (OSError, TimeoutError, ProtocolError) as error:
-            self.say(f"中断を依頼できませんでした: {error or '応答なし'}", "system")
+            self.say(tr("中断を依頼できませんでした: {0}", error or tr("応答なし")), "system")
         if self.work_token is token:
             self.interrupt_requested = False
 
@@ -808,7 +844,7 @@ class Member:
                     try:
                         self.enqueue_prompt(text)
                     except ValueError as error:
-                        self.say(f"追加の指示を渡せませんでした: {error}", "system")
+                        self.say(tr("追加の指示を渡せませんでした: {0}", error), "system")
             finally:
                 for dismiss in dismissals:
                     with suppress(OSError, ProtocolError):
@@ -820,15 +856,15 @@ class Member:
 
     def enqueue_prompt(self, text):
         if self.agent.closed:
-            raise ValueError("接続は終了しました")
+            raise ValueError(tr("接続は終了しました"))
         if isinstance(text, PriorityTurn):
             if self.prompts and isinstance(self.prompts[0], PriorityTurn):
-                raise ValueError("割り込み依頼がすでに保留中です")
+                raise ValueError(tr("割り込み依頼がすでに保留中です"))
             self.prompts.appendleft(text)
             self.team.turn_lock.notify()
         else:
             if self.prompt_queue_full():
-                raise ValueError(f"指示が{MAX_QUEUED_PROMPTS}件保留中です")
+                raise ValueError(tr("指示が{0}件保留中です", MAX_QUEUED_PROMPTS))
             self.prompts.append(text)
         self.prompt_available.set()
 
@@ -842,7 +878,7 @@ class Member:
         return not self.agent.closed and (self.active or bool(self.prompts))
 
     def label(self):
-        return f"[{self.name} · {self.model or 'モデル未通知'}]"
+        return f"[{self.name} · {self.model or tr('モデル未通知')}]"
 
     def say(self, text, kind="activity"):
         if kind == "notice":
@@ -853,10 +889,10 @@ class Member:
     def wait_reason(self, *, include_text=True):
         for number, request in self.team.questions.items():
             if request.member is self and (include_text or request.protocol_id is not None):
-                return f"回答待ち #{number}"
+                return tr("回答待ち #{0}", number)
         for number, request in self.team.approvals.items():
             if request.member is self:
-                return f"承認待ち #{number}"
+                return tr("承認待ち #{0}", number)
         return None
 
     def status(self, frame=None):
@@ -871,48 +907,48 @@ class Member:
         else:
             state = self.wait_reason() or ("作業中" if self.active else "待機")
         if self.active and state in {"作業中", "圧縮中"}:
-            state_label = f"{state} {format_elapsed(time.monotonic() - self.started)}"
+            state_label = f"{tr(state)} {format_elapsed(time.monotonic() - self.started)}"
         else:
-            state_label = state
+            state_label = tr(state)
         marker = f"{frame if state in {'作業中', '圧縮中', '中断処理中'} else ' '} " if frame else ""
         limits = "  ".join(
-            f"{label} {self.quota[window]:.0f}%" if window in self.quota else f"{label} —"
+            f"{tr(label)} {self.quota[window]:.0f}%" if window in self.quota else f"{tr(label)} —"
             for window, label in (("5h", "5h使用率"), ("週", "週次使用率"))
         )
         used = format_tokens(self.context_used, frame is not None)
         size = format_tokens(self.context_size, frame is not None)
-        mode = f" {MODE_LABELS.get(self.permission_mode, self.permission_mode)}" if self.permission_mode else ""
-        queued = f" 依頼保留 {len(self.prompts)}件" if frame is not None and self.prompts else ""
+        mode = f" {tr(MODE_LABELS.get(self.permission_mode, self.permission_mode))}" if self.permission_mode else ""
+        queued = tr(" 依頼保留 {0}件", len(self.prompts)) if frame is not None and self.prompts else ""
         return f"{marker}{self.label()} {state_label}{mode}{queued}  Ctx {used}/{size}  {limits}"
 
     def brief_status(self, frame, width):
         """One line for the bottom of the screen. /status has every figure."""
         if not self.ready:
-            state = "終了" if self.agent.closed else "接続中"
+            state = tr("終了") if self.agent.closed else tr("接続中")
         elif self.interrupt_requested:
-            state = "中断処理中"
+            state = tr("中断処理中")
         elif self.waiting_for_workspace:
-            state = "順番待ち"
+            state = tr("順番待ち")
         elif reason := self.wait_reason():
             state = reason
         elif self.active:
-            state = f"{'圧縮中' if self.compacting else '作業中'} {format_elapsed(time.monotonic() - self.started)}"
+            state = f"{tr('圧縮中') if self.compacting else tr('作業中')} {format_elapsed(time.monotonic() - self.started)}"
         else:
-            state = "待機"
+            state = tr("待機")
         details = [state]
         if self.active and self.operation and not self.wait_reason():
             details.append(next(wrap(" ".join(self.operation.split()), 36)))
         if self.prompts:
-            details.append(f"保留 {len(self.prompts)}件")
+            details.append(tr("保留 {0}件", len(self.prompts)))
         if self.permission_mode:
-            details.append(MODE_LABELS.get(self.permission_mode, self.permission_mode))
+            details.append(tr(MODE_LABELS.get(self.permission_mode, self.permission_mode)))
         if self.context_used is not None:
             share = f" {100 * self.context_used / self.context_size:.0f}%" if self.context_size else (
                 f" {format_tokens(self.context_used, True)}")
-            details.append(f"文脈{share}")
-        details.extend(f"{label} {self.quota[window]:.0f}%" for window, label in (("5h", "5h枠"), ("週", "週枠"))
+            details.append(tr("文脈{0}", share))
+        details.extend(f"{tr(label)} {self.quota[window]:.0f}%" for window, label in (("5h", "5h枠"), ("週", "週枠"))
                        if window in self.quota)
-        details.append(self.model or "モデル未通知")
+        details.append(self.model or tr("モデル未通知"))
         marker = frame if self.active and not self.wait_reason() else " "
         return f"{marker} {self.name:<{width}}  {' · '.join(details)}"
 
@@ -960,7 +996,7 @@ class Member:
                 if self.turn == turn:
                     self.steer_interrupted = True
             else:
-                self.say(f"メモの途中配信: {error or '到達確認がタイムアウト'}")
+                self.say(tr("メモの途中配信: {0}", error or tr("到達確認がタイムアウト")))
         finally:
             self.steer_idle.set()
 
@@ -983,7 +1019,7 @@ class Member:
                 if self.agent.provider == "claude":
                     self.streamed.discard(value)
             case "activity":
-                self.say(f"{value[0]} {value[1]}")
+                self.say(f"{tr(value[0])} {value[1]}")
             case "tool":
                 if OUTPUT.interactive:
                     self.record_tool(value)
@@ -995,7 +1031,7 @@ class Member:
             case "activity_delta" | "thought_delta":
                 key, label, chunk = value
                 kind = "thought" if event == "thought_delta" else "activity"
-                OUTPUT.delta(self.name, (kind, key), f"{self.label()} {label}", chunk, self.color, self.model, kind=kind)
+                OUTPUT.delta(self.name, (kind, key), f"{self.label()} {tr(label)}", chunk, self.color, self.model, kind=kind)
             case "activity_boundary" | "thought_boundary":
                 kind = "thought" if event == "thought_boundary" else "activity"
                 OUTPUT.boundary(self.name, (kind, value))
@@ -1031,13 +1067,13 @@ class Member:
                 self.ready = False
                 self.team.quota_changed.set()
                 self.team.remove_interactions(self)
-                self.say("接続終了", "system")
+                self.say(tr("接続終了"), "system")
 
     def remember(self, field, value):
         try:
             self.team.workspace.remember(self.name, field, value)
         except OSError as error:
-            self.say(f"会話情報を保存できません: {error}", "system")
+            self.say(tr("会話情報を保存できません: {0}", error), "system")
 
     def text(self, key, chunk):
         chunk = visible(chunk)
@@ -1049,7 +1085,7 @@ class Member:
         if self.operations and split_memos("".join(self.public_messages[key]))[0].strip():
             # The text appears as it is written, so what was done before it has to be there first.
             self.flush_operations()
-        OUTPUT.delta(self.name, ("text", key), f"{self.label()} 返信", chunk, self.color, self.model,
+        OUTPUT.delta(self.name, ("text", key), tr("{0} 返信", self.label()), chunk, self.color, self.model,
                      kind="message")
         pending = self.fragments.get(key, "") + chunk
         cutoff = len(pending)
@@ -1113,7 +1149,7 @@ class Member:
             if reply := MARKER.sub("", public).strip():
                 self.last_reply = reply
                 if not self.active:
-                    self.show_reply(ending="追加の報告")
+                    self.show_reply(ending=tr("追加の報告"))
             if text.strip() and not OUTPUT.interactive:
                 self.say(text)
 
@@ -1181,15 +1217,15 @@ class Team:
         try:
             rules = read_team_rules(self.rules_path)
         except (OSError, ValueError, RuntimeError) as error:
-            warning = f"共通ルールを読み込めません {self.rules_path}\n{error}"
+            warning = tr("共通ルールを読み込めません {0}\n{1}", self.rules_path, error)
             if announce or warning != self.rules_error:
                 show(warning)
             self.rules_error = warning
             return None
         self.rules_error = None
         if announce:
-            status = "有効" if rules else "未作成または空  /rules init でひな形を作成"
-            show_page("共通ルール", f"{self.rules_path}\n{status}" + (f"\n\n{rules}" if rules else ""))
+            status = tr("有効") if rules else tr("未作成または空  /rules init でひな形を作成")
+            show_page(tr("共通ルール"), f"{self.rules_path}\n{status}" + (f"\n\n{rules}" if rules else ""))
         return rules
 
     @property
@@ -1216,7 +1252,7 @@ class Team:
             try:
                 await work
             except (OSError, TimeoutError, KeyError, ValueError, ProtocolError) as error:
-                show(f"実行できませんでした: {error or '応答がありません'}")
+                show(tr("実行できませんでした: {0}", error or tr("応答がありません")))
 
         task = asyncio.create_task(guarded())
         self.command_tasks.add(task)
@@ -1240,10 +1276,10 @@ class Team:
 
     def names(self):
         return [*((name, f"{member.agent.provider} {member.model or ''}") for name, member in self.members.items()),
-                ("all", "全員に同じ依頼（別々の回答）")]
+                ("all", tr("全員に同じ依頼（別々の回答）"))]
 
     def available_commands(self):
-        commands = dict(COMMANDS)
+        commands = dict(commands_in(language()))
         if self.lead is not None:
             for name, detail in self.lead.agent.commands.items():
                 commands.setdefault(name, detail)
@@ -1254,20 +1290,20 @@ class Team:
         address, _, rest = text.partition(" ")
         if not address.startswith("@"):
             if self.lead is None:
-                raise ValueError("参加中のAIがいません。/join で参加できます")
+                raise ValueError(tr("参加中のAIがいません。/join で参加できます"))
             if len(self.targets()) > 1:
-                raise ValueError(f"依頼先が「{self.target_label()}」のときは、@name を付けて対象のAIを指定してください")
+                raise ValueError(tr("依頼先が「{0}」のときは、@name を付けて対象のAIを指定してください", self.target_label()))
             return self.lead, text.strip()
         member = self.members.get(address[1:])
         if member is None:
-            raise ValueError(f"参加者が見つかりません: {address}")
+            raise ValueError(tr("参加者が見つかりません: {0}", address))
         return member, rest.strip()
 
     def change_setting(self, command, text):
         try:
             member, value = self.addressed(text)
             if not member.ready:
-                raise ValueError(f"{member.name} はまだ接続していません")
+                raise ValueError(tr("{0} はまだ接続していません", member.name))
         except ValueError as error:
             show(str(error))
             return
@@ -1281,24 +1317,24 @@ class Team:
                 member, _ = self.addressed(text)
                 waiting = [member] if member in waiting else []
             if not waiting:
-                raise ValueError("ほかのAIの作業を待っている依頼はありません")
+                raise ValueError(tr("ほかのAIの作業を待っている依頼はありません"))
         except ValueError as error:
             show(str(error))
             return
         for member in waiting:
             member.forced = True
         self.turn_lock.notify()
-        show(f"{'、'.join(member.name for member in waiting)} の作業を並行して始めます。同じファイルの同時編集に注意してください")
+        show(tr("{0} の作業を並行して始めます。同じファイルの同時編集に注意してください", tr("、").join(member.name for member in waiting)))
 
     async def choose_setting(self, member, command):
         if command == "/mode":
-            items = [(mode, MODE_LABELS[mode]) for mode in MODES]
+            items = [(mode, tr(MODE_LABELS[mode])) for mode in MODES]
         else:
             items = await (member.agent.models() if command == "/model" else member.agent.efforts())
         if not items:
-            show(f"{member.name} は{SETTINGS[command]}の一覧を公開していません")
+            show(tr("{0} は{1}の一覧を公開していません", member.name, tr(SETTINGS[command])))
             return
-        title = f"{member.name} の{SETTINGS[command]}"
+        title = tr("{0} の{1}", member.name, tr(SETTINGS[command]))
         if OUTPUT.interactive:
             self.menu = Menu("選択", title, items, lambda value: self.run_task(self.apply_setting(member, command, value)))
         else:
@@ -1308,20 +1344,36 @@ class Team:
         if command == "/mode":
             mode = next((mode for mode in MODES if mode.casefold() == value.replace("-", "").casefold()), None)
             if mode is None:
-                raise ValueError(f"権限モードは {'、'.join(MODES)} から指定してください")
+                raise ValueError(tr("権限モードは {0} から指定してください", tr("、").join(MODES)))
             await member.agent.set_mode(mode)
-            later = "（今の作業が終わってから適用）" if member.agent.settings_changed() else ""
-            show(f"{member.name} の権限モード {MODE_LABELS[mode]}{later}")
+            later = tr("（今の作業が終わってから適用）") if member.agent.settings_changed() else ""
+            show(tr("{0} の権限モード {1}{2}", member.name, tr(MODE_LABELS[mode]), later))
         elif command == "/model":
             await member.agent.set_model(value)
             if self.workspace:
                 self.workspace.set_roster(self.members, {member.name: member.agent.provider}, {member.name: value})
-            show(f"{member.name} のモデル {member.model or value}")
+            show(tr("{0} のモデル {1}", member.name, member.model or value))
         elif member.agent.provider == "claude":
             member.enqueue_prompt(f"/effort {value}")
         else:
             await member.agent.set_effort(value)
-            show(f"{member.name} の思考量 {value}")
+            show(tr("{0} の思考量 {1}", member.name, value))
+
+    def change_language(self, code):
+        if not code and OUTPUT.interactive:
+            self.menu = Menu("選択", tr("表示言語"), LANGUAGES.items(), self.change_language)
+            self.menu.selected = list(LANGUAGES).index(language())
+            return
+        if code:
+            if code not in LANGUAGES:
+                show(tr("/lang [ja | en | zh] の形で指定してください"))
+                return
+            set_language(code)
+            try:
+                save_language(code)
+            except OSError as error:
+                show(tr("表示言語を保存できません: {0}", error))
+        show(tr("表示言語 {0}", LANGUAGES[language()]))
 
     def cycle_mode(self):
         try:
@@ -1353,29 +1405,29 @@ class Team:
         found = exchanges(self.messages)
         number = int(text) if text.isascii() and text.isdecimal() and len(text) < 6 else None
         if text and (number is None or not 1 <= number <= len(found)):
-            show("/summary、または /summary N でまとめの番号を指定してください")
+            show(tr("/summary、または /summary N でまとめの番号を指定してください"))
         elif not found:
-            show("まだやり取りはありません")
+            show(tr("まだやり取りはありません"))
         elif not OUTPUT.interactive:
             show("\n".join(line.text for line in overview(found, self.members, number)))
         elif number is not None:
             lines = list(overview(found, self.members, number))
-            OUTPUT.open_page(f"#{number} の全文", lambda: lines)
+            OUTPUT.open_page(tr("#{0} の全文", number), lambda: lines)
         else:
             # Follows the work, with the latest request at the end.
-            OUTPUT.open_page("まとめ  /summary N で全文", lambda: overview(exchanges(self.messages), self.members), follow=True)
+            OUTPUT.open_page(tr("まとめ  /summary N で全文"), lambda: overview(exchanges(self.messages), self.members), follow=True)
 
     def show_last(self):
         replies = [member for member in self.members.values() if member.last_reply]
         if not replies:
-            show("まだ回答はありません")
+            show(tr("まだ回答はありません"))
         elif OUTPUT.interactive:
             entries = [Entry(member.last_reply, member.name, "reply", member.color, member.model,
-                             f"{member.name} の最後の回答") for member in replies]
-            OUTPUT.open_page("最後の回答", lambda: (line for entry in entries for line in entry.lines()))
+                             tr("{0} の最後の回答", member.name)) for member in replies]
+            OUTPUT.open_page(tr("最後の回答"), lambda: (line for entry in entries for line in entry.lines()))
             return
         for member in replies:
-            show(member.last_reply, member.name, "reply", member.color, member.model, heading=f"{member.name} の最後の回答")
+            show(member.last_reply, member.name, "reply", member.color, member.model, heading=tr("{0} の最後の回答", member.name))
 
     def reorder(self, text):
         """Set the order used by the status, the target rotation and the choice of a team's owner."""
@@ -1385,7 +1437,7 @@ class Team:
         elif text:
             first = list(dict.fromkeys(name.removeprefix("@") for name in text.split()))
             if unknown := [name for name in first if name not in self.members]:
-                show(f"参加者が見つかりません: {'、'.join(unknown)}")
+                show(tr("参加者が見つかりません: {0}", tr("、").join(unknown)))
                 return
             names = first + [name for name in names if name not in first]
         if names != list(self.members):
@@ -1396,8 +1448,8 @@ class Team:
                 try:
                     self.workspace.set_roster(self.members)
                 except OSError as error:
-                    show(f"優先順を保存できません: {error}")
-        show(f"AIの優先順 {' → '.join(names)}")
+                    show(tr("優先順を保存できません: {0}", error))
+        show(tr("AIの優先順 {0}", ' → '.join(names)))
 
     def team_roles(self, owner=None):
         """Who plans, reviews and builds. An assigned AI that is not connected falls back to the default."""
@@ -1426,16 +1478,16 @@ class Team:
                     role, separator, value = part.partition("=")
                     people = [name.removeprefix("@") for name in value.split(",") if name]
                     if role not in ROLE_LABELS or not separator or not people:
-                        raise ValueError("/roles plan=claude review=agy,codex build=codex の形で指定してください")
+                        raise ValueError(tr("/roles plan=claude review=agy,codex build=codex の形で指定してください"))
                     if role == "review" and people == ["none"]:
                         people = []
                     if unknown := [name for name in people if name not in self.members]:
-                        raise ValueError(f"参加者が見つかりません: {'、'.join(unknown)}")
+                        raise ValueError(tr("参加者が見つかりません: {0}", tr("、").join(unknown)))
                     if role != "review" and len(people) != 1:
-                        raise ValueError(f"{ROLE_LABELS[role]}は1人を指定してください")
+                        raise ValueError(tr("{0}は1人を指定してください", tr(ROLE_LABELS[role])))
                     roles[role] = list(dict.fromkeys(people)) if role == "review" else people[0]
                 if roles.get("review") and roles["review"] == [roles.get("plan")]:
-                    raise ValueError("計画した本人だけではレビューになりません。別のAIを指定するか、review=none にしてください")
+                    raise ValueError(tr("計画した本人だけではレビューになりません。別のAIを指定するか、review=none にしてください"))
         except ValueError as error:
             show(str(error))
             return
@@ -1447,31 +1499,31 @@ class Team:
             try:
                 self.workspace.set_roster(self.members, roles=roles)
             except OSError as error:
-                show(f"担当を保存できません: {error}")
+                show(tr("担当を保存できません: {0}", error))
         if self.connected():
-            show(f"チームの担当 {self.team_roles().describe()}"
-                 + ("（次のチーム作業から）" if self.teamwork_task is not None else ""))
+            show(tr("チームの担当 {0}", self.team_roles().describe())
+                 + (tr("（次のチーム作業から）") if self.teamwork_task is not None else ""))
 
     def choose_role(self):
         if not self.connected():
-            show("参加中のAIがいません。/join で参加できます")
+            show(tr("参加中のAIがいません。/join で参加できます"))
             return
         current = self.team_roles()
         if not OUTPUT.interactive:
-            show(f"チームの担当 {current.describe()}")
+            show(tr("チームの担当 {0}", current.describe()))
             return
-        reviewers = "・".join(member.name for member in current.reviewers) or "なし"
-        reset = "既定に戻す"
+        reviewers = tr("・").join(member.name for member in current.reviewers) or tr("なし")
+        reset = tr("既定に戻す")
 
         def select(value):
             if value == reset:
                 self.set_roles({})
             else:
-                self.choose_role_member(next(role for role, label in ROLE_LABELS.items() if label == value))
+                self.choose_role_member(next(role for role, label in ROLE_LABELS.items() if tr(label) == value))
 
-        self.menu = Menu("選択", "チームの担当", [
-            (ROLE_LABELS["plan"], current.planner.name), (ROLE_LABELS["review"], reviewers),
-            (ROLE_LABELS["build"], current.builder.name), (reset, "先頭のAIが計画と実装、残りがレビュー"),
+        self.menu = Menu("選択", tr("チームの担当"), [
+            (tr(ROLE_LABELS["plan"]), current.planner.name), (tr(ROLE_LABELS["review"]), reviewers),
+            (tr(ROLE_LABELS["build"]), current.builder.name), (reset, tr("先頭のAIが計画と実装、残りがレビュー")),
         ], select)
 
     def choose_role_member(self, role):
@@ -1483,10 +1535,10 @@ class Team:
                 self.set_roles({**self.roles, role: name})
                 self.choose_role()
 
-            items = [(member.name, "今の担当" if member is chosen else "") for member in self.connected()]
-            self.menu = Menu("選択", f"{ROLE_LABELS[role]}の担当", items, select)
+            items = [(member.name, tr("今の担当") if member is chosen else "") for member in self.connected()]
+            self.menu = Menu("選択", tr("{0}の担当", tr(ROLE_LABELS[role])), items, select)
             return
-        done = "決定"
+        done = tr("決定")
         reviewers = [member.name for member in current.reviewers]
 
         def toggle(name):
@@ -1498,9 +1550,9 @@ class Team:
             self.choose_role_member("review")
             self.menu.selected = next(i for i, item in enumerate(self.menu.items) if item[0] == name)
 
-        items = [(member.name, "レビューする" if member.name in reviewers else "外れている")
+        items = [(member.name, tr("レビューする") if member.name in reviewers else tr("外れている"))
                  for member in self.connected() if member is not current.planner]
-        self.menu = Menu("選択", "レビューの担当（Enter で付け外し）", [*items, (done, "")], toggle)
+        self.menu = Menu("選択", tr("レビューの担当（Enter で付け外し）"), [*items, (done, "")], toggle)
 
     def clear_conversation(self, text):
         try:
@@ -1508,31 +1560,31 @@ class Team:
             if rest:
                 raise ValueError("/clear [@name]")
             if self.teamwork_task is not None:
-                raise ValueError("チーム作業が終わってから新しい会話を始められます")
+                raise ValueError(tr("チーム作業が終わってから新しい会話を始められます"))
             self.remove_text_questions(member)
             member.enqueue_prompt(CLEAR)
             if member.active:
-                show(f"{member.name} の作業が終わったら新しい会話を始めます")
+                show(tr("{0} の作業が終わったら新しい会話を始めます", member.name))
         except ValueError as error:
             show(str(error))
 
     def start_shell(self, command, raw_input):
         if not command:
-            show("!コマンド の形で、作業先で実行するコマンドを入力してください")
+            show(tr("!<command> の形で、作業先で実行するコマンドを入力してください"))
             return
         self.keep_input(raw_input)
-        show(f"! {command}", heading="[利用者] コマンド")
+        show(f"! {command}", heading=tr("[利用者] コマンド"))
 
         async def execute():
             try:
                 code, output = await run_shell(command, self.cwd)
             except asyncio.CancelledError:
-                show(f"コマンドを中断しました: {command}")
+                show(tr("コマンドを中断しました: {0}", command))
                 raise
-            result = "\n".join(filter(None, (output, f"終了コード {code}" if code else "")))
-            show(result or "（出力なし）", kind="shell")
+            result = "\n".join(filter(None, (output, tr("終了コード {0}", code) if code else "")))
+            show(result or tr("（出力なし）"), kind="shell")
             for member in self.targets():
-                member.shell_results.append(f"$ {command}\n{result or '（出力なし）'}")
+                member.shell_results.append(f"$ {command}\n{result or tr('（出力なし）')}")
 
         task = self.run_task(execute())
         self.shell_tasks.add(task)
@@ -1540,26 +1592,26 @@ class Team:
 
     def input_target(self):
         if self.teamwork_task is not None:
-            return "チームに追加"
+            return tr("チームに追加")
         return self.target_label()
 
     def target_hint(self):
         """One line that says what plain input will do when it goes to more than one AI."""
         if self.teamwork_task is not None:
-            return "入力はチーム作業への追加の指示になります · 締めるには「引き継ぎして」か /finish · Esc で中断"
+            return tr("入力はチーム作業への追加の指示になります · 締めるには「引き継ぎして」か /finish · Esc で中断")
         names = [member.name for member in self.targets()]
         if len(names) < 2:
             return ""
         if self.audience == "team":
             member = self.finisher()
-            return f"役割は決めずに {member.name if member else 'AI'} から始め、必要なときだけほかのAIと協力します"
-        return f"同じ依頼に {'・'.join(names)} が1人ずつ回答 · 比較向け。変更の依頼はチームか1人へ"
+            return tr("役割は決めずに {0} から始め、必要なときだけほかのAIと協力します", member.name if member else 'AI')
+        return tr("同じ依頼に {0} が1人ずつ回答 · 比較向け。変更の依頼はチームか1人へ", tr("・").join(names))
 
     def target_label(self):
         targets = self.targets()
         if len(targets) > 1:
-            return "チームで協力" if self.audience == "team" else "全員が別々に"
-        return targets[0].name if targets else "依頼"
+            return tr("チームで協力") if self.audience == "team" else tr("全員が別々に")
+        return targets[0].name if targets else tr("依頼")
 
     def start_member(self, member):
         task = asyncio.create_task(member.run())
@@ -1569,9 +1621,9 @@ class Team:
             self.member_tasks.pop(member.name, None)
             self.stopping.discard(member.name)
             if not done.cancelled() and (error := done.exception()) is not None:
-                member.say(f"接続を閉じる際にエラーが発生しました: {error}", "system")
+                member.say(tr("接続を閉じる際にエラーが発生しました: {0}", error), "system")
             elif member.name not in self.members:
-                member.say("接続を停止しました", "system")
+                member.say(tr("接続を停止しました"), "system")
 
         task.add_done_callback(finished)
 
@@ -1593,15 +1645,15 @@ class Team:
 
     def join(self, name, adapter, command, model=None):
         if not re.fullmatch(NAME, name):
-            raise ValueError("参加名は英数字で始まる英数字・_・- の1〜24文字で指定してください")
+            raise ValueError(tr("参加名は英数字で始まる英数字・_・- の1〜24文字で指定してください"))
         if name in self.members:
-            raise ValueError(f"すでに参加しています: {name}")
+            raise ValueError(tr("すでに参加しています: {0}", name))
         if name in self.member_tasks:
-            raise ValueError(f"{name} は停止中です。停止完了後に参加できます")
+            raise ValueError(tr("{0} は停止中です。停止完了後に参加できます", name))
         if self.workspace:
             saved = self.workspace.data["participants"].get(name)
             if saved and saved["type"] != adapter.provider:
-                raise ValueError(f"{name} の会話は別の種類の AI に紐づいています。別名を指定してください")
+                raise ValueError(tr("{0} の会話は別の種類の AI に紐づいています。別名を指定してください", name))
             if adapter is Acp:
                 self.workspace.save_acp_launches({name: command})
             self.workspace.set_roster(
@@ -1617,19 +1669,19 @@ class Team:
         self.members[name] = member
         self.start_member(member)
         self.roster_changed(joined=member)
-        member.say("途中参加の接続を開始しました", "notice")
+        member.say(tr("途中参加の接続を開始しました"), "notice")
 
     def kick(self, name):
         member = self.members.get(name)
         if member is None:
-            raise ValueError(f"参加者が見つかりません: {name}")
+            raise ValueError(tr("参加者が見つかりません: {0}", name))
         if self.workspace:
             self.workspace.set_roster(item for item in self.members if item != name)
         del self.members[name]
         self.remove_interactions(member)
         member.inbox.clear()
         member.boundary()
-        member.show_reply(ending="途中まで")
+        member.show_reply(ending=tr("途中まで"))
         OUTPUT.boundary(name)
         if OUTPUT.view == name:
             OUTPUT.set_view("chat")
@@ -1638,11 +1690,11 @@ class Team:
         self.stop_member(name)
         self.quota_changed.set()
         self.roster_changed()
-        member.say("チームから除名しました", "system")
+        member.say(tr("チームから除名しました"), "system")
 
     def roster_changed(self, joined=None):
         if self.enabled:
-            names = "、".join(self.members)
+            names = tr("、").join(self.members)
             note = Note("Teamstream", "参加者更新", None, names)
             for member in self.members.values():
                 if member is not joined:
@@ -1654,18 +1706,18 @@ class Team:
         delegation = kind == "AI依頼"
         if not self.enabled and actor is not None:
             if delegation:
-                show(f"AI依頼を送信できません @{author} → @{target}（共有 OFF）")
+                show(tr("AI依頼を送信できません @{0} → @{1}（共有 OFF）", author, target))
             return
         body = " ".join(visible(body).split())
         if not body or len(body.encode("utf-8")) > MAX_NOTE_BYTES:
             if delegation:
-                show(f"AI依頼を送信できません @{author} → @{target}（本文は1〜600 UTF-8バイト）")
+                show(tr("AI依頼を送信できません @{0} → @{1}（本文は1〜600 UTF-8バイト）", author, target))
             elif actor is None:
-                show("メモは空白を除いて1〜600 UTF-8バイトで入力してください")
+                show(tr("メモは空白を除いて1〜600 UTF-8バイトで入力してください"))
             return
         recipient = self.members.get(target)
         if target is not None and (recipient is None or target == author):
-            show(f"[{author}] {'AI依頼' if delegation else 'メモ'}の宛先を確認してください @{target}")
+            show(tr("[{0}] {1}の宛先を確認してください @{2}", author, tr("AI依頼") if delegation else tr("メモ"), target))
             return
         fingerprint = (author, target, body, actor.turn if delegation else None)
         if actor is not None and fingerprint in self.seen:
@@ -1691,25 +1743,25 @@ class Team:
         label = f"@{sender.name} → @{recipient.name}"
         if (turn := sender.team_turn) is not None:
             if recipient.agent.closed or len(turn.requests) >= turn.room:
-                reason = "接続終了" if recipient.agent.closed else f"一度に頼めるのは{turn.room}件まで"
-                show(f"協力を頼めません {label}（{reason}）")
+                reason = tr("接続終了") if recipient.agent.closed else tr("一度に頼めるのは{0}件まで", turn.room)
+                show(tr("協力を頼めません {0}（{1}）", label, reason))
                 return False
             turn.requests.append((recipient, note.text))
             return True
         queued = sum(isinstance(job.instruction, DelegatedTurn) and recipient in job.members
                      for job in self.deferred)
         if sender.delegations >= DELEGATIONS_PER_TURN:
-            show(f"AI依頼を送信できません {label}（この作業で送信した依頼が4件）")
+            show(tr("AI依頼を送信できません {0}（この作業で送信した依頼が4件）", label))
             return False
         if recipient.agent.closed or queued >= DELEGATIONS_PER_TURN:
-            reason = "接続終了" if recipient.agent.closed else "保留枠が満杯"
-            show(f"AI依頼を送信できません {label}（{reason}）")
+            reason = tr("接続終了") if recipient.agent.closed else tr("保留枠が満杯")
+            show(tr("AI依頼を送信できません {0}（{1}）", label, reason))
             return False
         prompt = DelegatedTurn(note, sender.work_scope, self.generation)
         sender.delegations += 1
         if self.teamwork_task is not None or self.deferred or recipient.prompt_queue_full():
             self.deferred.append(QueuedRequest((recipient,), prompt))
-            show(f"AI依頼を保留 {label}（順番待ち）")
+            show(tr("AI依頼を保留 {0}（順番待ち）", label))
         else:
             self.send_individual((recipient,), prompt, recorded=True)
         return True
@@ -1723,7 +1775,7 @@ class Team:
                 try:
                     self.workspace.save()
                 except OSError as error:
-                    show(f"共有設定を保存できません: {error}")
+                    show(tr("共有設定を保存できません: {0}", error))
             for member in self.members.values():
                 member.fragments.clear()
                 member.digest = ""
@@ -1734,7 +1786,7 @@ class Team:
                 self.recent_notes.clear()
                 self.deferred = deque(job for job in self.deferred if not isinstance(job.instruction, DelegatedTurn))
                 self.turn_lock.notify()
-        show(f"共有 {'ON' if enabled else 'OFF'}")
+        show(tr("共有 {0}", 'ON' if enabled else 'OFF'))
 
     def status_lines(self, frame=None):
         share = "ON" if self.enabled else "OFF"
@@ -1742,7 +1794,7 @@ class Team:
         label = f" · {title}" if isinstance(title, str) and title.isprintable() else ""
         teamwork = f" · {self.teamwork_status}" if self.teamwork_status else ""
         thoughts = "ON" if OUTPUT.thoughts else "OFF"
-        header = f"{self.cwd.name or '/'}{label} · 共有 {share} · 思考 {thoughts}{teamwork}  {self.cwd}"
+        header = tr("{0}{1} · 共有 {2} · 思考 {3}{4}  {5}", self.cwd.name or '/', label, share, thoughts, teamwork, self.cwd)
         if frame is not None:
             width = max(map(len, self.members), default=0)
             return [(header, 0, None), *((member.brief_status(frame, width), member.color if member.has_work() else 0, None)
@@ -1769,7 +1821,7 @@ class Team:
         if separator:
             kind = ("excerpt" if header.endswith(" / 応答抜粋") else
                     "memo" if header.endswith((" / AIメモ", " / AI依頼", " / 参加者更新")) else "note")
-            show(text, author, kind, color, model, heading=header + "]")
+            show(text, author, kind, color, model, heading=localized(header) + "]")
         else:
             show(line, author, "note", color, model)
 
@@ -1779,17 +1831,17 @@ class Team:
         if not actor and self.workspace:
             saved = self.workspace.data["participants"].get(message.author, {})
             color = COLORS.get(saved.get("type"), 0)
-        kind, label = ("instruction", "依頼") if message.targets else ("message", "返信")
+        kind, label = ("instruction", tr("依頼")) if message.targets else ("message", tr("返信"))
         if message.kind == "answer":
-            kind, label = "answer", "回答"
+            kind, label = "answer", tr("回答")
         elif message.kind == "teamwork":
-            label = "チーム依頼"
+            label = tr("チーム依頼")
         elif message.kind == "priority":
-            label = "割り込み依頼"
+            label = tr("割り込み依頼")
         heading = f"{message.heading()} {label}" if OUTPUT.interactive else message.heading()
         if kind == "message" and OUTPUT.interactive:
             kind = "interim" if step else "reply"
-            heading = f"{message.author} の回答  {message.heading().split(' ', 1)[0]}"
+            heading = tr("{0} の回答  {1}", message.author, message.heading().split(' ', 1)[0])
         show(message.text, message.author, kind, color, message.model, heading=heading)
 
     def save_message(self, message):
@@ -1800,7 +1852,7 @@ class Team:
             self.history.append([message])
         except OSError as error:
             if not self.history_error:
-                show(f"会話履歴を保存できません: {error}", kind="alert")
+                show(tr("会話履歴を保存できません: {0}", error), kind="alert")
                 self.history_error = True
 
     def restore_history(self):
@@ -1812,7 +1864,7 @@ class Team:
                     messages = recover_messages(self.workspace.data["participants"])
                     self.history.append(messages)
             except OSError as error:
-                show(f"会話履歴を復元できません: {error}", kind="alert")
+                show(tr("会話履歴を復元できません: {0}", error), kind="alert")
         pending = {}
         messages = list(messages)
         self.messages.extend(messages)
@@ -1836,7 +1888,7 @@ class Team:
             if not message.targets and message.author in self.members and (questions := text_questions(message.text)):
                 pending[message.author] = questions
         self.replay(self.notebook.recent)
-        show(f"履歴 会話 {len(messages)} 件・共有メモ {len(self.notebook.recent)} 件  /history  /help")
+        show(tr("履歴 会話 {0} 件・共有メモ {1} 件  /history  /help", len(messages), len(self.notebook.recent)))
         for name, questions in pending.items():
             self.add_text_questions(self.members[name], questions)
 
@@ -1851,7 +1903,7 @@ class Team:
             with self.notebook.path.open(encoding="utf-8") as handle:
                 self.replay(self.notebook.note_lines(handle))
         except OSError as error:
-            show(f"履歴を表示できません: {error}")
+            show(tr("履歴を表示できません: {0}", error))
 
     async def refresh_quotas(self):
         async def update(provider, members):
@@ -1945,8 +1997,7 @@ class Team:
         OUTPUT.bell()
 
     def show_approval(self, number, request):
-        request.member.say(f"承認待ち #{number} {request.tool}\n{request.description}\n"
-                           f"/allow {number}  " + (f"/always {number}  " if request.always else "")
+        request.member.say(tr("承認待ち #{0} {1}\n{2}\n/allow {0}  ", number, tr(request.tool), request.description) + (f"/always {number}  " if request.always else "")
                            + f"/deny {number}", "system")
 
     def approval_banner(self):
@@ -1955,13 +2006,13 @@ class Team:
             return ()
         number, request = first
         remaining = len(self.approvals) - 1
-        more = f" ほか{remaining}件" if remaining else ""
+        more = tr(" ほか{0}件", remaining) if remaining else ""
         always = ""
         if request.always:
-            always = "a 編集も自動で許可 · " if request.tool == PLAN_APPROVAL else "a この会話の間は許可 · "
-        return (f"承認待ち #{number} {request.member.name} {request.tool}{more}",
+            always = tr("a 編集も自動で許可 · ") if request.tool == PLAN_APPROVAL else tr("a この会話の間は許可 · ")
+        return (tr("承認待ち #{0} {1} {2}{3}", number, request.member.name, tr(request.tool), more),
                 " ".join(request.description.split()),
-                f"y 許可 · {always}n 拒否 + Enter · 別の指示を送ると実行せずに優先  /approvals 全文")
+                tr("y 許可 · {0}n 拒否 + Enter · 別の指示を送ると実行せずに優先  /approvals 全文", always))
 
     def remove_interactions(self, member, protocol_id=None, *, keep_text=False):
         for pending in (self.approvals, self.questions):
@@ -2010,33 +2061,33 @@ class Team:
                 taken = True
             del self.questions[number]
             self.resume_after_wait(request.member)
-            show(f"質問 #{number} は回答せずに閉じました")
+            show(tr("質問 #{0} は回答せずに閉じました", number))
         for number, approval in list(self.approvals.items()):
             if approval.member is member:
                 dismissals.append(lambda _, respond=approval.respond: respond(False))
                 del self.approvals[number]
-                show(f"計画 #{number} の修正を依頼します" if approval.tool == PLAN_APPROVAL
-                     else f"承認待ち #{number} は実行せずに、新しい指示を優先します")
+                show(tr("計画 #{0} の修正を依頼します", number) if approval.tool == PLAN_APPROVAL
+                     else tr("承認待ち #{0} は実行せずに、新しい指示を優先します", number))
         self.resume_after_wait(member)
         return taken, dismissals
 
     def skip_question(self, identifier):
         digits = identifier.removeprefix("#")
         if not digits and len(self.questions) > 1:
-            raise ValueError("回答待ちの質問が複数あります。/skip N で指定してください")
+            raise ValueError(tr("回答待ちの質問が複数あります。/skip N で指定してください"))
         number = next(iter(self.questions), None) if not digits else int(digits) if digits.isdecimal() else None
         request = self.questions.get(number)
         if request is None:
-            raise ValueError("指定した質問はありません。/questions で確認してください")
+            raise ValueError(tr("指定した質問はありません。/questions で確認してください"))
         if request.protocol_id is not None:
             if request.dismiss is None:
-                raise ValueError("この質問は省略できません。回答するか /stop で中断してください")
+                raise ValueError(tr("この質問は省略できません。回答するか /stop で中断してください"))
             request.dismiss(QUESTION_SKIPPED)
         elif request.team_turn is not None:
             self.continue_team_turn(request, QUESTION_SKIPPED)
         del self.questions[number]
         self.resume_after_wait(request.member)
-        show(f"質問 #{number} を省略しました")
+        show(tr("質問 #{0} を省略しました", number))
 
     def continue_team_turn(self, request, prompt):
         turn = request.team_turn
@@ -2093,15 +2144,15 @@ class Team:
         request = self.questions[number]
         index = len(request.answers) if index is None else index
         current = request.questions[index]
-        heading = f"質問 #{number} · {request.member.name}（{index + 1}/{len(request.questions)}）"
+        heading = tr("質問 #{0} · {1}（{2}/{3}）", number, request.member.name, index + 1, len(request.questions))
         options = [f"  {i}. {label}" + (f" · {description}" if description else "")
                    for i, (label, description) in enumerate(current.options, 1)]
         return heading, current.text, *options
 
     def show_plain_question(self, number):
         request = self.questions[number]
-        action = ("固定表示の端末画面で /questions を開いて回答" if request.current().secret
-                  else f"/answer {number} 回答")
+        action = (tr("固定表示の端末画面で /questions を開いて回答") if request.current().secret
+                  else tr("/answer {0} 回答", number))
         show("\n".join((*self.question_lines(number), action)))
 
     def question_banner(self):
@@ -2109,21 +2160,21 @@ class Team:
         if first is None:
             return ()
         number, request = first
-        others = f" ほか{len(self.questions) - 1}件" if len(self.questions) > 1 else ""
+        others = tr(" ほか{0}件", len(self.questions) - 1) if len(self.questions) > 1 else ""
         if request.member in self.targets() or self.teamwork_task is not None:
-            other_way = "そのまま入力で返信" if request.protocol_id is None else "そのまま入力すると答えずに次の指示"
+            other_way = tr("そのまま入力で返信") if request.protocol_id is None else tr("そのまま入力すると答えずに次の指示")
         else:
-            other_way = f"そのまま入力すると {self.input_target()} に依頼"
-        return (f"回答待ち #{number} · {request.member.name}{others}",
-                " ".join(request.current().text.split()), f"← か Ctrl+N で回答 · {other_way}  /skip 省略")
+            other_way = tr("そのまま入力すると {0} に依頼", self.input_target())
+        return (tr("回答待ち #{0} · {1}{2}", number, request.member.name, others),
+                " ".join(request.current().text.split()), tr("← か Ctrl+N で回答 · {0}  /skip 省略", other_way))
 
     def answer_question(self, number, text, *, from_panel=False):
         request = self.questions.get(number)
         if request is None:
-            raise ValueError("指定した質問はありません。/questions で確認してください")
+            raise ValueError(tr("指定した質問はありません。/questions で確認してください"))
         current = request.current()
         if current.secret and not from_panel:
-            raise ValueError("非表示で入力する質問です。端末画面の質問欄で回答してください")
+            raise ValueError(tr("非表示で入力する質問です。端末画面の質問欄で回答してください"))
         answer = current.answer(text)
         answers = {**request.answers, current.key: answer}
         if len(answers) == len(request.questions):
@@ -2134,7 +2185,7 @@ class Team:
                 public = [", ".join(answers[item.key]) for item in request.questions if not item.secret]
                 if public:
                     self.record_instruction([request.member.name], "\n".join(public), kind="answer")
-            request.member.say(f"質問 #{number} の回答を受け付けました", "notice")
+            request.member.say(tr("質問 #{0} の回答を受け付けました", number), "notice")
         else:
             request.answers = answers
             if not from_panel:
@@ -2144,7 +2195,7 @@ class Team:
 
     def answer_approval(self, answer, identifier, *, always=False):
         if not identifier and len(self.approvals) > 1:
-            show("承認待ちが複数あります。/approvals で確認し、番号を指定してください")
+            show(tr("承認待ちが複数あります。/approvals で確認し、番号を指定してください"))
             return
         if not identifier and len(self.approvals) == 1:
             key = next(iter(self.approvals))
@@ -2153,10 +2204,10 @@ class Team:
             key = int(digits) if digits.isascii() and digits.isdecimal() and len(digits) < 12 else None
         request = self.approvals.get(key)
         if request is None:
-            show("指定した承認要求はありません")
+            show(tr("指定した承認要求はありません"))
             return
         if always and request.always is None:
-            show(f"この操作は都度の確認が必要です。/allow {key} で今回だけ許可できます")
+            show(tr("この操作は都度の確認が必要です。/allow {0} で今回だけ許可できます", key))
             return
         try:
             if always:
@@ -2165,8 +2216,8 @@ class Team:
                 request.respond(answer)
             del self.approvals[key]
             self.resume_after_wait(request.member)
-            decision = "会話中の許可" if always else "許可" if answer else "拒否"
-            request.member.say(f"#{key} の{decision}を送信しました", "notice")
+            decision = tr("会話中の許可") if always else tr("許可") if answer else tr("拒否")
+            request.member.say(tr("#{0} の{1}を送信しました", key, decision), "notice")
         except (OSError, ProtocolError) as error:
             show(str(error))
 
@@ -2185,7 +2236,7 @@ class Team:
             case "stop":
                 self.keep_input(line)
                 if not self.stop_all():
-                    show("実行中の作業はありません。アプリを閉じるには /quit")
+                    show(tr("実行中の作業はありません。アプリを閉じるには /quit"))
                 return
             case "handoff":
                 self.finish(line, raw_input=line)
@@ -2218,9 +2269,9 @@ class Team:
         self.record_instruction(names, line, raw_input=line)
         if member is not None and member.can_interject():
             member.interject(line, requeue=last)
-            show(f"チーム作業中の {member.name} に伝えました")
+            show(tr("チーム作業中の {0} に伝えました", member.name))
         else:
-            show("チーム作業の次の段階に伝えます")
+            show(tr("チーム作業の次の段階に伝えます"))
 
     def finisher(self):
         """The one AI that knows best where the work stands."""
@@ -2240,18 +2291,18 @@ class Team:
         member = member or self.finisher()
         if member is None or member.agent.closed:
             self.stop_all()
-            show("依頼先の AI に接続していません。/join で参加できます")
+            show(tr("依頼先の AI に接続していません。/join で参加できます"))
             return
         self.stop_all()
         member.enqueue_prompt(FinishTurn(instruction))
         self.record_instruction([member.name], instruction, kind="priority", raw_input=raw_input)
-        show(f"ほかの作業を止めて、{member.name} だけで締めます")
+        show(tr("ほかの作業を止めて、{0} だけで締めます", member.name))
 
     @staticmethod
     def valid_instruction(instruction):
         if instruction and len(instruction.encode("utf-8")) <= MAX_INSTRUCTION_BYTES:
             return True
-        show(f"指示は1〜{MAX_INSTRUCTION_BYTES:,} UTF-8バイトで入力してください")
+        show(tr("指示は1〜{0:,} UTF-8バイトで入力してください", MAX_INSTRUCTION_BYTES))
         return False
 
     def submit(self, targets, instruction, *, raw_input=None, separate=False):
@@ -2259,7 +2310,7 @@ class Team:
             return
         targets = [member for member in targets if not member.agent.closed]
         if not targets:
-            show("依頼先の AI に接続していません。/join で参加できます")
+            show(tr("依頼先の AI に接続していません。/join で参加できます"))
             return
         if self.teamwork_task is not None and not self.teamwork_waiting():
             later = tuple(member for member in targets if separate or not member.can_interject())
@@ -2278,7 +2329,7 @@ class Team:
             member = targets[0] if len(targets) == 1 else None
             instruction = text
         if member is None:
-            show("割り込み先を @name で指定してください")
+            show(tr("割り込み先を @name で指定してください"))
             return False
         if not self.valid_instruction(instruction):
             return False
@@ -2291,9 +2342,9 @@ class Team:
         self.remove_text_questions(member)
         if member.active and not member.interrupt_requested:
             member.request_stop()
-            member.say("作業を中断し、割り込み依頼を優先します", "notice")
+            member.say(tr("作業を中断し、割り込み依頼を優先します"), "notice")
         else:
-            member.say("割り込み依頼を受け付けました", "notice")
+            member.say(tr("割り込み依頼を受け付けました"), "notice")
         return True
 
     def send_individual(self, targets, instruction, *, raw_input=None, recorded=False, separate=False):
@@ -2320,19 +2371,19 @@ class Team:
                 continue
             accepted.append(member.name)
             if not member.ready:
-                delayed.append(f"{member.name}（接続待ち）")
+                delayed.append(tr("{0}（接続待ち）", member.name))
             elif member.active or member.waiting_for_workspace or len(member.prompts) > 1:
-                reason = member.wait_reason(include_text=False) or "先の依頼が終了するまで"
-                delayed.append(f"{member.name}（{reason}）")
+                reason = member.wait_reason(include_text=False) or tr("先の依頼が終了するまで")
+                delayed.append(tr("{0}（{1}）", member.name, reason))
             elif self.turn_lock.locked():
-                others = "、".join(other.name for other in self.members.values() if other.active and other is not member)
-                delayed.append(f"{member.name}（{others or 'ほかのAI'} の作業が終わるまで。すぐ始めるには /now）")
+                others = tr("、").join(other.name for other in self.members.values() if other.active and other is not member)
+                delayed.append(tr("{0}（{1} の作業が終わるまで。すぐ始めるには /now）", member.name, others or tr("ほかのAI")))
         if accepted and not recorded:
             self.record_instruction(accepted, instruction, raw_input=raw_input)
         if added:
-            show(f"作業中の {'、'.join(added)} に伝えました")
+            show(tr("作業中の {0} に伝えました", tr("、").join(added)))
         if delayed:
-            show(f"依頼を保留 {'、'.join(delayed)}")
+            show(tr("依頼を保留 {0}", tr("、").join(delayed)))
 
     def start_teamwork(self, instruction, *, raw_input, owner=None, together=False, long=0):
         """Let the team work on one request: freely together, or in the fixed steps of /team."""
@@ -2340,7 +2391,7 @@ class Team:
             return
         available = [member for member in self.members.values() if not member.agent.closed]
         if owner is not None and owner not in available:
-            show(f"担当 @{owner.name} の接続は終了しました")
+            show(tr("担当 @{0} の接続は終了しました", owner.name))
             return
         if len(available) < 2 and not (available and long):
             self.submit(available, instruction, raw_input=raw_input)
@@ -2369,7 +2420,7 @@ class Team:
         kind = "teamwork" if job.teamwork else "message"
         self.record_instruction(names, job.instruction, kind=kind, raw_input=raw_input)
         self.deferred.append(job)
-        show(f"依頼を保留 {'、'.join(names)}（チームの順番待ち {len(self.deferred)}件）")
+        show(tr("依頼を保留 {0}（チームの順番待ち {1}件）", tr("、").join(names), len(self.deferred)))
 
     def dispatch_deferred(self):
         while self.teamwork_task is None and self.deferred:
@@ -2383,12 +2434,12 @@ class Team:
                 if available or self.finisher() is not None:
                     self.launch_teamwork(replace(job, members=available or (self.finisher(),)))
                 else:
-                    show("保留していた依頼は宛先の接続が終了しました", kind="alert")
+                    show(tr("保留していた依頼は宛先の接続が終了しました"), kind="alert")
             elif job.teamwork:
                 roles = job.roles
                 reviewers = tuple(member for member in roles.reviewers if member in available)
                 if not {roles.planner, roles.builder} <= set(available) or roles.reviewers and not reviewers:
-                    show("保留していたチーム依頼は担当者またはレビュー役の接続が終了しました", kind="alert")
+                    show(tr("保留していたチーム依頼は担当者またはレビュー役の接続が終了しました"), kind="alert")
                 else:
                     self.launch_teamwork(QueuedRequest(
                         available, job.instruction, teamwork=True, roles=replace(roles, reviewers=reviewers),
@@ -2396,11 +2447,11 @@ class Team:
             elif available:
                 self.send_individual(available, job.instruction, recorded=True)
             else:
-                show("保留していた依頼は宛先の接続が終了しました", kind="alert")
+                show(tr("保留していた依頼は宛先の接続が終了しました"), kind="alert")
 
     def launch_teamwork(self, job):
         first = job.roles.planner if job.roles else job.members[0]
-        self.teamwork_status = f"チーム作業 順番待ち @{first.name}"
+        self.teamwork_status = tr("チーム作業 順番待ち @{0}", first.name)
         show(self.teamwork_status)
         task = asyncio.create_task(self.coordinate(job.roles, job.instruction) if job.roles
                                    else self.cooperate(first, job.instruction, long=job.long))
@@ -2438,8 +2489,8 @@ class Team:
                 member.request_stop()
                 stopped.append(member.name)
         if stopped or queued or teamwork is not None:
-            names = f" · {'、'.join(stopped)}" if stopped else ""
-            show(f"全体の中断を依頼しました{names} · 保留の取り消し {queued}件")
+            names = f" · {tr('、').join(stopped)}" if stopped else ""
+            show(tr("全体の中断を依頼しました{0} · 保留の取り消し {1}件", names, queued))
             return True
         return any(member.active for member in self.members.values())
 
@@ -2454,7 +2505,7 @@ class Team:
         if self.members.get(member.name) is not member or member.agent.closed or worker is None or worker.done():
             return ""
         if not side_by_side:
-            self.teamwork_status = f"チーム作業 {phase}{label} @{member.name}"
+            self.teamwork_status = tr("チーム作業 {0}{1} @{2}", tr(phase), label, member.name)
             show(self.teamwork_status)
             self.teamwork_stage = member, phase
         result = asyncio.get_running_loop().create_future()
@@ -2504,7 +2555,7 @@ class Team:
             if long:
                 parts.append(
                     "長く続ける依頼です。区切りのよいところまで進めて返信を終え、まだ残りがあれば、"
-                    f"返信の最後の行に「{CONTINUE}」とだけ書いてください。すぐに次の番を渡します。\n"
+                    f"返信の最後の行に「{tr(CONTINUE)}」とだけ書いてください。すぐに次の番を渡します。\n"
                     "すべて終えたとき、利用者の判断がないと進めないとき、同じ失敗を繰り返しているときは、それを書かずに結果や理由を返してください。")
             prompt = "\n\n".join(parts)
             rounds = turns = 0
@@ -2514,15 +2565,15 @@ class Team:
                 requests = []
                 outcome = await self.work_stage(member, TOGETHER, prompt, requests=requests,
                                                 room=HELP_PER_ROUND if may_ask else 0, long=bool(long),
-                                                label=f"{turns}回目" if long else "")
+                                                label=tr("{0}回目", turns) if long else "")
                 if not outcome:
-                    show("完了報告を受け取れなかったため、チーム作業を終了しました", kind="alert")
+                    show(tr("完了報告を受け取れなかったため、チーム作業を終了しました"), kind="alert")
                     return
                 if not requests and not (long and wants_to_continue(outcome)):
-                    show("チーム作業を完了しました")
+                    show(tr("チーム作業を完了しました"))
                     return
                 if long and turns >= long:
-                    show(f"{turns}回続けたので、ここで一度止めました。続けるには /long 続きをお願いします", kind="alert")
+                    show(tr("{0}回続けたので、ここで一度止めました。続けるには /long 続きをお願いします", turns), kind="alert")
                     return
                 parts = [request] if long else []
                 if requests:
@@ -2532,7 +2583,7 @@ class Team:
                 else:
                     parts.append("続きを進めてください。")
                 if long:
-                    parts.append(f"まだ残りがあれば、今回も最後の行に「{CONTINUE}」とだけ書いてください。終わったら書かずに結果を返してください。")
+                    parts.append(f"まだ残りがあれば、今回も最後の行に「{tr(CONTINUE)}」とだけ書いてください。終わったら書かずに結果を返してください。")
                 elif helpers and rounds < HELP_ROUNDS:
                     parts.append("さらに必要な場合だけ、同じ書き方でもう一度頼めます。そうでなければ、作業を終えて利用者に結果を返してください。")
                 else:
@@ -2549,7 +2600,7 @@ class Team:
         report = MARKER.sub("", report).strip()
         several = len(requests) > 1
         if several:
-            self.teamwork_status = f"チーム作業 {HELP_STAGE} " + " ".join(dict.fromkeys(f"@{helper.name}" for helper, _ in requests))
+            self.teamwork_status = tr("チーム作業 {0} ", tr(HELP_STAGE)) + " ".join(dict.fromkeys(f"@{helper.name}" for helper, _ in requests))
             show(self.teamwork_status)
 
         async def ask(helper, task):
@@ -2579,16 +2630,16 @@ class Team:
                                             "計画だけを読んで作業できるように、対象のファイルと前提を具体的に書いてください。") +
                                          "利用者の判断が必要なら質問してください。\n"
                                          "質問への回答、引き継ぎ、コミットや push、作業の終了だけの依頼なら、"
-                                         f"調査も計画もせずに「{NO_PLAN}」とだけ返してください。担当がすぐに行います。")
+                                         f"調査も計画もせずに「{tr(NO_PLAN)}」とだけ返してください。担当がすぐに行います。")
             if not plan:
-                show("担当の計画を受け取れなかったため、チーム作業を終了しました", kind="alert")
+                show(tr("担当の計画を受け取れなかったため、チーム作業を終了しました"), kind="alert")
                 return
-            if plan.strip(" \n。.*「」") == NO_PLAN:
-                show("計画とレビューを省いて進めます")
+            if plan.strip(" \n。.*「」“”\"").casefold() in {text.casefold() for text in variants(NO_PLAN)}:
+                show(tr("計画とレビューを省いて進めます"))
                 outcome = await self.work_stage(builder, TEAM_FINAL, f"{request}\n\n計画とレビューは省きました。"
                                                 "頼まれたことだけをこの返信の中で終え、新しい作業を始めないでください。")
                 if not outcome:
-                    show("担当の完了報告を受け取れなかったため、チーム作業を終了しました", kind="alert")
+                    show(tr("担当の完了報告を受け取れなかったため、チーム作業を終了しました"), kind="alert")
                 return
             handoff = f"{request}\n\n担当 @{planner.name} の計画\n{plan}"
             reviews = []
@@ -2599,9 +2650,9 @@ class Team:
                 if opinion:
                     reviews.append(f"@{member.name} のレビュー\n{opinion}")
                 else:
-                    show(f"@{member.name} のレビューを受け取れませんでした", kind="alert")
+                    show(tr("@{0} のレビューを受け取れませんでした", member.name), kind="alert")
             if roles.reviewers and not reviews:
-                show("レビューを受け取れなかったため、実装に進まずチーム作業を終了しました", kind="alert")
+                show(tr("レビューを受け取れなかったため、実装に進まずチーム作業を終了しました"), kind="alert")
                 return
             prompt = "\n\n".join([handoff, *reviews,
                                   "利用者の依頼と作業先の規約を優先し、レビューの指摘を突き合わせて対応を決めてください。"
@@ -2610,9 +2661,9 @@ class Team:
                                   "ファイルの変更・コマンドの実行・Git の操作など、依頼の完了に必要な作業をこの返信の中で最後まで進めてください。"])
             outcome = await self.work_stage(builder, TEAM_FINAL, prompt)
             if outcome:
-                show("チーム作業を完了しました")
+                show(tr("チーム作業を完了しました"))
             else:
-                show("担当の完了報告を受け取れなかったため、チーム作業を終了しました", kind="alert")
+                show(tr("担当の完了報告を受け取れなかったため、チーム作業を終了しました"), kind="alert")
         finally:
             self.teamwork_status = ""
             self.teamwork_task = None
@@ -2644,7 +2695,7 @@ class Team:
             try:
                 self.input_log.append(text)
             except OSError as error:
-                show(f"入力履歴を保存できません: {error}", kind="alert")
+                show(tr("入力履歴を保存できません: {0}", error), kind="alert")
                 self.input_log = None
 
     def change_participants(self, command, text):
@@ -2687,7 +2738,7 @@ class Team:
             if (self.cwd / first[1:]).exists():
                 self.converse(line)
             else:
-                show(f"参加者が見つかりません: {first}")
+                show(tr("参加者が見つかりません: {0}", first))
             return
         targets = list(dict.fromkeys(targets))
         match = COMMAND.match(rest)
@@ -2709,13 +2760,13 @@ class Team:
                 self.submit(targets, rest, raw_input=line)
         elif targets == list(self.members.values()) and len(targets) > 1:
             self.audience = "each"
-            show("そのまま入力した依頼を全員に送り、別々の回答をもらいます")
+            show(tr("そのまま入力した依頼を全員に送り、別々の回答をもらいます"))
         elif len(targets) > 1:
-            show("依頼先は1人か @all を指定してください")
+            show(tr("依頼先は1人か @all を指定してください"))
         else:
             self.audience = "one"
             self.lead_name = targets[0].name
-            show(f"そのまま入力した依頼は {self.lead_name} に送ります")
+            show(tr("そのまま入力した依頼は {0} に送ります", self.lead_name))
 
     def member_command(self, command, text):
         try:
@@ -2732,34 +2783,34 @@ class Team:
                     member.request_stop()
                 elif any(request.member is member and request.protocol_id is None for request in self.questions.values()):
                     self.remove_text_questions(member)
-                    member.say("本文の質問を取り消しました", "notice")
+                    member.say(tr("本文の質問を取り消しました"), "notice")
                 else:
-                    raise ValueError("実行中の作業はありません")
+                    raise ValueError(tr("実行中の作業はありません"))
             elif command == "/compact":
                 if self.teamwork_task is not None:
-                    raise ValueError("チーム作業が終わってから圧縮できます")
+                    raise ValueError(tr("チーム作業が終わってから圧縮できます"))
                 if member.compacting:
-                    raise ValueError("すでに会話を圧縮しています")
+                    raise ValueError(tr("すでに会話を圧縮しています"))
                 member.enqueue_prompt(COMPACT)
-                member.say("圧縮を予約しました", "notice")
+                member.say(tr("圧縮を予約しました"), "notice")
             else:
                 instruction = (
-                    "現在の作業ディレクトリの Git 未コミット変更をレビューしてください。"
-                    "対象範囲は作業ディレクトリ以下です。ステージ済みと未ステージの差分を読み、"
-                    "未追跡ファイルのうち変更に関係するものも確認してください。"
-                    "ファイルには変更を加えず、重要な問題からファイル名・行番号、影響、根拠を示してください。"
+                    tr("現在の作業ディレクトリの Git 未コミット変更をレビューしてください。"
+                       "対象範囲は作業ディレクトリ以下です。ステージ済みと未ステージの差分を読み、"
+                       "未追跡ファイルのうち変更に関係するものも確認してください。"
+                       "ファイルには変更を加えず、重要な問題からファイル名・行番号、影響、根拠を示してください。")
                 )
                 if focus:
-                    instruction += f"\n\n追加の観点 {focus}"
+                    instruction += tr("\n\n追加の観点 {0}", focus)
                 self.submit([member], instruction, raw_input=f"{command} {text}".strip(), separate=True)
         except ValueError as error:
             member.say(str(error), "system")
 
     async def show_diff(self, path):
         try:
-            show_page("変更", await working_diff(self.cwd, path))
+            show_page(tr("変更"), await working_diff(self.cwd, path))
         except (OSError, TimeoutError, ValueError) as error:
-            show(f"差分を表示できませんでした: {error or 'Git から応答がありません'}")
+            show(tr("差分を表示できませんでした: {0}", error or tr("Git から応答がありません")))
 
     def start_long(self, text, raw_input):
         owner, limit = None, None
@@ -2774,7 +2825,7 @@ class Team:
             else:
                 break
         if not text or owner is None and re.match(r"@" + NAME + r"(?:\s|$)", text) and not (self.cwd / text.split()[0][1:]).exists():
-            show("/long <text>、/long @name <text>、/long unlimited <text>、/long max=100 <text> の形で指定してください")
+            show(tr("/long <text>、/long @name <text>、/long unlimited <text>、/long max=100 <text> の形で指定してください"))
             return
         self.start_teamwork(text, raw_input=raw_input, owner=owner, together=True, long=limit or LONG_TURNS)
 
@@ -2793,13 +2844,13 @@ class Team:
                 paths, read_only = [], True
                 instruction = remainder.removeprefix("--read-only ").strip()
             else:
-                raise ValueError("/parallel @name --read-only <text> または /parallel @name path -- <text>")
+                raise ValueError(tr("/parallel @name --read-only <text> または /parallel @name path -- <text>"))
             if member is None or not (read_only or paths) or not instruction or len(instruction.encode("utf-8")) > MAX_INSTRUCTION_BYTES:
-                raise ValueError("参加中のAIと担当パス（または --read-only）、指示を指定してください")
+                raise ValueError(tr("参加中のAIと担当パス（または --read-only）、指示を指定してください"))
             scope = WorkScope.from_paths(self.cwd, paths, read_only=read_only)
             member.enqueue_prompt(ParallelTurn(scope.prompt(self.cwd) + "\n\n" + instruction, scope))
             self.record_instruction([member.name], instruction, raw_input=raw_input)
-            show(f"並行依頼 @{member.name} · 担当範囲が空き次第開始します")
+            show(tr("並行依頼 @{0} · 担当範囲が空き次第開始します", member.name))
         except (OSError, RuntimeError, ValueError) as error:
             show(str(error))
 
@@ -2810,50 +2861,51 @@ class Team:
             case "/quit":
                 return False
             case "/help":
-                show_page("使い方", HELP)
+                show_page(tr("使い方"), help_page())
+            case "/lang":
+                self.change_language(text)
             case "/keys":
-                show_page("ショートカット", SHORTCUT_HELP)
+                show_page(tr("ショートカット"), shortcut_page())
             case "/thoughts":
                 if OUTPUT.interactive:
                     OUTPUT.toggle_thoughts()
                 else:
-                    show("公開思考の表示は端末の会話画面で切り替えられます")
+                    show(tr("公開思考の表示は端末の会話画面で切り替えられます"))
             case "/rules" if text == "init":
                 try:
                     init_team_rules(self.rules_path)
-                    show(f"共通ルールのひな形を作成しました {self.rules_path}")
+                    show(tr("共通ルールのひな形を作成しました {0}", self.rules_path))
                 except FileExistsError:
-                    show(f"共通ルールは作成済みです {self.rules_path}")
+                    show(tr("共通ルールは作成済みです {0}", self.rules_path))
                 except OSError as error:
-                    show(f"共通ルールを作成できません {self.rules_path}\n{error}")
+                    show(tr("共通ルールを作成できません {0}\n{1}", self.rules_path, error))
             case "/rules":
                 self.project_rules(announce=True)
             case "/status":
-                lines = [self.status_lines()[0][0], f"共有メモ {self.notebook.path}"]
+                lines = [self.status_lines()[0][0], tr("共有メモ {0}", self.notebook.path)]
                 if self.history is not None:
-                    lines.append(f"会話履歴 {self.history.path}")
+                    lines.append(tr("会話履歴 {0}", self.history.path))
                 if self.deferred:
-                    lines.append(f"チームの順番待ち {len(self.deferred)}件")
-                lines.extend(f"{member.status()} / メモ保留 {len(member.inbox)} 件"
-                             f" / 受信枠超過 {member.dropped} 件 / 指示保留 {len(member.prompts)} 件"
+                    lines.append(tr("チームの順番待ち {0}件", len(self.deferred)))
+                lines.extend(tr("{0} / メモ保留 {1} 件 / 受信枠超過 {2} 件 / 指示保留 {3} 件", member.status(), len(member.inbox), member.dropped, len(member.prompts))
                              for member in self.members.values())
-                show_page("状態", "\n".join(lines))
+                show_page(tr("状態"), "\n".join(lines))
             case "/approvals":
                 if self.approvals and OUTPUT.interactive:
-                    show_page("承認待ち", "\n\n".join(
-                        f"#{number} {request.member.name} {request.tool}\n{request.description}\n"
+                    show_page(tr("承認待ち"), "\n\n".join(
+                        f"#{number} {request.member.name} {tr(request.tool)}\n{request.description}\n"
                         f"/allow {number}  /deny {number}" for number, request in self.approvals.items()))
                 elif self.approvals:
                     for number, request in self.approvals.items():
                         self.show_approval(number, request)
                 else:
-                    show("承認待ちの操作はありません")
+                    show(tr("承認待ちの操作はありません"))
             case "/questions":
                 if self.questions:
                     for number in self.questions:
                         self.show_plain_question(number)
                 else:
-                    show("回答待ちの質問はありません")
+                    show(tr("回答待ちの質問はありません"))
             case "/answer":
                 identifier, _, answer = text.partition(" ")
                 try:
@@ -2870,13 +2922,13 @@ class Team:
             case "/rename":
                 try:
                     if self.workspace is None:
-                        raise ValueError("保存先のある会話で名前を設定できます")
+                        raise ValueError(tr("保存先のある会話で名前を設定できます"))
                     self.workspace.rename(text)
-                    show(f"会話名を変更しました   {text}")
+                    show(tr("会話名を変更しました   {0}", text))
                 except (OSError, ValueError) as error:
                     show(str(error))
             case "/finish":
-                self.finish(text or "引き継ぎをお願いします", raw_input=line)
+                self.finish(text or tr("引き継ぎをお願いします"), raw_input=line)
             case "/stop" if text == "all":
                 self.stop_all()
             case "/stop" | "/compact" | "/review":
@@ -2901,7 +2953,7 @@ class Team:
                 try:
                     paths = shlex.split(text)
                     if len(paths) > 1 or paths and not paths[0]:
-                        raise ValueError("/diff [path] の形で指定してください")
+                        raise ValueError(tr("/diff [path] の形で指定してください"))
                 except ValueError as error:
                     show(str(error))
                 else:
@@ -2909,16 +2961,16 @@ class Team:
                     self.command_tasks.add(task)
                     task.add_done_callback(self.command_tasks.discard)
             case "/resume":
-                show("会話一覧は端末画面で開けます。起動時の --resume でも再開できます")
+                show(tr("会話一覧は端末画面で開けます。起動時の --resume でも再開できます"))
             case "/view" if text in {"chat", "all", "notes"} or text in self.members:
                 if not OUTPUT.interactive:
-                    show("端末画面を開くと表示を切り替えられます")
+                    show(tr("端末画面を開くと表示を切り替えられます"))
                 elif text == "chat":
                     OUTPUT.close_page()
                 else:
                     OUTPUT.open_view(text)
             case "/view":
-                show("/view chat、/view all、/view notes、または /view name")
+                show(tr("/view chat、/view all、/view notes、または /view name"))
             case "/allow" | "/deny":
                 self.answer_approval(command == "/allow", text)
             case "/always":
@@ -2926,7 +2978,7 @@ class Team:
             case "/share" if text in {"on", "off", "toggle"}:
                 self.toggle(not self.enabled if text == "toggle" else text == "on")
             case "/share":
-                show("/share on、/share off、または /share toggle")
+                show(tr("/share on、/share off、または /share toggle"))
             case "/team":
                 owner = None
                 instruction = text
@@ -2935,9 +2987,9 @@ class Team:
                     owner = self.members.get(address[1:])
                 if not text and len(self.connected()) > 1:
                     self.audience = "team"
-                    show("そのまま入力した依頼を、役割を決めずにチームで協力して進めます")
+                    show(tr("そのまま入力した依頼を、役割を決めずにチームで協力して進めます"))
                 elif not instruction or text.startswith("@") and owner is None:
-                    show("/team <text>、または /team @name <text> で参加中の実装担当を指定してください")
+                    show(tr("/team <text>、または /team @name <text> で参加中の実装担当を指定してください"))
                 else:
                     self.start_teamwork(instruction, raw_input=line, owner=owner)
             case "/long":
@@ -2958,11 +3010,11 @@ class Team:
                 self.address(line)
             case _ if self.lead is not None and self.lead.agent.is_command(line):
                 if len(self.targets()) > 1:
-                    show(f"依頼先が「{self.target_label()}」のときは @name {line} の形で送ってください")
+                    show(tr("依頼先が「{0}」のときは @name {1} の形で送ってください", self.target_label(), line))
                 else:
                     self.submit([self.lead], line, raw_input=line)
             case _ if COMMAND.match(line):
-                show("不明なコマンドです。/help で確認できます")
+                show(tr("不明なコマンドです。/help で確認できます"))
             case _ if line:
                 self.converse(line)
         return True
@@ -3023,15 +3075,15 @@ def resume_panel(choices, selected, size, current, busy):
     height, width = size
     count = min(8, max(1, height // 2 - 2))
     start = min(max(0, selected - count // 2), max(0, len(choices) - count))
-    panel = [f"会話を再開  {selected + 1}/{len(choices)}  ↑↓ 選択 · Enter · Esc"]
+    panel = [tr("会話を再開  {0}/{1}  ↑↓ 選択 · Enter · Esc", selected + 1, len(choices))]
     if busy and choices[selected][0] != current:
-        panel.append("切り替えると現在の作業を停止します")
+        panel.append(tr("切り替えると現在の作業を停止します"))
     for index in range(start, min(len(choices), start + count)):
         path, title, summary = choices[index]
         marker = "> " if index == selected else "  "
         label = title or path.name.removesuffix(".md")
         if path == current:
-            label += "（現在）"
+            label += tr("（現在）")
         panel.append(marker + next(wrap(f"{label}  {summary}".rstrip(), max(1, width - 3))))
     return tuple(panel)
 
@@ -3042,12 +3094,12 @@ def answer_panel(team, number, picker, size):
     height, width = size
     heading = next(wrap(team.question_lines(number)[0], max(1, width - 1)))
     description = next(wrap(" ".join(question.text.split()), max(1, width - 1)))
-    switch = " · Ctrl+N 次の質問" if len(team.questions) > 1 else ""
-    action = "送信" if len(request.answers) + 1 == len(request.questions) else "次の項目"
+    switch = tr(" · Ctrl+N 次の質問") if len(team.questions) > 1 else ""
+    action = tr("送信") if len(request.answers) + 1 == len(request.questions) else tr("次の項目")
     if picker.editing:
-        secret = "（非表示）" if question.secret else ""
-        return heading, question.text, f"自由入力{secret} · Enter {action} · Esc 閉じる{switch}"
-    labels = [label for label, _ in question.options] + ["自由入力"]
+        secret = tr("（非表示）") if question.secret else ""
+        return heading, question.text, tr("自由入力{0} · Enter {1} · Esc 閉じる{2}", secret, action, switch)
+    labels = [label for label, _ in question.options] + [tr("自由入力")]
     count = max(1, height // 2 - 4)
     start = min(max(0, picker.focus - count // 2), max(0, len(labels) - count))
     rows = []
@@ -3060,8 +3112,8 @@ def answer_panel(team, number, picker, size):
         detail = question.options[picker.focus][1]
         if detail:
             rows.append(next(wrap(detail, max(1, width - 1))))
-    multi = " · Space 選択" if question.multi else ""
-    return heading, description, *rows, f"↑↓ 移動{multi} · Enter {action} · Esc 閉じる{switch}"
+    multi = tr(" · Space 選択") if question.multi else ""
+    return heading, description, *rows, tr("↑↓ 移動{0} · Enter {1} · Esc 閉じる{2}", multi, action, switch)
 
 
 async def screen_console(team, args):
@@ -3098,11 +3150,11 @@ async def screen_console(team, args):
                 if current is not None:
                     panel = answer_panel(team, question, picker, terminal.size())
                 else:
-                    heading = ("回答待ちの質問はありません" if question is None
-                               else f"質問 #{question} の受付は終了しました")
-                    controls = "Esc 依頼欄へ戻る"
+                    heading = (tr("回答待ちの質問はありません") if question is None
+                               else tr("質問 #{0} の受付は終了しました", question))
+                    controls = tr("Esc 依頼欄へ戻る")
                     if team.questions:
-                        controls += " · Ctrl+N 質問を開く"
+                        controls += tr(" · Ctrl+N 質問を開く")
                     panel = (heading, controls)
             busy = team.teamwork_task is not None or any(member.has_work() for member in team.members.values())
             menu = resume_panel(choices, selected, terminal.size(), team.notebook.path, busy) if choices else ()
@@ -3121,7 +3173,7 @@ async def screen_console(team, args):
             if team.menu is not None:
                 shown, shown_cursor = team.menu.query, len(team.menu.query)
             OUTPUT.paint(team.status_lines(frame), shown, shown_cursor, team.approval_banner(), panel, menu, waiting=team.question_banner(), notice=notice,
-                         target=team.input_target(), menu_label=team.menu.label if team.menu else "再開",
+                         target=team.input_target(), menu_label=tr(team.menu.label) if team.menu else tr("再開"),
                          suggestions=completion.rows(), hint=team.target_hint())
             refresh_at = loop.time() + 1 / 60
             await asyncio.sleep(0)
@@ -3191,7 +3243,7 @@ async def screen_console(team, args):
             else:
                 team.stop_all()
                 quit_until = now + QUIT_WINDOW
-                notice = "もう一度 Ctrl+C で終了"
+                notice = tr("もう一度 Ctrl+C で終了")
             choices = []
             continue
         if choices:
@@ -3217,7 +3269,7 @@ async def screen_console(team, args):
                             configuration = participants(options, workspace, {})
                             notebook = Notebook(path, resume=True)
                         except (OSError, ValueError, KeyError, TypeError) as error:
-                            show(f"会話を再開できません {error}")
+                            show(tr("会話を再開できません {0}", error))
                         else:
                             return workspace, configuration, notebook
             continue
@@ -3250,7 +3302,7 @@ async def screen_console(team, args):
                 elif current is not None and len(numbers) < 2:
                     continue
                 elif text:
-                    notice = "入力中の回答があります。Enter で確定、Esc で依頼欄へ"
+                    notice = tr("入力中の回答があります。Enter で確定、Esc で依頼欄へ")
                     continue
                 if numbers:
                     question = (numbers[(numbers.index(question) + 1) % len(numbers)]
@@ -3290,7 +3342,7 @@ async def screen_console(team, args):
             case Paste(pasted) if not (current is not None and current.secret and "\n" in pasted.strip()):
                 pasted = visible(pasted).expandtabs(4).rstrip("\n")
                 if len(text) + len(pasted) > MAX_INPUT_CHARS:
-                    notice = f"入力は{MAX_INPUT_CHARS:,}文字までです。長い内容はファイルに保存してパスを伝えてください"
+                    notice = tr("入力は{0:,}文字までです。長い内容はファイルに保存してパスを伝えてください", MAX_INPUT_CHARS)
                     continue
                 if picker is not None:
                     picker.editing = True
@@ -3364,7 +3416,7 @@ async def screen_console(team, args):
             case "\x12":
                 if not answering:
                     recent = dict.fromkeys(reversed(team.input_history))
-                    team.menu = Menu("検索", "以前の入力", [(value, "") for value in recent], None)
+                    team.menu = Menu("検索", tr("以前の入力"), [(value, "") for value in recent], None)
             case Key.F2:
                 OUTPUT.open_view("all")
             case "\t":
@@ -3375,7 +3427,7 @@ async def screen_console(team, args):
                 elif not answering:
                     team.cycle_target()
                     if team.teamwork_task is not None:
-                        notice = f"チーム作業が終わった後の依頼先 {team.target_label()}"
+                        notice = tr("チーム作業が終わった後の依頼先 {0}", team.target_label())
             case _ if (isinstance(key, str) and (key.isprintable() or key == "\n") or key == Key.NEWLINE) \
                     and len(text) < MAX_INPUT_CHARS:
                 key = "\n" if key == Key.NEWLINE else key
@@ -3409,16 +3461,16 @@ async def run(args, configuration, workspace, models, opened=None):
             server = await asyncio.start_unix_server(team.claude_hook, path=hook_socket, limit=256)
             async with server:
                 if not OUTPUT.interactive:
-                    show(f"共有メモ {notebook.path}")
+                    show(tr("共有メモ {0}", notebook.path))
                 team.toggle(enabled)
                 team.load_input_history(workspace.directory / "input-history.jsonl")
                 if workspace.resume:
                     team.restore_history()
                 elif OUTPUT.interactive:
-                    show("入力して依頼  Tab 依頼先  / コマンド  @ 相手・ファイル  ! シェル  Shift+Tab 権限モード  Esc 中断  /help 使い方",
+                    show(tr("入力して依頼  Tab 依頼先  / コマンド  @ 相手・ファイル  ! シェル  Shift+Tab 権限モード  Esc 中断  /help 使い方"),
                          kind="welcome")
                 else:
-                    show(HELP)
+                    show(help_page())
                 for member in team.members.values():
                     team.start_member(member)
                 tasks = [asyncio.create_task(team.pump()), asyncio.create_task(team.refresh_quotas())]
@@ -3438,9 +3490,9 @@ def model_overrides(specs):
         name, separator, model = spec.partition("=")
         model = model.strip()
         if not (separator and re.fullmatch(NAME, name) and 0 < len(model) <= 160 and model.isprintable()):
-            raise ValueError(f"--model {spec} は name=model の形で入力してください")
+            raise ValueError(tr("--model {0} は name=model の形で入力してください", spec))
         if name in models:
-            raise ValueError(f"モデル指定が重複しています: {name}")
+            raise ValueError(tr("モデル指定が重複しています: {0}", name))
         models[name] = model
     return models
 
@@ -3460,25 +3512,30 @@ def last_participants(cwd):
 
 
 def choose_participants(cwd, models, previous=([], {})):
-    print(f"Teamstream  作業先 {cwd}")
+    print(tr("Teamstream  作業先 {0}", cwd))
     choices = {name: builtin_participant(name) for name in ADAPTERS}
     last, last_models = previous
     if last:
         for participant in last:
             choices[participant[0]] = participant
-        label = "、".join(name + (f" ({last_models[name]})" if name in last_models else "") for name, _, _ in last)
-        print(f"前回 {label}")
-    default = "Enterで前回と同じ" if last else "Enterで一覧の全員"
+        label = tr("、").join(name + (f" ({last_models[name]})" if name in last_models else "") for name, _, _ in last)
+        print(tr("前回 {0}", label))
+    default = tr("Enterで前回と同じ") if last else tr("Enterで一覧の全員")
     while True:
         keys = {}
         for number, (name, adapter, _) in enumerate(choices.values(), 1):
             suffix = f" ({adapter.provider})" if name != adapter.provider else ""
             print(f"  {number}  {name}{suffix}")
             keys[str(number)] = keys[name] = name
-        print("  a  AIを追加")
-        selection = input(f"起動するAI（例 1 3、{default}、qで終了）> ").strip()
+        print(tr("  a  AIを追加"))
+        print("  l  Language / 语言 / 言語")
+        selection = input(tr("起動するAI（例 1 3、{0}、qで終了）> ", default)).strip()
         if selection.lower() == "q":
             return []
+        if selection.lower() == "l":
+            choose_language()
+            default = tr("Enterで前回と同じ") if last else tr("Enterで一覧の全員")
+            continue
         if selection.lower() == "a":
             try:
                 added = choose_additional_participant(choices)
@@ -3493,14 +3550,14 @@ def choose_participants(cwd, models, previous=([], {})):
             return last
         values = selection.replace(",", " ").split()
         if any(value not in keys for value in values):
-            print("表示された番号か名前をスペースで区切って指定してください")
+            print(tr("表示された番号か名前をスペースで区切って指定してください"))
             continue
         names = list(dict.fromkeys(keys[value] for value in values)) if values else list(choices)
         break
 
     for name in names:
         while name not in models:
-            model = input(f"{name} のモデルID（EnterでCLIの既定モデル）> ").strip()
+            model = input(tr("{0} のモデルID（EnterでCLIの既定モデル）> ", name)).strip()
             if not model:
                 break
             try:
@@ -3510,22 +3567,34 @@ def choose_participants(cwd, models, previous=([], {})):
     return [choices[name] for name in names]
 
 
+def choose_language():
+    for code, name in LANGUAGES.items():
+        print(f"  {code}  {name}")
+    code = input("ja / en / zh > ").strip().lower()
+    if code in LANGUAGES:
+        set_language(code)
+        try:
+            save_language(code)
+        except OSError as error:
+            print(tr("表示言語を保存できません: {0}", error))
+
+
 def choose_additional_participant(choices):
-    provider = input("種類（codex / claude / agy / acp、Enterで戻る）> ").strip().lower()
+    provider = input(tr("種類（codex / claude / agy / acp、Enterで戻る）> ")).strip().lower()
     if not provider:
         return None
     if provider not in (*ADAPTERS, "acp"):
-        raise ValueError("種類は codex、claude、agy、acp から指定してください")
-    name = input("参加名（例 reviewer、Enterで戻る）> ").strip()
+        raise ValueError(tr("種類は codex、claude、agy、acp から指定してください"))
+    name = input(tr("参加名（例 reviewer、Enterで戻る）> ")).strip()
     if not name:
         return None
-    reserved = name.isdecimal() or name.lower() in {"a", "q"}
+    reserved = name.isdecimal() or name.lower() in {"a", "l", "q"}
     if reserved or not re.fullmatch(NAME, name):
-        raise ValueError("参加名は英数字で始め、英数字・_・- を1〜24文字使ってください。番号のみ、a、q は選択用です")
+        raise ValueError(tr("参加名は英数字で始め、英数字・_・- を1〜24文字使ってください。番号のみ、a、l、q は選択用です"))
     if name in choices:
-        raise ValueError(f"すでに一覧にある名前です: {name}")
+        raise ValueError(tr("すでに一覧にある名前です: {0}", name))
     if provider == "acp":
-        command = input("ACP v1 の起動コマンド（例 opencode acp、Enterで戻る）> ").strip()
+        command = input(tr("ACP v1 の起動コマンド（例 opencode acp、Enterで戻る）> ")).strip()
         return acp_participant(name, command) if command else None
     return builtin_participant(f"{name}={provider}")
 
@@ -3535,14 +3604,14 @@ def builtin_participant(spec):
     if not separator:
         provider = name
     if provider not in ADAPTERS:
-        raise ValueError(f"{spec} は codex、claude、agy、または name=type で指定してください")
+        raise ValueError(tr("{0} は codex、claude、agy、または name=type で指定してください", spec))
     return name, *ADAPTERS[provider]
 
 
 def acp_participant(name, command):
     argv = shlex.split(command)
     if not argv or not argv[0] or "\0" in command:
-        raise ValueError("ACP エージェントの起動コマンドを指定してください")
+        raise ValueError(tr("ACP エージェントの起動コマンドを指定してください"))
     return name, Acp, argv
 
 
@@ -3562,7 +3631,7 @@ def participants(args, workspace, models):
         needed = [name for name in last if saved[name]["type"] == "acp" and name not in provided]
         missing = [name for name in needed if name not in stored]
         if missing:
-            raise ValueError(f"この端末に ACP 起動コマンドの記録がありません。元の --acp を指定してください: {', '.join(missing)}")
+            raise ValueError(tr("この端末に ACP 起動コマンドの記録がありません。元の --acp を指定してください: {0}", ', '.join(missing)))
         acp.extend((name, Acp, stored[name]) for name in needed)
     elif not specs and not args.acp:
         if models:
@@ -3580,12 +3649,12 @@ def participants(args, workspace, models):
         configuration.sort(key=lambda member: order.get(member[0], len(order)))
     names = [name for name, _, _ in configuration]
     if any(not re.fullmatch(NAME, name) for name in names) or len(names) != len(set(names)):
-        raise ValueError("名前は重複不可。英数字で始め、英数字、_、- の1〜24文字で指定してください")
+        raise ValueError(tr("名前は重複不可。英数字で始め、英数字、_、- の1〜24文字で指定してください"))
     if missing_models := models.keys() - set(names):
-        raise ValueError(f"起動するAIにモデルを指定してください: {', '.join(sorted(missing_models))}")
+        raise ValueError(tr("起動するAIにモデルを指定してください: {0}", ', '.join(sorted(missing_models))))
     for name, adapter, _ in configuration:
         if name in saved and saved[name]["type"] != adapter.provider:
-            raise ValueError(f"同じ名前で異なる種類の AI は再開できません: {name}")
+            raise ValueError(tr("同じ名前で異なる種類の AI は再開できません: {0}", name))
     return configuration
 
 
@@ -3594,27 +3663,34 @@ def main():
         print_hook(*sys.argv[2:])
         return
 
-    parser = argparse.ArgumentParser(description="複数のAIと作業中に使う共有メモ",
-                                     epilog=STARTUP_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--cwd", type=Path, help="AIが作業するディレクトリ")
+    # The help is already written in the chosen language.
+    early = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    early.add_argument("--lang", nargs="?")
+    requested = early.parse_known_args()[0].lang
+    set_language(requested if requested in LANGUAGES else saved_language())
+
+    parser = argparse.ArgumentParser(description=tr("複数のAIと作業中に使う共有メモ"),
+                                     epilog=page("startup", STARTUP_HELP) + help_page(), formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--cwd", type=Path, help=tr("AIが作業するディレクトリ"))
+    parser.add_argument("--lang", choices=list(LANGUAGES), help=tr("この起動で使う表示言語。次回も使うには起動後に /lang"))
     notebook_args = parser.add_mutually_exclusive_group()
-    notebook_args.add_argument("--notebook", type=Path, help="新規作成するメモの保存先")
+    notebook_args.add_argument("--notebook", type=Path, help=tr("新規作成するメモの保存先"))
     notebook_args.add_argument("--resume", nargs="?", const="", metavar="path",
-                               help="既存のメモとAIの会話を再開。省略時は作業先の直近のメモ")
+                               help=tr("既存のメモとAIの会話を再開。省略時は作業先の直近のメモ"))
     parser.add_argument("--share", action=argparse.BooleanOptionalAction, default=None,
-                        help="AI間のメモ共有（既定はON）。OFFで始めるには --no-share")
-    parser.add_argument("--plain", action="store_true", help="画面下部の固定表示を使わず通常の端末出力")
-    parser.add_argument("--no-bell", action="store_true", help="作業の完了や確認待ちを端末のベルで知らせない")
+                        help=tr("AI間のメモ共有（既定はON）。OFFで始めるには --no-share"))
+    parser.add_argument("--plain", action="store_true", help=tr("画面下部の固定表示を使わず通常の端末出力"))
+    parser.add_argument("--no-bell", action="store_true", help=tr("作業の完了や確認待ちを端末のベルで知らせない"))
     parser.add_argument("--auto", "--claude-auto", dest="claude_auto", action=argparse.BooleanOptionalAction, default=True,
-                        help="Claude Code と agy を、それぞれの自動承認モードで起動する（既定はON）")
+                        help=tr("Claude Code と agy を、それぞれの自動承認モードで起動する（既定はON）"))
     agent_args = parser.add_mutually_exclusive_group()
     agent_args.add_argument("--agent", action="append", default=[], metavar="[name=]type",
-                            help="起動する codex、claude、agy を指定。繰り返し指定可")
-    agent_args.add_argument("--all", action="store_true", help="選択を省略して標準の3種類を起動")
+                            help=tr("起動する codex、claude、agy を指定。繰り返し指定可"))
+    agent_args.add_argument("--all", action="store_true", help=tr("選択を省略して標準の3種類を起動"))
     parser.add_argument("--model", action="append", default=[], metavar="name=model",
-                        help="選んだAIのモデルを指定。繰り返し指定可")
+                        help=tr("選んだAIのモデルを指定。繰り返し指定可"))
     parser.add_argument("--acp", nargs=2, action="append", default=[], metavar=("name", "command"),
-                        help="他の ACP v1 エージェントを追加")
+                        help=tr("他の ACP v1 エージェントを追加"))
     args = parser.parse_args()
     cwd = args.cwd.expanduser().resolve() if args.cwd is not None else None
     resume = False
@@ -3625,7 +3701,7 @@ def main():
     try:
         workspace = Workspace(cwd, args.notebook, resume)
         if not workspace.cwd.is_dir():
-            raise ValueError(f"ディレクトリが見つかりません: {workspace.cwd}")
+            raise ValueError(tr("ディレクトリが見つかりません: {0}", workspace.cwd))
         models = model_overrides(args.model)
         configuration = participants(args, workspace, models)
     except (EOFError, KeyboardInterrupt):

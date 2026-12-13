@@ -1,16 +1,21 @@
 from dataclasses import dataclass
 import re
 
+from i18n import tr
+
 
 QUESTION_MARKER = re.compile(r"^ {0,3}\[\[question:[ \t]*(.+?)\]\][ \t]*$")
 QUESTION_SECTION = re.compile(
     r"^ {0,3}(?:#{1,6}[ \t]+)?(?:\*\*)?"
-    r"(?:決めてほしいこと|判断してほしいこと|確認したいこと|利用者への質問|ユーザーへの質問|質問(?:事項)?|Questions)"
+    r"(?:決めてほしいこと|判断してほしいこと|確認したいこと|利用者への質問|ユーザーへの質問|質問(?:事項)?|(?:Open )?Questions|"
+    r"待确认(?:事项|问题)?|需要(?:您|你|用户)(?:决定|确认)的(?:事项|问题)|[给向](?:您|你|用户)的(?:问题|提问))"
     r"(?=$|[ \t:：()（）*])", re.IGNORECASE,
 )
 QUESTION_ITEM = re.compile(r"^ {0,3}(?:[0-9]{1,2}[.)]|[-+*])[ \t]+(\S.*)")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-DIRECT_QUESTION = re.compile(r"(?:どちら|どれ|いずれ|ご希望|よいですか|いいですか|よろしいですか|しますか|でしょうか)")
+DIRECT_QUESTION = re.compile(r"(?:どちら|どれ|いずれ|ご希望|よいですか|いいですか|よろしいですか|しますか|でしょうか|"
+                             r"\b(?:which|should I|shall I|would you|do you want|may I|can I)\b|"
+                             r"哪[个种一些]|是否|要不要|需不需要|可以吗|好吗|您希望|你希望)", re.IGNORECASE)
 
 
 def text_questions(text):
@@ -66,13 +71,13 @@ class Question:
     def answer(self, text):
         text = text.strip()
         if not text or len(text.encode("utf-8")) > 8_000:
-            raise ValueError("回答を1〜8000バイトで入力してください")
+            raise ValueError(tr("回答を1〜8000バイトで入力してください"))
         if self.options and re.fullmatch(r"[0-9]+(?:[,\s]+[0-9]+)*", text):
             numbers = list(dict.fromkeys(int(value) for value in re.split(r"[,\s]+", text)))
             if any(not 1 <= value <= len(self.options) for value in numbers):
-                raise ValueError("表示されている選択肢の番号を入力してください")
+                raise ValueError(tr("表示されている選択肢の番号を入力してください"))
             if not self.multi and len(numbers) != 1:
-                raise ValueError("この質問は選択肢を1つだけ選べます")
+                raise ValueError(tr("この質問は選択肢を1つだけ選べます"))
             return [self.options[value - 1][0] for value in numbers]
         return [text]
 
@@ -104,7 +109,7 @@ class QuestionPicker:
             self.editing = True
             return None
         if self.question.multi and not self.checked:
-            raise ValueError("Space または番号で選択してください")
+            raise ValueError(tr("Space または番号で選択してください"))
         selected = sorted(self.checked) if self.question.multi else [self.focus]
         return ",".join(str(index + 1) for index in selected)
 

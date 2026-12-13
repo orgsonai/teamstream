@@ -8,6 +8,7 @@ import sys
 import time
 import unicodedata
 
+from i18n import tr
 from native_terminal import NativeTerminal
 from questions import FENCE, QUESTION_MARKER
 
@@ -241,7 +242,7 @@ def response_line(text, fence):
         return Line("", rule="─", style=GRAY), fence
     title = MARKDOWN_HEADING.match(text) if not fence else None
     if not fence and (question := QUESTION_MARKER.fullmatch(text)):
-        return Line("質問 " + question[1], markdown=True), fence
+        return Line(tr("質問 {0}", question[1]), markdown=True), fence
     return Line(text[title.end():] if title else text, style="1" if title else "", markdown=not fence), fence
 
 
@@ -348,7 +349,7 @@ class ResponseFormat:
         return ()
 
     def table_row(self, cells):
-        lines = [Line(cells[0] or self.header[0] or "項目", style="1", markdown=True)]
+        lines = [Line(cells[0] or self.header[0] or tr("項目"), style="1", markdown=True)]
         for index, cell in enumerate(cells[1:len(self.header)], 1):
             if cell:
                 label = f"{self.header[index]}  " if len(self.header) > 2 and self.header[index] else ""
@@ -536,7 +537,7 @@ class Speech:
         """What goes above the next line: whose text it is, or the empty lines before it."""
         if not self.started:
             return self.entry.byline()
-        above = [Line(f"▸ {self.name} の続き", style=GRAY)] if self.interrupted else []
+        above = [Line(tr("▸ {0} の続き", self.name), style=GRAY)] if self.interrupted else []
         return [*above, *[Line("")] * self.blanks]
 
     def paragraph(self, text):
@@ -586,7 +587,7 @@ class Display:
 
     @property
     def view_label(self):
-        return VIEW_LABELS.get(self.view, self.view)
+        return tr(VIEW_LABELS.get(self.view, self.view))
 
     def bell(self):
         if self.interactive and not self.muted:
@@ -790,7 +791,7 @@ class Display:
         """Show reasoning from now on. What came before is in the full log."""
         self.finish_live()
         self.thoughts = not self.thoughts
-        self.toast(f"公開思考・進捗 {'ON' if self.thoughts else 'OFF'}")
+        self.toast(tr("公開思考・進捗 {0}", 'ON' if self.thoughts else 'OFF'))
 
     def toast(self, text):
         """Tell something that is not worth keeping in the conversation."""
@@ -810,7 +811,7 @@ class Display:
         self.page = Page(title, build, None if follow else 0, follow)
 
     def open_text(self, title, text):
-        lines = [Line(line, style=DIFF_STYLES.get(line[:1], "") if title == "変更" else "") for line in text.split("\n")]
+        lines = [Line(line, style=DIFF_STYLES.get(line[:1], "") if title == tr("変更") else "") for line in text.split("\n")]
         self.open_page(title, lambda: lines)
 
     def open_view(self, view):
@@ -819,7 +820,7 @@ class Display:
                 if entry.text.strip() and self.shows(entry, view):
                     yield from entry.lines()
 
-        self.open_page(VIEW_LABELS.get(view, view), build, follow=True)
+        self.open_page(tr(VIEW_LABELS.get(view, view)), build, follow=True)
         self.page.view = view
 
     def close_page(self):
@@ -837,14 +838,14 @@ class Display:
         now = time.monotonic()
         if page.columns != columns or page.follow and now - page.built > PAGE_REFRESH:
             rows = [row for line in page.build() for row in line.rows(columns)]
-            page.rows, page.columns, page.built = rows or ["（まだ何もありません）"], columns, now
+            page.rows, page.columns, page.built = rows or [tr("（まだ何もありません）")], columns, now
         last = max(0, len(page.rows) - room)
         page.room = room
         top = last if page.top is None else min(page.top, last)
         shown = page.rows[top:top + room]
         end = top + len(shown)
-        bar = f"{page.title}  {top + 1}-{end} / {len(page.rows)}行"
-        foot = "Esc で閉じる" + ("  ↑↓ PgUp PgDn で移動" if last else "") + (f"  {note}" if note else "")
+        bar = tr("{0}  {1}-{2} / {3}行", page.title, top + 1, end, len(page.rows))
+        foot = tr("Esc で閉じる") + (tr("  ↑↓ PgUp PgDn で移動") if last else "") + (f"  {note}" if note else "")
         rows = [*Line(bar, style="7", limit=1).rows(columns), *shown, *[""] * (room - len(shown)),
                 *Line(foot, style="1", limit=1).rows(columns)]
         self.draw_separate(rows, None, height)
@@ -929,7 +930,7 @@ class Display:
             if menu:
                 prompt = f"{menu_label}> "
             else:
-                prompt = "回答> " if question else f"{target}> "
+                prompt = tr("回答> ") if question else f"{target}> "
         editor, row, column = editor_rows(input_text, cursor, columns, prompt, min(6, max(1, height // 3)))
         suggested = [next(Line(text, style="1" if chosen else GRAY).rows(columns))
                      for text, chosen in suggestions[:max(0, height - len(editor) - 4)]]

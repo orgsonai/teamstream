@@ -6,9 +6,12 @@ import os
 from pathlib import Path
 import tempfile
 
+from i18n import language, tr
+
 
 TEAM_RULES_NAME = "TEAMSTREAM.md"
 TEAM_RULES_MAX_BYTES = 6_000
+TEMPLATES = {"ja": "TEAMSTREAM.example.md", "en": "TEAMSTREAM.example.en.md", "zh": "TEAMSTREAM.example.zh.md"}
 
 
 def read_team_rules(path):
@@ -17,16 +20,16 @@ def read_team_rules(path):
     except FileNotFoundError:
         return ""
     if not source.is_relative_to(path.parent.resolve()) or not source.is_file():
-        raise ValueError("作業先のフォルダ内にある通常のファイルを使ってください")
+        raise ValueError(tr("作業先のフォルダ内にある通常のファイルを使ってください"))
     with source.open("rb") as handle:
         data = handle.read(TEAM_RULES_MAX_BYTES + 1)
     if len(data) > TEAM_RULES_MAX_BYTES:
-        raise ValueError(f"UTF-8 で {TEAM_RULES_MAX_BYTES:,} バイト以内にまとめてください")
+        raise ValueError(tr("UTF-8 で {0:,} バイト以内にまとめてください", TEAM_RULES_MAX_BYTES))
     return data.decode("utf-8").strip()
 
 
 def init_team_rules(path):
-    template = Path(__file__).with_name("TEAMSTREAM.example.md").read_text(encoding="utf-8")
+    template = Path(__file__).with_name(TEMPLATES[language()]).read_text(encoding="utf-8")
     with path.open("x", encoding="utf-8") as handle:
         handle.write(template)
 
@@ -73,12 +76,12 @@ class Workspace:
             else:
                 with self.notebook.open(encoding="utf-8") as handle:
                     if handle.readline().strip() != "# Teamstream 共有メモ":
-                        raise ValueError(f"Teamstream の共有メモを指定してください: {self.notebook}")
+                        raise ValueError(tr("Teamstream の共有メモを指定してください: {0}", self.notebook))
                 self.legacy = True
                 self.data = {"cwd": str(cwd or Path.cwd().resolve()), "participants": {}, "share": False}
             saved = Path(self.data["cwd"])
             if cwd is not None and saved != cwd:
-                raise ValueError(f"このメモの作業先は {saved} です")
+                raise ValueError(tr("このメモの作業先は {0} です", saved))
             self.cwd = saved
             self.directory = state_directory(self.cwd)
             self.latest = self.directory / "latest.json"
@@ -103,7 +106,7 @@ class Workspace:
 
     def rename(self, title):
         if not title.isprintable() or len(title) > 80:
-            raise ValueError("会話名は1〜80文字の1行で指定してください")
+            raise ValueError(tr("会話名は1〜80文字の1行で指定してください"))
         updated = {**self.data, "title": title}
         atomic_json(self.metadata, updated)
         self.data = updated
@@ -118,8 +121,7 @@ class Workspace:
         for note in self.resume_notebooks():
             if notebook_metadata(note).is_file():
                 return note
-        raise ValueError(f"この作業先に再開できるメモがありません: {cwd}\n"
-                         "保存場所が分かっている場合は --resume にメモのフルパスを指定してください。")
+        raise ValueError(tr("この作業先に再開できるメモがありません: {0}\n保存場所が分かっている場合は --resume にメモのフルパスを指定してください。", cwd))
 
     def resume_notebooks(self):
         indexed = [self.latest, *self.directory.glob("external-*.json")]

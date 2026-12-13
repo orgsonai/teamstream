@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import re
 
+from i18n import tr
 from questions import FENCE, QUESTION_MARKER
 from terminal import ANSI_COLORS, GAP, GRAY, LIST_ITEM, MARKDOWN_HEADING, MEMO, Entry, Line, table_cells, visible
 
@@ -73,7 +74,7 @@ def overview(found, members, number=None):
         if number is not None and index != number:
             continue
         request = exchange.request
-        title = " ".join(request.text.split()) if request else "以前の返信"
+        title = " ".join(request.text.split()) if request else tr("以前の返信")
         yield Line(f"#{index} {request.clock() if request else ''} {title}", style="1;97;100", limit=2 if number is None else 0)
         for name, message in exchange.replies.items():
             color = members[name].color if name in members else 0
@@ -91,11 +92,11 @@ def overview(found, members, number=None):
             for point in points[:MAX_POINTS]:
                 yield Line(f"・{point}", markdown=True, indent=2, limit=1)
             if len(points) > MAX_POINTS:
-                yield Line(f"ほか{len(points) - MAX_POINTS}件", style=GRAY, indent=4, limit=1)
+                yield Line(tr("ほか{0}件", len(points) - MAX_POINTS), style=GRAY, indent=4, limit=1)
             for question in questions:
-                yield Line(f"質問 {question}", style="1", indent=2, limit=2)
+                yield Line(tr("質問 {0}", question), style="1", indent=2, limit=2)
         if index == len(found):
             for name, member in members.items():
                 if member.active:
-                    yield Line(f"{name} が作業中" + (f"  {member.operation}" if member.operation else ""), style=GRAY, limit=1)
+                    yield Line(tr("{0} が作業中", name) + (f"  {member.operation}" if member.operation else ""), style=GRAY, limit=1)
         yield GAP

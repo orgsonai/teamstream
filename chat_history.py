@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 
+from i18n import tr
+
 
 VISIBLE_HISTORY_LIMIT = 300
 PROMPT_PREAMBLE = "あなたは共有メモで並行作業するチームの一員です。"
@@ -37,11 +39,11 @@ class Message:
 
     def heading(self):
         time = self.clock("%H:%M:%S")
-        label = self.author
+        label = tr(self.author)
         if self.model:
             label += f" · {self.model}"
         if self.targets:
-            label += " → " + "、".join(self.targets)
+            label += " → " + tr("、").join(self.targets)
         return f"{time} [{label}]".lstrip()
 
 

@@ -1,5 +1,7 @@
 import re
 
+from i18n import tr
+
 
 def word_left(text, cursor):
     return re.search(r"(?:\w+|[^\w\s]+)?\s*$", text[:cursor]).start()
@@ -129,7 +131,7 @@ class Menu:
     def rows(self, limit):
         found = self.matches()
         start = min(max(0, self.selected - limit // 2), max(0, len(found) - limit))
-        rows = [f"{self.title}  {self.selected + 1 if found else 0}/{len(found)}  ↑↓ 選択 · Enter 決定 · 入力で絞り込み · Esc"]
+        rows = [tr("{0}  {1}/{2}  ↑↓ 選択 · Enter 決定 · 入力で絞り込み · Esc", self.title, self.selected + 1 if found else 0, len(found))]
         for index, (value, detail) in enumerate(found[start:start + limit], start):
             rows.append(f"{'> ' if index == self.selected else '  '}{' '.join(value.split())}"
                         + (f"  {' '.join(detail.split())}" if detail else ""))

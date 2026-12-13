@@ -3,6 +3,8 @@ from pathlib import Path
 import re
 import shlex
 
+from i18n import tr
+
 
 MAX_CHANGE_LINES = 6
 LOOKUPS = {"Read", "Glob", "Grep", "LS", "NotebookRead", "ToolSearch"}
@@ -30,7 +32,7 @@ def one_line(text):
 def limited(lines, limit):
     lines = [line[:MAX_SUMMARY] for line in lines]
     if len(lines) > limit:
-        return [*lines[:limit], f"… ほか{len(lines) - limit}行"]
+        return [*lines[:limit], tr("… ほか{0}行", len(lines) - limit)]
     return lines
 
 
@@ -63,7 +65,7 @@ def claude_tool(name, inputs, cwd):
                    if line[2:].strip()]
         return "\n".join([f"{name} {path}", *limited(changes, MAX_CHANGE_LINES)])
     if name == "Write":
-        return f"Write {path}（{len(value('content').splitlines())}行）"
+        return tr("Write {0}（{1}行）", path, len(value('content').splitlines()))
     if name == "TodoWrite" and isinstance(inputs.get("todos"), list):
         marks = {"completed": "[x]", "in_progress": "[>]"}
         return "\n".join(["作業一覧", *(f"{marks.get(item.get('status'), '[ ]')} {item.get('content', '')}"
@@ -114,7 +116,7 @@ def codex_lookup(item, cwd):
     if item["type"] != "commandExecution" or not actions or any(
             action.get("type") not in {"read", "listFiles", "search"} for action in actions):
         return None
-    return "、".join(str(action.get("name") or action.get("query") or short_path(action.get("path") or ".", cwd))
+    return tr("、").join(str(action.get("name") or action.get("query") or short_path(action.get("path") or ".", cwd))
                     for action in actions)
 
 
@@ -148,12 +150,12 @@ APPROVAL_INTERNALS = {
 def codex_approval(params):
     lines = [shell_command(params.get("command")), params.get("reason") or ""]
     if params.get("cwd"):
-        lines.append(f"実行場所 {params['cwd']}")
+        lines.append(tr("実行場所 {0}", params['cwd']))
     if params.get("grantRoot"):
-        lines.append(f"書き込み先 {params['grantRoot']}")
+        lines.append(tr("書き込み先 {0}", params['grantRoot']))
     lines.extend(f"{key} {json.dumps(value, ensure_ascii=False)}" for key, value in params.items()
                  if key not in APPROVAL_INTERNALS and value is not None and (key, value) != ("kind", "command"))
-    return "\n".join(line for line in lines if line) or "直前に表示した変更を適用します"
+    return "\n".join(line for line in lines if line) or tr("直前に表示した変更を適用します")
 
 
 def failure(text, label="失敗"):

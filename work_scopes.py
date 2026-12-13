@@ -2,6 +2,8 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 
+from i18n import tr
+
 
 @dataclass(frozen=True)
 class WorkScope:
@@ -21,7 +23,7 @@ class WorkScope:
         root = cwd.resolve()
         resolved = tuple(dict.fromkeys((root / path).resolve() for path in paths))
         if any(not path.is_relative_to(root) for path in resolved):
-            raise ValueError("担当パスは作業先の中から指定してください")
+            raise ValueError(tr("担当パスは作業先の中から指定してください"))
         return cls(resolved, read_only)
 
     def prompt(self, cwd):

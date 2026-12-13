@@ -8,6 +8,7 @@ import re
 import signal
 import uuid
 
+from i18n import tr
 from quotas import claude_quota, codex_quota
 from questions import parse_questions
 from tool_view import (
@@ -80,29 +81,29 @@ class Agent:
         return []
 
     async def set_model(self, model):
-        raise ProtocolError("この接続はモデルの切り替えに対応していません")
+        raise ProtocolError(tr("この接続はモデルの切り替えに対応していません"))
 
     async def set_effort(self, effort):
-        raise ProtocolError("この接続は思考量の切り替えに対応していません")
+        raise ProtocolError(tr("この接続は思考量の切り替えに対応していません"))
 
     async def set_mode(self, mode):
-        raise ProtocolError("この接続は権限モードの切り替えに対応していません")
+        raise ProtocolError(tr("この接続は権限モードの切り替えに対応していません"))
 
     async def clear(self):
-        raise ProtocolError("この接続は新しい会話への切り替えに対応していません")
+        raise ProtocolError(tr("この接続は新しい会話への切り替えに対応していません"))
 
     async def interrupt(self):
-        raise ProtocolError("この接続は作業の中断に対応していません")
+        raise ProtocolError(tr("この接続は作業の中断に対応していません"))
 
     async def interject(self, text):
-        raise ProtocolError("この接続は作業中の追加指示に対応していません")
+        raise ProtocolError(tr("この接続は作業中の追加指示に対応していません"))
 
     async def compact(self):
-        raise ProtocolError("この接続は会話の圧縮に対応していません")
+        raise ProtocolError(tr("この接続は会話の圧縮に対応していません"))
 
     def write(self, message):
         if self.closed or self.process.stdin.is_closing():
-            raise ProtocolError("CLI の接続が閉じています")
+            raise ProtocolError(tr("CLI の接続が閉じています"))
         self.process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode())
 
     async def read(self):
@@ -117,10 +118,10 @@ class Agent:
                     try:
                         self.receive(message)
                     except (ValueError, KeyError, TypeError, AttributeError) as error:
-                        name = message.get("method") or message.get("type") or "応答"
-                        self.emit("diagnostic", f"{name} を表示できません: {error}")
+                        name = message.get("method") or message.get("type") or tr("応答")
+                        self.emit("diagnostic", tr("{0} を表示できません: {1}", name, error))
         except (OSError, ValueError, ProtocolError, KeyError, TypeError) as error:
-            self.emit("diagnostic", f"CLI の通信エラー: {error}")
+            self.emit("diagnostic", tr("CLI の通信エラー: {0}", error))
         finally:
             self.closed = True
             self.connection_lost()
@@ -131,11 +132,11 @@ class Agent:
             message = line.decode(errors="replace").rstrip()
             if (self.provider == "codex" and "Codex is ignoring " in message
                     and "unrecognized configuration setting" in message):
-                message = "Codex の設定に未対応の項目があります。項目名は次の行を確認してください。"
+                message = tr("Codex の設定に未対応の項目があります。項目名は次の行を確認してください。")
             self.emit("diagnostic", message)
 
     def connection_lost(self):
-        self.finish("CLI との接続が終了しました")
+        self.finish(tr("CLI との接続が終了しました"))
 
     def finish(self, error=None):
         if self.turn_result is None or self.turn_result.done():
@@ -207,7 +208,7 @@ class RpcAgent(Agent):
         if future is None or future.done():
             return
         if "error" in message:
-            future.set_exception(ProtocolError(message["error"].get("message", "要求エラー")))
+            future.set_exception(ProtocolError(message["error"].get("message", tr("要求エラー"))))
         else:
             future.set_result(message.get("result") or {})
 
@@ -219,12 +220,12 @@ class RpcAgent(Agent):
             **self.jsonrpc, "id": message["id"],
             "error": {"code": -32601, "message": "Unsupported client request"},
         })
-        self.emit("diagnostic", f"未対応のクライアント要求: {message['method']}")
+        self.emit("diagnostic", tr("未対応のクライアント要求: {0}", message['method']))
 
     def connection_lost(self):
         for future in self.pending.values():
             if not future.done():
-                future.set_exception(ProtocolError("CLI との接続が終了しました"))
+                future.set_exception(ProtocolError(tr("CLI との接続が終了しました")))
         super().connection_lost()
 
 
@@ -301,7 +302,7 @@ class Codex(RpcAgent):
     async def set_model(self, model):
         available = [identifier for identifier, _ in await self.models()]
         if model not in available:
-            raise ProtocolError(f"利用できないモデル: {model}。選択肢: {', '.join(available)}")
+            raise ProtocolError(tr("利用できないモデル: {0}。選択肢: {1}", model, ', '.join(available)))
         self.overrides["model"] = self.requested_model = model
         # An effort chosen for the previous model may not exist on this one.
         self.overrides.pop("effort", None)
@@ -311,7 +312,7 @@ class Codex(RpcAgent):
     async def set_effort(self, effort):
         available = [name for name, _ in await self.efforts()]
         if effort not in available:
-            raise ProtocolError(f"利用できない思考量: {effort}。選択肢: {', '.join(available)}")
+            raise ProtocolError(tr("利用できない思考量: {0}。選択肢: {1}", effort, ', '.join(available)))
         self.overrides["effort"] = effort
 
     async def set_mode(self, mode):
@@ -374,14 +375,14 @@ class Codex(RpcAgent):
 
     async def steer(self, text):
         if self.turn is None:
-            raise ProtocolError("Codex のターンが始まるまで保留")
+            raise ProtocolError(tr("Codex のターンが始まるまで保留"))
         await self.request("turn/steer", {
             "threadId": self.thread, "expectedTurnId": self.turn, "input": self.input(text),
         }, timeout=5)
 
     async def interject(self, text):
         if self.turn_result is None or self.turn_result.done():
-            raise ProtocolError("Codex のターンは終了しています")
+            raise ProtocolError(tr("Codex のターンは終了しています"))
         await asyncio.wait_for(self.turn_ready.wait(), 10)
         await self.steer(text)
 
@@ -435,7 +436,7 @@ class Codex(RpcAgent):
         elif completed:
             self.emit("activity_boundary", item["id"])
             if kind in {"commandExecution", "mcpToolCall", "dynamicToolCall", "fileChange"}:
-                self.activity(kind, item.get("status") or "完了")
+                self.activity(kind, item.get("status") or tr("完了"))
             if kind == "webSearch":
                 self.emit("tool", codex_tool(item, self.cwd))
             if item.get("exitCode"):
@@ -476,7 +477,7 @@ class Codex(RpcAgent):
             ), request_id, tool, always))
         elif method == "item/permissions/requestApproval":
             self.respond(request_id, {"permissions": {}, "scope": "turn"})
-            self.emit("diagnostic", "Codex からの追加権限要求を却下しました")
+            self.emit("diagnostic", tr("Codex からの追加権限要求を却下しました"))
         else:
             super().server_request(message)
 
@@ -501,7 +502,7 @@ class Acp(RpcAgent):
             "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": CLIENT,
         }, timeout=20)
         if result.get("protocolVersion") != 1:
-            raise ProtocolError("このクライアントは ACP v1 に対応しています")
+            raise ProtocolError(tr("このクライアントは ACP v1 に対応しています"))
         params = {"cwd": str(self.cwd), "mcpServers": []}
         method = "session/new"
         if self.previous_session:
@@ -511,12 +512,12 @@ class Acp(RpcAgent):
             elif capabilities.get("loadSession"):
                 method = "session/load"
             else:
-                raise ProtocolError("この ACP エージェントは会話の再開に対応していません")
+                raise ProtocolError(tr("この ACP エージェントは会話の再開に対応していません"))
             params["sessionId"] = self.previous_session
         result = await self.request(method, params, timeout=30)
         self.session = result.get("sessionId") or self.previous_session
         if not self.session:
-            raise ProtocolError("ACP が会話 ID を返しませんでした")
+            raise ProtocolError(tr("ACP が会話 ID を返しませんでした"))
         await self.begin_session(result)
 
     async def begin_session(self, result):
@@ -567,7 +568,7 @@ class Acp(RpcAgent):
         option = self.option("thought_level")
         available = [value for value, _ in self.choices(option)]
         if effort not in available:
-            raise ProtocolError(f"利用できない思考量: {effort}。選択肢: {', '.join(available) or 'なし'}")
+            raise ProtocolError(tr("利用できない思考量: {0}。選択肢: {1}", effort, ', '.join(available) or tr("なし")))
         self.model_info(await self.set_option(option, effort))
 
     async def set_mode(self, mode):
@@ -575,7 +576,7 @@ class Acp(RpcAgent):
         available = [value for value, _ in self.choices(option)] or self.mode_ids
         value = next((item for item in available if item.replace("-", "").casefold() == mode.casefold()), None)
         if value is None:
-            raise ProtocolError(f"この接続で使えない権限モードです: {mode}")
+            raise ProtocolError(tr("この接続で使えない権限モードです: {0}", mode))
         if option:
             await self.set_option(option, value)
         else:
@@ -586,7 +587,7 @@ class Acp(RpcAgent):
     async def clear(self):
         result = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": []}, timeout=30)
         if not result.get("sessionId"):
-            raise ProtocolError("ACP が会話 ID を返しませんでした")
+            raise ProtocolError(tr("ACP が会話 ID を返しませんでした"))
         self.session = result["sessionId"]
         mode = self.mode
         await self.begin_session(result)
@@ -606,7 +607,7 @@ class Acp(RpcAgent):
             if desired != option.get("currentValue"):
                 result = await self.set_option(option, desired)
                 if self.config_option(result, "model").get("currentValue") != desired:
-                    raise ProtocolError(f"ACP がモデル変更を確認しませんでした: {desired}")
+                    raise ProtocolError(tr("ACP がモデル変更を確認しませんでした: {0}", desired))
             self.model_info(result)
             return
         if desired in self.model_ids:
@@ -617,8 +618,8 @@ class Acp(RpcAgent):
             return
         available = ", ".join(dict.fromkeys([*options, *self.model_ids]))
         if available:
-            raise ProtocolError(f"利用できないモデル: {desired}。選択肢: {available}")
-        raise ProtocolError("この ACP エージェントはモデル選択を公開していません")
+            raise ProtocolError(tr("利用できないモデル: {0}。選択肢: {1}", desired, available))
+        raise ProtocolError(tr("この ACP エージェントはモデル選択を公開していません"))
 
     def model_info(self, value):
         model = (value.get("models") or {}).get("currentModelId")
@@ -663,7 +664,7 @@ class Acp(RpcAgent):
 
     async def compact(self):
         if "compact" not in self.commands:
-            raise ProtocolError("この ACP 接続先は /compact を公開していません")
+            raise ProtocolError(tr("この ACP 接続先は /compact を公開していません"))
         await self.prompt("/compact")
 
     def notification(self, method, params):
@@ -689,7 +690,7 @@ class Acp(RpcAgent):
             case "tool_call":
                 self.emit("boundary", None)
                 self.emit("thought_boundary", "acp-thought")
-                title = update.get("title") or update.get("kind") or "実行"
+                title = update.get("title") or update.get("kind") or tr("実行")
                 self.activity("ツール", title)
                 if update.get("kind") in {"read", "search"}:
                     self.emit("lookup", title)
@@ -728,7 +729,7 @@ class Acp(RpcAgent):
         def respond(allow):
             option = options.get("allow_once" if allow else "reject_once")
             if allow and option is None:
-                raise ProtocolError("この操作には今回のみ許可する選択肢がありません")
+                raise ProtocolError(tr("この操作には今回のみ許可する選択肢がありません"))
             outcome = {"outcome": "cancelled"}
             if option is not None:
                 outcome = {"outcome": "selected", "optionId": option}
@@ -754,7 +755,7 @@ class Agy(Acp):
             try:
                 await self.set_mode("auto")
             except (ProtocolError, TimeoutError) as error:
-                self.emit("diagnostic", f"自動承認に切り替えられませんでした: {error or '応答なし'}")
+                self.emit("diagnostic", tr("自動承認に切り替えられませんでした: {0}", error or tr("応答なし")))
     provider = "agy"
 
     def model_info(self, value):
@@ -776,7 +777,7 @@ class Agy(Acp):
 
     async def interject(self, text):
         if not self.active_prompts:
-            raise ProtocolError("agy のターンは終了しています")
+            raise ProtocolError(tr("agy のターンは終了しています"))
         await self.steer(text)
 
 
@@ -841,7 +842,7 @@ class Claude(Agent):
     def connection_lost(self):
         for future, _ in self.controls.values():
             if not future.done():
-                future.set_exception(ProtocolError("Claude との接続が終了しました"))
+                future.set_exception(ProtocolError(tr("Claude との接続が終了しました")))
         super().connection_lost()
 
     async def prompt(self, text):
@@ -878,7 +879,7 @@ class Claude(Agent):
         if turn is not None and not turn.done():
             await asyncio.wait_for(self.received.wait(), 10)
         if turn is None or turn.done() or self.turn_result is not turn or turn is self.interrupted_turn:
-            raise ProtocolError("Claude のターンは終了しています")
+            raise ProtocolError(tr("Claude のターンは終了しています"))
         self.queued.add(self.send_user(text))
 
     async def interrupt(self):
@@ -921,7 +922,7 @@ class Claude(Agent):
     async def compact(self):
         await self.prompt("/compact 利用者の判断、未完了の作業、重要なファイルの参照を残してください")
         if not self.compacted:
-            raise ProtocolError(self.last_result or "Claude から圧縮の完了通知がありませんでした")
+            raise ProtocolError(self.last_result or tr("Claude から圧縮の完了通知がありませんでした"))
 
     def receive(self, message):
         match message.get("type"):
@@ -948,7 +949,7 @@ class Claude(Agent):
                         self.usage(current.get("usage") or {})
                 if (event["type"] == "content_block_start" and
                         event.get("content_block", {}).get("type") == "thinking"):
-                    self.emit("thought", "応答を検討中")
+                    self.emit("thought", tr("応答を検討中"))
                 if event["type"] == "content_block_delta" and delta.get("type") == "text_delta":
                     self.streamed = self.replied = True
                     self.emit("text", (event["index"], delta["text"]))
@@ -1006,7 +1007,7 @@ class Claude(Agent):
                 errors = message.get("errors") or []
                 failed = message.get("is_error") or message.get("subtype") != "success"
                 error = ((", ".join(map(str, errors)) or message.get("result")
-                          or message.get("subtype") or "Claude CLI エラー") if failed else None)
+                          or message.get("subtype") or tr("Claude CLI エラー")) if failed else None)
                 if not failed and not self.replied and self.last_result:
                     self.emit("final_text", ("result", self.last_result))
                 if self.queued and self.turn_result is not None:

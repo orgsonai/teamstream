@@ -4,6 +4,8 @@ from contextlib import suppress
 import os
 import signal
 
+from i18n import tr
+
 
 MAX_FILES = 20_000
 SKIPPED_FOLDERS = {".git", "node_modules", "__pycache__", ".venv", "target", "build"}
@@ -64,5 +66,5 @@ async def run_shell(command, cwd):
                 os.killpg(process.pid, signal.SIGKILL)
             await process.wait()
     omitted = total - len(head) - len(tail)
-    middle = f"\n… {omitted:,} バイト省略 …\n".encode() if omitted else b""
+    middle = tr("\n… {0:,} バイト省略 …\n", omitted).encode() if omitted else b""
     return process.returncode, (bytes(head) + middle + bytes(tail)).decode("utf-8", errors="replace").rstrip()
