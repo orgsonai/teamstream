@@ -29,11 +29,14 @@ class Message:
     def now(cls, author, text, model=None, targets=(), *, kind="message", raw_input=None):
         return cls(author, text, datetime.now().astimezone().isoformat(), model, tuple(targets), kind, raw_input)
 
-    def heading(self):
+    def clock(self, style="%H:%M"):
         try:
-            time = datetime.fromisoformat(self.when.replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
+            return datetime.fromisoformat(self.when.replace("Z", "+00:00")).astimezone().strftime(style)
         except ValueError:
-            time = ""
+            return ""
+
+    def heading(self):
+        time = self.clock("%H:%M:%S")
         label = self.author
         if self.model:
             label += f" · {self.model}"

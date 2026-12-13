@@ -13,6 +13,7 @@ from agents import Acp, Agy, Claude, Codex, ProtocolError, TurnInterrupted
 from closing import closing_request
 from chat_history import ChatHistory, Message, PROMPT_PREAMBLE, TEAM_RULES_CONTEXT, recover_messages, user_text
 from console_input import Completion, InputRecall, Menu, word_left, word_right
+from overview import gist
 from native_terminal import Key, NativeTerminal, Paste
 from project_tools import project_files, run_shell
 from quotas import agy_quota, claude_quota, codex_quota
@@ -350,6 +351,36 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         for usage in usages:
             with self.subTest(usage=usage):
                 self.assertNotRegex(usage, "[\u3040-\u30ff\u4e00-\u9fff]")
+
+    def test_the_summary_keeps_only_the_gist_of_the_last_replies(self):
+        text = ("## 結論\n**直しました。** 試験も通っています。\n\n詳しい説明です。\n- **原因** — 長い説明\n  - **細部** — 省く\n"
+                "1. 太字のない項目\n```\n- **コード**\n```\n[[memo: 共有]]\n[[question: 公開しますか？]]")
+        self.assertEqual(gist(text), ("**直しました。** 試験も通っています。", ["原因"], ["公開しますか？"]))
+        self.team.save_message(Message.now("利用者", "直して", targets=["editor", "review"]))
+        self.team.save_message(Message.now("editor", "調べます"))
+        self.team.save_message(Message.now("review", "確認します"))
+        self.team.save_message(Message.now("editor", text))
+        self.team.save_message(Message.now("利用者", "はい", targets=["editor"], kind="answer"))
+        self.team.save_message(Message.now("利用者", "次の依頼", targets=["review"]))
+        self.team.save_message(Message.now("review", "終わりました"))
+        self.team.members["editor"].active = True
+        display = Display(Mock())
+        display.terminal.size.return_value = (40, 60)
+        with patch("teamstream.OUTPUT", display):
+            self.team.command("/summary")
+            display.paint([("", 0, None)], "", 0)
+            rows = [visible(row) for row in display.terminal.show_screen.call_args.args[0]]
+            page = "\n".join(rows)
+            for shown in ("直して", "直しました。", "・原因", "質問 公開しますか？", "次の依頼", "終わりました", "editor が作業中"):
+                self.assertIn(shown, page)
+            for hidden in ("調べます", "詳しい説明", "細部", "コード", "共有"):
+                self.assertNotIn(hidden, page)
+            self.assertLess(page.index("直しました"), page.index("次の依頼"))
+            self.team.command("/summary 1")
+            self.assertIn("詳しい説明です。", [line.text for line in display.page.build()])
+            display.close_page()
+            self.team.command("/summary 9")
+            self.assertIsNone(display.page)
 
     def test_only_plain_requests_to_stop_or_wrap_up_are_recognized(self):
         for kind, texts in {

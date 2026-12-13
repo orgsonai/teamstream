@@ -272,7 +272,7 @@ class Line:
 
     def rows(self, columns):
         if self.limit:
-            rows = list(islice(replace(self, limit=0, style="").rows(max(1, columns - self.indent - 1)), self.limit + 1))
+            rows = list(islice(replace(self, limit=0, style="", indent=0).rows(max(1, columns - self.indent - 1)), self.limit + 1))
             if len(rows) > self.limit:
                 rows = rows[:self.limit]
                 rows[-1] += "…"

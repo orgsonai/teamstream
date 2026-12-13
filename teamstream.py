@@ -32,6 +32,7 @@ from project_tools import project_files, run_shell
 from quotas import agy_groups, agy_quota
 from questions import Question, QuestionPicker, text_questions
 from closing import closing_request
+from overview import exchanges, overview
 from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, Display, Entry, split_memos, visible, wrap
 from workspace import TEAM_RULES_NAME, Workspace, init_team_rules, read_team_rules
 from work_scopes import WorkGate, WorkScope
@@ -92,6 +93,7 @@ RULES = f"""{PROMPT_PREAMBLE}
 SHORTCUT_HELP = """ショートカット一覧
   F1 / Ctrl+K    この一覧を表示する（/keys）
   F2             全体の作業ログを開く（Esc で閉じる）
+  F5 / Ctrl+L    まとめを開く。依頼ごとに各AIの最後の返答の要点だけを並べる（/summary）
   Ctrl+O         共有メモをオン／オフにする
   Ctrl+Y / F3    公開思考・進捗の表示を切り替える（/thoughts）
   Shift+Tab      相手のAIの権限モードを切り替える（/mode）
@@ -123,6 +125,7 @@ DISPLAY_SHORTCUTS = {
     "\x0f": "/share toggle",
     Key.F3: "/thoughts", "\x19": "/thoughts",
     Key.F4: "/order next",
+    Key.F5: "/summary", "\x0c": "/summary",
 }
 
 HELP = """Teamstream 共有メモ
@@ -133,6 +136,8 @@ HELP = """Teamstream 共有メモ
   /roles plan=name review=name,name build=name  担当をまとめて指定する。/roles reset で既定に戻す
   /team [@name] <text>             決まった手順で慎重に進める（担当が計画 → ほかのAIがレビュー → 担当が実装）
   @name | @all | /team             指示を付けなければ、そのまま入力したときの依頼先を切り替える
+  /summary                         依頼ごとに、各AIの最後の返答の要点だけを並べて表示する
+  /summary N                       まとめの N 番の依頼と、最後の返答の全文を表示する
   /last                            各AIの最後の回答をもう一度表示する
   !<command>                       作業先でコマンドを実行し、結果を次の依頼に添える
   /model [@name] [model]           モデルを切り替える。省略すると一覧から選ぶ
@@ -1121,6 +1126,7 @@ class Team:
         self.workspace = workspace
         self.history = history
         self.history_error = False
+        self.messages = deque(maxlen=VISIBLE_HISTORY_LIMIT)
         self.rules_path = cwd / TEAM_RULES_NAME
         self.rules_error = None
         self.claude_auto = claude_auto
@@ -1342,6 +1348,22 @@ class Team:
             following = available.index(self.lead) + 1
         self.audience = "each" if following == len(available) > 1 else "one"
         self.lead_name = available[following % len(available)].name
+
+    def show_summary(self, text):
+        found = exchanges(self.messages)
+        number = int(text) if text.isascii() and text.isdecimal() and len(text) < 6 else None
+        if text and (number is None or not 1 <= number <= len(found)):
+            show("/summary、または /summary N でまとめの番号を指定してください")
+        elif not found:
+            show("まだやり取りはありません")
+        elif not OUTPUT.interactive:
+            show("\n".join(line.text for line in overview(found, self.members, number)))
+        elif number is not None:
+            lines = list(overview(found, self.members, number))
+            OUTPUT.open_page(f"#{number} の全文", lambda: lines)
+        else:
+            # Follows the work, with the latest request at the end.
+            OUTPUT.open_page("まとめ  /summary N で全文", lambda: overview(exchanges(self.messages), self.members), follow=True)
 
     def show_last(self):
         replies = [member for member in self.members.values() if member.last_reply]
@@ -1771,6 +1793,7 @@ class Team:
         show(message.text, message.author, kind, color, message.model, heading=heading)
 
     def save_message(self, message):
+        self.messages.append(message)
         if self.history is None:
             return
         try:
@@ -1792,6 +1815,7 @@ class Team:
                 show(f"会話履歴を復元できません: {error}", kind="alert")
         pending = {}
         messages = list(messages)
+        self.messages.extend(messages)
         steps, answered = set(), set()
         for index in range(len(messages) - 1, -1, -1):
             message = messages[index]
@@ -2863,6 +2887,8 @@ class Team:
                 self.assign_roles(text)
             case "/order":
                 self.reorder(text)
+            case "/summary":
+                self.show_summary(text)
             case "/last":
                 self.show_last()
             case "/now":
@@ -3107,7 +3133,7 @@ async def screen_console(team, args):
         if OUTPUT.page is not None:
             step = max(1, OUTPUT.page.room - 1)
             match key:
-                case "\x1b" | "q" | "\r" | Key.SUBMIT | "\x07" | "\x03" | Key.F1 | Key.F2 | "\x0b":
+                case "\x1b" | "q" | "\r" | Key.SUBMIT | "\x07" | "\x03" | Key.F1 | Key.F2 | Key.F5 | "\x0b" | "\x0c":
                     OUTPUT.close_page()
                 case Key.UP | "k":
                     OUTPUT.scroll(-1)
