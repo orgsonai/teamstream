@@ -86,7 +86,8 @@ FINISH_GUIDE = ("利用者は作業をここで締めます。頼まれた締め
                 "コミットと push は、頼まれた場合だけ行ってください。結果は数行で返してください。")
 HANDOFF_BYTES = 8_000
 QUOTA_LABELS = {"5h": "5h枠", "週": "週枠"}
-USAGE_LABELS = {"5h": "5h使用率", "週": "週次使用率"}
+# The figures of a status line read the same in every language.
+USAGE_LABELS = {"5h": "5h", "週": "7d"}
 # The participants of these types share one allowance, whatever they are called.
 SHARED_QUOTA = {"claude", "codex"}
 LIMIT_PAUSE = 3600
@@ -436,8 +437,18 @@ def format_tokens(value, compact):
     if compact:
         for size, suffix in ((1_000_000, "M"), (1000, "k")):
             if value >= size:
-                return f"{value / size:.1f}".rstrip("0").rstrip(".") + suffix
+                number = value / size
+                return f"{number:.{2 if number < 10 else 1 if number < 100 else 0}f}{suffix}"
     return f"{value:,}"
+
+
+def format_remaining(seconds):
+    minutes = max(1, int(seconds // 60))
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    if days:
+        return f"{days}d{hours:02}h"
+    return f"{hours}h{minutes:02}m" if hours else f"{minutes}m"
 
 
 def format_elapsed(seconds):
@@ -808,9 +819,28 @@ class Member:
         # Claude Code reports only while it works, so an old figure has to expire by itself.
         return self.quota.get(label, 0) >= share and self.quota_ends.get(label, math.inf) > time.time()
 
-    def quota_accents(self, labels):
+    def usage(self, compact):
+        """The context and the limits, as in: ctx 59.3% 593k/1.00M | 5h 13% ↻3h25m | 7d 68% ↻1d23h"""
+        parts = []
+        if self.context_used is not None:
+            used = format_tokens(self.context_used, compact)
+            parts.append(f"ctx {100 * self.context_used / self.context_size:.1f}% "
+                         f"{used}/{format_tokens(self.context_size, compact)}" if self.context_size else f"ctx {used}")
+        elif not compact:
+            parts.append("ctx —")
+        now = time.time()
+        for window, label in USAGE_LABELS.items():
+            if window in self.quota:
+                reset = self.quota_resets.get(window, 0)
+                left = f" ↻{format_remaining(reset - now)}" if reset > now else ""
+                parts.append(f"{label} {self.quota[window]:.0f}%{left}")
+            elif not compact:
+                parts.append(f"{label} —")
+        return " | ".join(parts)
+
+    def quota_accents(self):
         """The figures as they stand in a status line, with their colors. One from before a reset has none."""
-        return tuple((f"{tr(text)} {self.quota[window]:.0f}%", style) for window, text in labels.items() if window in self.quota
+        return tuple((f"{label} {self.quota[window]:.0f}%", style) for window, label in USAGE_LABELS.items() if window in self.quota
                      if (style := next((style for share, style in USAGE_STYLES if self.over(window, share)), None)))
 
     def hit_limit(self):
@@ -1048,15 +1078,9 @@ class Member:
         else:
             state_label = tr(state)
         marker = f"{frame if state in {'作業中', '圧縮中', '中断処理中'} else ' '} " if frame else ""
-        limits = "  ".join(
-            f"{tr(label)} {self.quota[window]:.0f}%" if window in self.quota else f"{tr(label)} —"
-            for window, label in USAGE_LABELS.items()
-        )
-        used = format_tokens(self.context_used, frame is not None)
-        size = format_tokens(self.context_size, frame is not None)
         mode = f" {tr(MODE_LABELS.get(self.permission_mode, self.permission_mode))}" if self.permission_mode else ""
         queued = tr(" 依頼保留 {0}件", len(self.prompts)) if frame is not None and self.prompts else ""
-        return f"{marker}{self.label()} {state_label}{mode}{queued}  Ctx {used}/{size}  {limits}"
+        return f"{marker}{self.label()} {state_label}{mode}{queued}  {self.usage(frame is not None)}"
 
     def brief_status(self, frame, width):
         """One line for the bottom of the screen. /status has every figure."""
@@ -1073,18 +1097,12 @@ class Member:
         else:
             state = tr("待機")
         details = [state]
-        if self.active and self.operation and not self.wait_reason():
-            details.append(next(wrap(" ".join(self.operation.split()), 36)))
         if self.prompts:
             details.append(tr("保留 {0}件", len(self.prompts)))
         if self.permission_mode:
             details.append(tr(MODE_LABELS.get(self.permission_mode, self.permission_mode)))
-        if self.context_used is not None:
-            share = f" {100 * self.context_used / self.context_size:.0f}%" if self.context_size else (
-                f" {format_tokens(self.context_used, True)}")
-            details.append(tr("文脈{0}", share))
-        details.extend(f"{tr(label)} {self.quota[window]:.0f}%" for window, label in QUOTA_LABELS.items()
-                       if window in self.quota)
+        if usage := self.usage(True):
+            details.append(usage)
         details.append(self.model or tr("モデル未通知"))
         marker = frame if self.active and not self.wait_reason() else " "
         return f"{marker} {self.name:<{width}}  {' · '.join(details)}"
@@ -2009,7 +2027,7 @@ class Team:
         if frame is not None:
             width = max(map(len, self.members), default=0)
             return [(header, 0, None), *((member.brief_status(frame, width), member.color if member.has_work() else 0, None,
-                                          *member.quota_accents(QUOTA_LABELS))
+                                          *member.quota_accents())
                                          for member in self.members.values())]
         return [(header, 0, None),
                 *((member.status(frame), member.color, member.model) for member in self.members.values())]
@@ -3574,7 +3592,7 @@ class Team:
                 lines.extend(tr("{0} / メモ保留 {1} 件 / 受信枠超過 {2} 件 / 指示保留 {3} 件", member.status(), len(member.inbox), member.dropped, len(member.prompts))
                              for member in self.members.values())
                 if OUTPUT.interactive:
-                    accents = {line: member.quota_accents(USAGE_LABELS)
+                    accents = {line: member.quota_accents()
                                for line, member in zip(lines[-len(self.members):], self.members.values())}
                     OUTPUT.open_page(tr("状態"), lambda: [Line(line, accents=accents.get(line, ())) for line in lines])
                 else:

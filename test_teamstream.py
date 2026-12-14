@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -16,6 +17,7 @@ from console_input import Completion, InputRecall, Menu, word_left, word_right
 from overview import gist, timeline
 from native_terminal import Key, NativeTerminal, Paste
 from project_tools import project_files, run_shell
+from i18n import set_language
 from quotas import agy_quota, claude_quota, codex_quota
 from questions import parse_questions, text_questions
 from tool_view import claude_tool, codex_approval, codex_tool
@@ -429,13 +431,13 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             display.terminal.size.return_value = (30, 100)
             display.paint(self.team.status_lines("|"), "", 0)
             overlay = "\n".join(display.terminal.update.call_args.args[1])
-            self.assertIn(f"\x1b[{code}m5h枠 {share}%\x1b[0;", overlay)
+            self.assertIn(f"\x1b[{code}m5h {share}%\x1b[0;", overlay)
             with patch("teamstream.OUTPUT", display):
                 self.team.command("/status")
                 rows = "\n".join(row for line in display.page.build() for row in line.rows(200))
-                self.assertIn(f"\x1b[{code}m5h使用率 {share}%\x1b[0m", rows)
+                self.assertIn(f"\x1b[{code}m5h {share}%\x1b[0m", rows)
         editor.quota_ends = {"5h": 1}
-        self.assertEqual(editor.quota_accents({"5h": "5h枠"}), ())
+        self.assertEqual(editor.quota_accents(), ())
         row, *_ = Line("作業中 5h枠 95% 続き", style="36", limit=1, accents=(("5h枠 95%", "31"),)).rows(14)
         self.assertEqual(visible(row), "作業中 5h枠 9…")
         self.assertTrue(row.endswith("\x1b[0m"))
@@ -1196,16 +1198,27 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
                 "last": {"totalTokens": 82300}, "total": {"totalTokens": 950000}, "modelContextWindow": 200000,
             },
         })
-        self.assertIn("Ctx 82.3k/200k", editor.status("|"))
-        self.assertIn("Ctx 82,300/200,000", editor.status())
+        self.assertIn("ctx 41.1% 82.3k/200k", editor.status("|"))
+        self.assertIn("ctx 41.1% 82,300/200,000", editor.status())
         editor.quota = {"5h": 0, "週": 75}
-        self.assertIn("5h使用率 0%  週次使用率 75%", editor.status("|"))
-        self.assertIn("5h使用率 —  週次使用率 —", review.status())
+        self.assertIn(" | 5h 0% | 7d 75%", editor.status("|"))
+        self.assertTrue(review.status().endswith("ctx — | 5h — | 7d —"))
+        editor.context_used, editor.context_size = 593_000, 1_000_000
+        editor.quota = {"5h": 13, "週": 68}
+        now = time.time()
+        editor.quota_resets = {"5h": now + 3 * 3600 + 25 * 60, "週": now + 47 * 3600}
+        with patch("teamstream.time.time", return_value=now):
+            for code in ("ja", "en", "zh"):
+                set_language(code)
+                self.assertIn("ctx 59.3% 593k/1.00M | 5h 13% ↻3h25m | 7d 68% ↻1d23h", editor.brief_status("|", 6))
+        set_language("ja")
+        editor.quota_resets = {"5h": now - 1}
+        self.assertTrue(editor.usage(True).endswith("5h 13% | 7d 68%"))
         review.agent.session = "a"
         review.agent.notification("session/update", {
             "sessionId": "a", "update": {"sessionUpdate": "usage_update", "used": 1200, "size": 1000000},
         })
-        self.assertIn("Ctx 1.2k/1M", review.status("|"))
+        self.assertIn("ctx 0.1% 1.20k/1.00M", review.status("|"))
         design.agent.receive({"type": "assistant", "message": {
             "model": "sonnet", "usage": {"input_tokens": 1000, "cache_read_input_tokens": 6000,
                                         "cache_creation_input_tokens": 100, "output_tokens": 300},
@@ -1213,7 +1226,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         design.agent.receive({"type": "result", "subtype": "success", "modelUsage": {
             "sonnet": {"contextWindow": 200000, "inputTokens": 999999},
         }})
-        self.assertIn("Ctx 7.4k/200k", design.status("|"))
+        self.assertIn("ctx 3.7% 7.40k/200k", design.status("|"))
 
     async def test_stop_and_compact_target_a_single_member(self):
         editor = self.team.members["editor"]
@@ -1722,7 +1735,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
                 claude.emit("lookup", name)
             claude.emit("tool", "Bash npm test")
             claude.emit("tool", "失敗\nexit 1")
-            self.assertIn("実行 npm test", claude.brief_status("|", 6))
+            self.assertNotIn("npm test", claude.brief_status("|", 6))
             claude.emit("text", ("1", "できました。\n[[question: 公開しますか？]]"))
 
         claude.agent.prompt = prompt
