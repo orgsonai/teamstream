@@ -13,7 +13,7 @@ Teamstream 是一个终端应用，把 Claude Code、Codex 和 Google Antigravit
 在仓库根目录启动。可以指定项目目录和备忘的保存位置。
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project --lang zh
+python3 teamstream.py --cwd /path/to/project --lang zh
 ~~~
 
 从终端新启动时，首先选择参加的 AI。`2` 是只用 Claude Code，`1 3` 是 Codex 和 agy。然后为每个 AI 输入模型 ID，使用 CLI 的默认模型则直接按 Enter。Claude Code 也可以使用 `sonnet`、`opus` 等别名。
@@ -23,14 +23,14 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project --lang zh
 要在命令中直接指定，请把 AI 的类型传给 `--agent`，把参加名和模型 ID 传给 `--model`。`--all` 启动三种标准 AI。
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project \
+python3 teamstream.py --cwd /path/to/project \
   --agent claude --agent codex --model claude=sonnet --model codex=gpt-6.2-sol
 ~~~
 
 重复使用 `--agent name=type` 可以用不同名称启动同类 AI，`--model` 中也使用这些名称。`--acp name '<command>'` 可以加入其他支持 ACP v1 的 AI。只有对方提供模型选择时，才能指定 ACP 代理的模型。
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project \
+python3 teamstream.py --cwd /path/to/project \
   --agent design=claude --agent editor=codex --agent review=agy \
   --acp extra 'opencode acp' --notebook /path/to/new-team-notes.md
 ~~~
@@ -145,7 +145,7 @@ Codex 的权限模式、模型和思考量从下一个请求开始改变。在�
 加上 `--resume` 可以打开同一项目上次的备忘和 AI 会话。
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project --resume
+python3 teamstream.py --cwd /path/to/project --resume
 ~~~
 
 要选择特定的一次，请使用 `--resume /path/to/team-notes.md`。备忘旁边的 `.teamstream.json` 用于恢复项目、共享设置和各 AI 的会话。以前的指示、公开回复和共享备忘会读入画面，也可以用 `/history` 查看，按 `Esc` 返回会话画面。ACP 代理的启动命令保存在本设备的 Teamstream 状态目录中，在同一设备上恢复时使用。旧版本的会话或从其他设备移来的会话没有该记录时，请指定原来的 `--acp` 参数。

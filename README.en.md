@@ -13,7 +13,7 @@ You need Python 3.10 or later and the CLIs of the AIs you use, already logged in
 Start it from the root of the repository. You can name the project to work on and where to save the notes.
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project --lang en
+python3 teamstream.py --cwd /path/to/project --lang en
 ~~~
 
 On a new start in a terminal you first choose the AIs. `2` is Claude Code alone, `1 3` is Codex and agy. Then enter a model ID for each AI, or press Enter for the default model of its CLI. Claude Code also accepts aliases such as `sonnet` and `opus`.
@@ -23,14 +23,14 @@ Type `a` in that list to add a participant. To start the same kind of AI under a
 To name them on the command line, pass the type of AI to `--agent`, and a participant name with a model ID to `--model`. `--all` starts the three standard AIs.
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project \
+python3 teamstream.py --cwd /path/to/project \
   --agent claude --agent codex --model claude=sonnet --model codex=gpt-6.2-sol
 ~~~
 
 Repeat `--agent name=type` to start the same kind of AI under different names, and use those names in `--model`. `--acp name '<command>'` adds another ACP v1 agent. A model can be set for an ACP agent only if it offers a choice of models.
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project \
+python3 teamstream.py --cwd /path/to/project \
   --agent design=claude --agent editor=codex --agent review=agy \
   --acp extra 'opencode acp' --notebook /path/to/new-team-notes.md
 ~~~
@@ -145,7 +145,7 @@ The rules are sent with the first request to each AI and with the next request a
 `--resume` opens the last notes and AI conversations of the same project.
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project --resume
+python3 teamstream.py --cwd /path/to/project --resume
 ~~~
 
 Open a particular one with `--resume /path/to/team-notes.md`. The `.teamstream.json` next to the notes restores the project, the sharing setting and the conversation of each AI. Earlier instructions, public replies and shared notes are loaded onto the screen and can also be read with `/history`; `Esc` returns to the conversation. The start commands of ACP agents are saved in the Teamstream state directory of this device and used when resuming there. For a session from an old version or another device without that record, pass the original `--acp` argument.

@@ -13,7 +13,7 @@ Python 3.10 以降と、利用するAIのログイン済みCLIが必要です。
 リポジトリ直下から起動します。作業対象とメモの保存先を指定できます。
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project
+python3 teamstream.py --cwd /path/to/project
 ~~~
 
 端末から新規起動すると、最初に参加AIを選べます。`2` なら Claude Code だけ、`1 3` なら Codex と agy です。選んだAIごとにモデルIDを入力し、CLIの既定モデルを使う場合は Enter を押します。Claude Code には `sonnet` や `opus` の別名も使えます。
@@ -23,14 +23,14 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project
 コマンドで直接指定する場合は、`--agent` にAIの種類、`--model` に参加名とモデルIDを渡します。`--all` は標準の3種類を起動します。
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project \
+python3 teamstream.py --cwd /path/to/project \
   --agent claude --agent codex --model claude=sonnet --model codex=gpt-6.2-sol
 ~~~
 
 `--agent name=type` を繰り返すと、同じ種類のAIも別名で起動できます。`--model` にはその名前を使います。`--acp name '<command>'` で別の ACP v1 対応AIも参加できます。ACP エージェントのモデルを指定できるのは、接続先がモデル選択を公開している場合です。
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project \
+python3 teamstream.py --cwd /path/to/project \
   --agent design=claude --agent editor=codex --agent review=agy \
   --acp extra 'opencode acp' --notebook /path/to/new-team-notes.md
 ~~~
@@ -145,7 +145,7 @@ Codex の権限モード・モデル・思考量は、次の依頼から変わ�
 同じ作業先で前回のメモとAIの会話を開くには `--resume` を付けます。
 
 ~~~sh
-python3 26_teamstream/teamstream.py --cwd /path/to/project --resume
+python3 teamstream.py --cwd /path/to/project --resume
 ~~~
 
 特定の回を選ぶ場合は `--resume /path/to/team-notes.md` で開きます。メモの隣にある `.teamstream.json` を使って、作業先・共有設定・各AIの会話を復元します。前回の指示・公開応答と共有メモは画面に読み込まれ、`/history` でも表示できます。`Esc` で会話画面に戻れます。追加の ACP の起動コマンドは端末内の Teamstream 状態ディレクトリに保存され、同じ端末での再開時に使います。旧版のセッションや別の端末から移したセッションで記録がなければ、元の `--acp` 引数を指定してください。

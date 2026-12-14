@@ -1,0 +1,27 @@
+# 署名鍵・秘密（絶対にコミットしない）
+*.jks
+*.keystore
+keystore.properties
+key.properties
+local.properties
+google-services.json
+
+# 生成物
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+out/
+node_modules/
+
+# OS / エディタ
+.DS_Store
+*.swp
+*~
+
+# Claude Code / 非公開ドキュメント（実体は 99_private/）
+.claude/
+CLAUDE.md
+/scripts
+*-HANDOFF.md
