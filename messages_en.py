@@ -687,7 +687,7 @@ After starting, /help shows the following.
   ← / →          move the cursor
   ↑ / ↓          history, choices and conversations. Moves by line in input of several lines
   Tab            complete /command, @name or @file. Press again for the next candidate
-                 Without candidates, change the target (each AI → everyone separately → team). In the answer panel, move between choices
+                 Without candidates, change the target (team → each AI → everyone separately). In the answer panel, move between choices
   F4             rotate the order of the AIs (on screen and for the roles in team work) (/order)
   Space / number in the answer panel, toggle a check or choose
   Enter          send the input or confirm the choice

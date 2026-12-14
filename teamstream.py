@@ -131,7 +131,7 @@ SHORTCUT_HELP = """ショートカット一覧
   ← / →          入力中のカーソルを移動する
   ↑ / ↓          履歴・選択肢・再開候補を選ぶ。複数行の入力内では行を移動する
   Tab            候補の確定（/command、@name、@file）。続けて押すと次の候補
-                 候補がなければ依頼先を切り替える（各AI → 全員が別々に → チームで協力）。回答欄では選択肢を移動する
+                 候補がなければ依頼先を切り替える（チームで協力 → 各AI → 全員が別々に）。回答欄では選択肢を移動する
   F4             AIの優先順（表示とチーム作業の担当の順）を一つずらす（/order）
   Space / 番号   回答欄でチェックを切り替える、または選択肢を選ぶ
   Enter          入力を送信、または選択を確定する
@@ -1379,8 +1379,9 @@ class Team:
         self.lead_name = None
         saved_roles = workspace.data.get("roles") if workspace else None
         self.roles = saved_roles if isinstance(saved_roles, dict) else {}
-        # Who receives plain input: the lead ("one"), everybody separately ("each") or as a "team".
-        self.audience = "one"
+        # Who receives plain input: everybody as a "team", the lead ("one") or everybody separately ("each").
+        # With a single AI, "team" means that AI.
+        self.audience = "team"
         # How many replies the summary goes back in the order of time, or 0 for the last ones by request.
         self.timeline = 0
         self.timeline_replies = TIMELINE_REPLIES
@@ -1596,7 +1597,7 @@ class Team:
         self.run_task(self.apply_setting(member, "/mode", MODES[(current + 1) % len(MODES)]))
 
     def cycle_target(self):
-        """Move through every AI, then all of them separately, then the team."""
+        """Move from the team through every AI, then all of them separately, and back to the team."""
         available = self.connected()
         if not available:
             return

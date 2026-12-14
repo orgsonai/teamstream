@@ -54,13 +54,13 @@ From the next request on, the AIs are also told to reply in that language. Text 
 
 ## Make a request
 
-The name to the left of the input (such as `claude>`) is who receives what you type. At first it is the first AI in the order of joining.
+The name to the left of the input (such as `Team together>` or `claude>`) is who receives what you type. At the start it is `Team together`, or the AI itself when only one takes part.
 
 | Input | What it does |
 | --- | --- |
 | `Fix the tests` | The AI shown starts working. |
 | `@codex Find out what this affects` | Asks the named AI. `@claude @codex <text>` sends it to each of them. |
-| `Tab` | Changes the target: each AI → Everyone separately → Team together. What you have typed stays. While candidates for `/` or `@` are shown, it completes them instead. |
+| `Tab` | Changes the target: Team together → each AI → Everyone separately. What you have typed stays. While candidates for `/` or `@` are shown, it completes them instead. |
 | `@codex`, `@all`, `/team` | From now on, plain input goes to Codex, to everyone separately, or to the team. |
 | `/context`, `@claude /context` | Sends a command or skill of a CLI such as Claude Code. If Teamstream has a command of the same name, that one wins; with `@name` it goes to the CLI. |
 | `Fix the error handling in @src/app.py` | Points at a file. Type after `@` to get the file names of the project as candidates. |

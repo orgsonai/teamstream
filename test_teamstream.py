@@ -39,6 +39,8 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             ("editor", Codex, []), ("review", Agy, []),
             ("design", Claude, []), ("extra", Acp, []),
         ], self.socket)
+        # Most tests look at a request to one AI.
+        self.team.audience = "one"
         quiet = patch("teamstream.show")
         quiet.start()
         self.addCleanup(quiet.stop)
@@ -1807,6 +1809,17 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.team.questions), 1)
         editor.agent.interject.assert_not_called()
         self.assertEqual(editor.prompts[0].note.text, "調べてください")
+
+    async def test_the_team_is_the_first_target(self):
+        team = Team(self.path, self.book, True, [("editor", Codex, []), ("review", Agy, [])], self.socket)
+        targets = [team.input_target()]
+        for _ in range(4):
+            team.cycle_target()
+            targets.append(team.input_target())
+        self.assertEqual(targets, ["チームで協力", "editor", "review", "全員が別々に", "チームで協力"])
+        alone = Team(self.path, self.book, True, [("editor", Codex, [])], self.socket)
+        self.assertEqual(alone.input_target(), "editor")
+        self.assertEqual(alone.target_hint(), "")
 
     async def test_tab_cycles_the_target_and_priority_changes_separately(self):
         terminal = Mock()
