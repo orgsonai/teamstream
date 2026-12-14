@@ -431,15 +431,14 @@ class QuestionRequest:
         return self.questions[len(self.answers)]
 
 
-def format_tokens(value, compact):
+def format_tokens(value):
     if value is None:
         return "—"
-    if compact:
-        for size, suffix in ((1_000_000, "M"), (1000, "k")):
-            if value >= size:
-                number = value / size
-                return f"{number:.{2 if number < 10 else 1 if number < 100 else 0}f}{suffix}"
-    return f"{value:,}"
+    for size, suffix in ((1_000_000, "M"), (1000, "k")):
+        if value >= size:
+            number = value / size
+            return f"{number:.{2 if number < 10 else 1 if number < 100 else 0}f}{suffix}"
+    return str(value)
 
 
 def format_remaining(seconds):
@@ -823,9 +822,9 @@ class Member:
         """The context and the limits, as in: ctx 59.3% 593k/1.00M | 5h 13% ↻3h25m | 7d 68% ↻1d23h"""
         parts = []
         if self.context_used is not None:
-            used = format_tokens(self.context_used, compact)
+            used = format_tokens(self.context_used)
             parts.append(f"ctx {100 * self.context_used / self.context_size:.1f}% "
-                         f"{used}/{format_tokens(self.context_size, compact)}" if self.context_size else f"ctx {used}")
+                         f"{used}/{format_tokens(self.context_size)}" if self.context_size else f"ctx {used}")
         elif not compact:
             parts.append("ctx —")
         now = time.time()

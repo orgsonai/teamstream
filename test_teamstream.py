@@ -1199,7 +1199,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             },
         })
         self.assertIn("ctx 41.1% 82.3k/200k", editor.status("|"))
-        self.assertIn("ctx 41.1% 82,300/200,000", editor.status())
+        self.assertIn("ctx 41.1% 82.3k/200k", editor.status())
         editor.quota = {"5h": 0, "週": 75}
         self.assertIn(" | 5h 0% | 7d 75%", editor.status("|"))
         self.assertTrue(review.status().endswith("ctx — | 5h — | 7d —"))
