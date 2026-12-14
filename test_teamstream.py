@@ -2363,6 +2363,18 @@ class LaunchSelection(unittest.TestCase):
 
 
 class ModelSelection(unittest.IsolatedAsyncioTestCase):
+    async def test_codex_model_refresh_timeout_is_not_shown(self):
+        async def errors():
+            yield b"ERROR codex_models_manager::manager: failed to refresh available models: request timed out\n"
+            yield b"ERROR codex_models_manager::manager: failed to refresh available models: 401 Unauthorized\n"
+
+        shown = []
+        agent = Codex([], Path.cwd(), lambda kind, value: shown.append((kind, value)))
+        agent.process = SimpleNamespace(stderr=errors())
+        await agent.read_errors()
+        self.assertEqual(len(shown), 1)
+        self.assertIn("401 Unauthorized", shown[0][1])
+
     async def test_codex_model_is_passed_on_thread_resume(self):
         agent = Codex([], Path("/tmp"), Mock())
         agent.previous_session = "saved"

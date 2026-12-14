@@ -130,6 +130,10 @@ class Agent:
     async def read_errors(self):
         async for line in self.process.stderr:
             message = line.decode(errors="replace").rstrip()
+            # Codex keeps using its cached model list and fetches it again later.
+            if (self.provider == "codex"
+                    and "failed to refresh available models: request timed out" in message):
+                continue
             if (self.provider == "codex" and "Codex is ignoring " in message
                     and "unrecognized configuration setting" in message):
                 message = tr("Codex の設定に未対応の項目があります。項目名は次の行を確認してください。")
