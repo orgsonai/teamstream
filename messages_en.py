@@ -226,7 +226,8 @@ TEXT = {
     "AI間のメモ共有（既定はON）。OFFで始めるには --no-share":
         "share notes between the AIs (default: on). Use --no-share to start with it off",
     "画面下部の固定表示を使わず通常の端末出力": "plain terminal output without the fixed area at the bottom",
-    "作業の完了や確認待ちを端末のベルと通知で知らせない": "do not ring the terminal bell or send notifications when work ends or needs you",
+    "この起動では端末のベルと通知で知らせない。次回も止めるには起動後に /bell off":
+        "no terminal bell or notifications for this start. To keep them off, use /bell off after starting",
     "Claude Code と agy を、それぞれの自動承認モードで起動する（既定はON）":
         "start Claude Code and agy in their automatic approval modes (default: on)",
     "起動する codex、claude、agy を指定。繰り返し指定可": "AI to start: codex, claude or agy. Can be repeated",
@@ -394,6 +395,11 @@ TEXT = {
     "入力は{0:,}文字までです。長い内容はファイルに保存してパスを伝えてください":
         "Input is limited to {0:,} characters. Save longer text to a file and give its path",
     "起動するAI（例 1 3、{0}、qで終了）> ": "AIs to start (e.g. 1 3, {0}, q to quit)> ",
+    "/bell on、または /bell off": "/bell on or /bell off",
+    "ベルと通知 {0}": "Bell and notifications {0}",
+    "ベルと通知の設定を保存できません: {0}": "Could not save the setting for the bell and notifications: {0}",
+    "権限モード {0} を引き継げませんでした: {1}": "Could not restore the permission mode {0}: {1}",
+    "思考量 {0} を引き継げませんでした: {1}": "Could not restore the effort {0}: {1}",
     "表示言語を保存できません: {0}": "Could not save the display language: {0}",
     "ACP v1 の起動コマンド（例 opencode acp、Enterで戻る）> ":
         "Command that starts the ACP v1 agent (e.g. opencode acp, Enter to go back)> ",
@@ -638,6 +644,7 @@ After starting, /help shows the following.
   /share on | off | toggle         turn sharing of notes between the AIs on or off
   /rules | /rules init             show where the shared rules are, or create a template
   /lang [ja | en | zh]             change the display language and keep it for later starts. Without one, choose from a list
+  /bell on | off                   turn the terminal bell and notifications on or off and keep it for later starts
   /keys                            show the list of shortcuts
   /thoughts                        show or hide thoughts and progress
   /view all | notes | name         open the work log of everything, the notes or one AI (Esc closes)

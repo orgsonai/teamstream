@@ -6,8 +6,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agents import Claude, Codex
+from i18n import save_language, saved_language
 from native_terminal import NativeTerminal
+from settings import bell_enabled
 from teamstream import Team
+from terminal import Display
 import undo
 from undo import Undo
 
@@ -215,6 +218,25 @@ class Notifications(unittest.TestCase):
         terminal.output = Mock()
         terminal.bell("a;b\x1b\\c")
         self.assertEqual(terminal.output.write.call_args.args[0], "\x1b]777;notify;Teamstream;a b \\c\x1b\\\a")
+
+    def test_the_bell_stays_off_and_keeps_the_language(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder, patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+            team = Team(Path(folder), Mock(), True, [], Path(folder) / "hook.sock")
+            display = Display(Mock())
+            self.assertTrue(bell_enabled())
+            save_language("en")
+            with patch("teamstream.OUTPUT", display), patch("teamstream.show") as show:
+                team.command("/bell off")
+                display.bell("x")
+                display.terminal.bell.assert_not_called()
+                self.assertEqual((bell_enabled(), saved_language()), (False, "en"))
+                team.command("/bell maybe")
+                self.assertIn("/bell on", show.call_args.args[0])
+                self.assertFalse(bell_enabled())
+                team.command("/bell on")
+                display.bell("x")
+                display.terminal.bell.assert_called_once()
+            self.assertTrue(bell_enabled())
 
 
 if __name__ == "__main__":

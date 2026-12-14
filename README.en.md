@@ -37,7 +37,7 @@ python3 26_teamstream/teamstream.py --cwd /path/to/project \
 
 Without `--notebook`, the notes are saved as Markdown in a folder for each project under `$XDG_STATE_HOME/teamstream/` (`~/.local/state/teamstream/` if unset). The full path is shown at the start and in `/status`. If you name a file, it must be a new one.
 
-Claude Code and agy start in their own automatic approval modes by default. This applies to a normal start, `--resume` and `/join`. Operations judged safe go ahead, and those that need your approval appear above the input. If another mode is set in agy itself, that one is used. Codex follows its own settings. The current permission mode is shown in the line of each AI at the bottom. With `--no-auto`, this start uses the permission settings of each CLI.
+Claude Code and agy start in their own automatic approval modes by default. This applies to a normal start, `--resume` and `/join`. Operations judged safe go ahead, and those that need your approval appear above the input. If another mode is set in agy itself, that one is used. Codex follows its own settings. The current permission mode is shown in the line of each AI at the bottom. If you chose a permission mode with `/mode` or `Shift+Tab`, later starts use that one. With `--no-auto`, this start uses the permission settings of each CLI. With `--auto`, this start uses the automatic approval modes.
 
 ## Change the display language
 
@@ -109,7 +109,7 @@ You can paste text of several lines as it is. `Ctrl+J`, `Alt+Enter`, or `\` at t
 
 Typing `/` or `@` shows candidates above the input. `Tab` completes; you can also choose with `↑` and `↓` and press Enter. `Ctrl+R` searches what you sent in this project before. Your input is kept after quitting.
 
-The terminal bell and a notification tell you when work of more than 10 seconds ends and when a question or an approval arrives. The notification uses the notification sequence of terminals (OSC 777), so it only appears where that is supported. In z2term it becomes a phone notification when you are not looking at the tab, and tapping it opens the tab. This also works when Teamstream runs on a PC and you watch it from z2term over ssh. With tmux or the like in between, only the bell may arrive. `--no-bell` turns off both.
+The terminal bell and a notification tell you when work of more than 10 seconds ends and when a question or an approval arrives. The notification uses the notification sequence of terminals (OSC 777), so it only appears where that is supported. In z2term it becomes a phone notification when you are not looking at the tab, and tapping it opens the tab. This also works when Teamstream runs on a PC and you watch it from z2term over ssh. With tmux or the like in between, only the bell may arrive. `/bell off` turns off both and keeps them off for later starts, and `/bell on` brings them back. `--no-bell` turns them off for one start only.
 
 ## Change the model, effort, permissions and conversation
 
@@ -132,6 +132,8 @@ Without `@name`, these apply to the current target.
 
 For Codex, the permission mode, model and effort change with the next request. If you change them while it works, later instructions are not mixed into the running work but carried out after it with the new settings.
 
+The permission mode and effort you choose are saved with each conversation and restored by `--resume` and `/resume`. A new conversation takes them over from the previous one in the same project, for the AIs with the same name. When you approve a plan of Claude Code and it leaves the plan mode, the mode it changes to is saved. When you change the model of Codex, the effort returns to the default of the new model.
+
 ## Shared rules of a project
 
 A `TEAMSTREAM.md` in the project (`--cwd`) holds working rules for Claude Code, Codex, agy and any ACP participants. `/rules init` creates a template. Write down the goal, who covers what, when work counts as done, and when to ask for a decision or confirmation. `/rules` shows where the file is and its state.
@@ -152,7 +154,7 @@ Resuming uses the AIs and models from when you last quit. To go on with others, 
 
 The conversation is saved in a `.chat.jsonl` in the folder of the notes. If an old session has none, the public messages that Codex and Claude Code still have on this device are loaded by the saved conversation IDs. Up to 300 recent entries each of the conversation and of the shared notes are loaded. For notes of an old version without conversation IDs, name the project and pass the full path of the notes to `--resume`.
 
-While Teamstream runs, `/resume` opens the list of conversations of the same project. If no question is waiting, `←` in an empty input does the same. Choose with `↑` and `↓`; Enter restores the participants and models of that conversation. Ctrl+G closes the list. Switching stops the work that was running in the conversation you leave.
+While Teamstream runs, `/resume` opens the list of conversations of the same project. If no question is waiting, `←` in an empty input does the same. Choose with `↑` and `↓`; Enter restores the participants, models, efforts and permission modes of that conversation. Ctrl+G closes the list. Switching stops the work that was running in the conversation you leave.
 
 Name a conversation with, for example, `/rename Sync bug fix`. The name appears in the status and in the list.
 

@@ -91,6 +91,10 @@ class Workspace:
             self.notebook = (notebook.expanduser().resolve() if notebook is not None
                              else self.directory / f"{timestamp}.md")
             self.data = {"cwd": str(cwd), "participants": {}, "share": True}
+            # A new conversation goes on with the permission modes and efforts of the previous one.
+            with suppress(OSError, ValueError, KeyError, TypeError):
+                previous = notebook_metadata(self.indexed_notebook(cwd))
+                self.data["preferences"] = json.loads(previous.read_text(encoding="utf-8"))["preferences"]
 
     @property
     def metadata(self):
@@ -181,6 +185,24 @@ class Workspace:
 
     def save(self):
         atomic_json(self.metadata, self.data)
+
+    def preferences(self, name, provider):
+        """The permission mode and effort the user chose for an AI. They also outlast its absence."""
+        saved = self.data.get("preferences")
+        entry = saved.get(name) if isinstance(saved, dict) else None
+        return entry if isinstance(entry, dict) and entry.get("type") == provider else {}
+
+    def prefer(self, name, provider, field, value):
+        """Keep a choice, or drop it with None."""
+        entry = self.preferences(name, provider)
+        if entry.get(field) == value:
+            return
+        updated = {"type": provider, **entry, field: value}
+        if value is None:
+            del updated[field]
+        saved = self.data.get("preferences")
+        self.data["preferences"] = {**(saved if isinstance(saved, dict) else {}), name: updated}
+        self.save()
 
     def forget(self, name, *fields):
         entry = self.data["participants"][name]

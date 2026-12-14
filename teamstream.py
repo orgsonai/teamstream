@@ -41,6 +41,7 @@ from undo import Undo
 from worktrees import Worktree
 from closing import closing_request
 from overview import TIMELINE_REPLIES, exchanges, overview, timeline
+from settings import bell_enabled, save_setting
 from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, DIFF_STYLES, Display, Entry, Line, split_memos, visible, wrap
 from workspace import TEAM_RULES_NAME, Workspace, init_team_rules, read_team_rules
 from work_scopes import WorkGate, WorkScope
@@ -188,6 +189,7 @@ COMMAND_HELP = """Teamstream 共有メモ
   /share on | off | toggle         AI間のメモ共有を切り替える
   /rules | /rules init             共通ルールの場所を表示、またはひな形を作成する
   /lang [ja | en | zh]             表示言語を切り替えて、次回の起動でも使う。省略すると一覧から選ぶ
+  /bell on | off                   端末のベルと通知を切り替えて、次回の起動でも使う
   /keys                            ショートカット一覧を表示する
   /thoughts                        公開思考・進捗の表示を切り替える
   /view all | notes | name         全体・共有メモ・指定AIの作業ログを開く（Esc で閉じる）
@@ -538,6 +540,12 @@ class Member:
             self.agent.requested_model = saved.get("requested_model")
             self.model = self.agent.requested_model or saved.get("model")
             self.reapply_context = saved.get("compact_context") == "yes"
+            chosen = self.workspace.preferences(name, adapter.provider)
+            if chosen.get("mode") in MODES and (team.keep_modes or adapter not in (Claude, Agy)):
+                self.first_mode = chosen["mode"]
+            effort = chosen.get("effort")
+            if isinstance(effort, str) and re.fullmatch(NAME, effort):
+                self.agent.requested_effort = effort
         self.ready = False
         self.turn = 0
         self.active = False
@@ -567,9 +575,7 @@ class Member:
     async def run(self):
         try:
             await self.agent.open()
-            if self.first_mode is not None:
-                with suppress(ProtocolError, TimeoutError):
-                    await self.agent.set_mode(self.first_mode)
+            await self.restore_settings()
             self.ready = True
             self.team.quota_changed.set()
             self.say(tr("会話を再開しました") if self.agent.previous_session else tr("接続しました"))
@@ -589,6 +595,7 @@ class Member:
                         await self.clear()
                     else:
                         await self.work(prompt)
+                        await self.keep_effort(prompt)
                     continue
                 self.waiting_for_workspace = True
                 self.forced = False
@@ -647,6 +654,21 @@ class Member:
                     # A cancelled turn can still have a CLI process until close() returns.
                     self.release()
 
+    async def restore_settings(self):
+        if self.first_mode is not None:
+            try:
+                await self.agent.set_mode(self.first_mode)
+            except (ProtocolError, TimeoutError) as error:
+                self.say(tr("権限モード {0} を引き継げませんでした: {1}", tr(MODE_LABELS[self.first_mode]),
+                            error or tr("応答なし")), "alert")
+        # Claude Code takes the effort as an argument at its start.
+        if self.agent.requested_effort and self.agent.provider != "claude":
+            try:
+                await self.agent.set_effort(self.agent.requested_effort)
+            except (ProtocolError, TimeoutError) as error:
+                self.say(tr("思考量 {0} を引き継げませんでした: {1}", self.agent.requested_effort,
+                            error or tr("応答なし")), "alert")
+
     def release(self):
         # First, so that the state of the files is noted before the next turn starts.
         self.team.undo.end(self.undoing)
@@ -669,6 +691,14 @@ class Member:
     @staticmethod
     def is_setting(prompt):
         return isinstance(prompt, str) and prompt.startswith("/effort ")
+
+    async def keep_effort(self, prompt):
+        """Keep the effort that Claude Code was given as a command. It does not report whether it took it."""
+        value = prompt.partition(" ")[2].strip()
+        if value == "auto":
+            self.prefer("effort", None)
+        elif self.agent.provider == "claude" and value in [level for level, _ in await self.agent.efforts()]:
+            self.prefer("effort", value)
 
     async def work(self, prompt, *, team_turn=None, scope=None, delegated=False):
         if self.agent.closed:
@@ -1154,6 +1184,10 @@ class Member:
                 self.update_quota(value)
             case "permission_mode" if isinstance(value, str) and value:
                 self.permission_mode = value
+                # Approving a plan ends the plan mode, so the next start must not return to it.
+                if (self.ready and self.workspace and self.agent.provider == "claude" and value in MODES
+                        and self.workspace.preferences(self.name, "claude").get("mode") == "plan"):
+                    self.prefer("mode", value)
             case "context":
                 used, size = value
                 if type(used) is int and used >= 0:
@@ -1181,6 +1215,14 @@ class Member:
     def remember(self, field, value):
         try:
             self.workspace.remember(self.name, field, value)
+        except OSError as error:
+            self.say(tr("会話情報を保存できません: {0}", error), "system")
+
+    def prefer(self, field, value):
+        if self.workspace is None:
+            return
+        try:
+            self.workspace.prefer(self.name, self.agent.provider, field, value)
         except OSError as error:
             self.say(tr("会話情報を保存できません: {0}", error), "system")
 
@@ -1267,7 +1309,7 @@ class Member:
 
 class Team:
     def __init__(self, cwd, notebook, enabled, configuration, hook_socket, workspace=None, history=None,
-                 claude_auto=True):
+                 claude_auto=True, keep_modes=True):
         self.cwd = cwd
         self.notebook = notebook
         self.workspace = workspace
@@ -1277,6 +1319,8 @@ class Team:
         self.rules_path = cwd / TEAM_RULES_NAME
         self.rules_error = None
         self.claude_auto = claude_auto
+        # Off when the start itself says how Claude Code and agy ask for permission.
+        self.keep_modes = keep_modes
         self.hook_socket = hook_socket
         self.enabled = enabled
         self.generation = 0
@@ -1477,17 +1521,22 @@ class Team:
             if mode is None:
                 raise ValueError(tr("権限モードは {0} から指定してください", tr("、").join(MODES)))
             await member.agent.set_mode(mode)
+            member.prefer("mode", mode)
             later = tr("（今の作業が終わってから適用）") if member.agent.settings_changed() else ""
             show(tr("{0} の権限モード {1}{2}", member.name, tr(MODE_LABELS[mode]), later))
         elif command == "/model":
             await member.agent.set_model(value)
             if self.workspace:
                 self.workspace.set_roster(self.names_in_order(), {member.name: member.agent.provider}, {member.name: value})
+            if member.agent.provider == "codex":
+                # Codex goes back to the default effort of the new model.
+                member.prefer("effort", None)
             show(tr("{0} のモデル {1}", member.name, member.model or value))
         elif member.agent.provider == "claude":
             member.enqueue_prompt(f"/effort {value}")
         else:
             await member.agent.set_effort(value)
+            member.prefer("effort", value)
             show(tr("{0} の思考量 {1}", member.name, value))
 
     def change_language(self, code):
@@ -1505,6 +1554,18 @@ class Team:
             except OSError as error:
                 show(tr("表示言語を保存できません: {0}", error))
         show(tr("表示言語 {0}", LANGUAGES[language()]))
+
+    def change_bell(self, value):
+        if value not in {"", "on", "off"}:
+            show(tr("/bell on、または /bell off"))
+            return
+        if value:
+            OUTPUT.muted = value == "off"
+            try:
+                save_setting("bell", value == "on")
+            except OSError as error:
+                show(tr("ベルと通知の設定を保存できません: {0}", error))
+        show(tr("ベルと通知 {0}", "OFF" if OUTPUT.muted else "ON"))
 
     def cycle_mode(self):
         try:
@@ -3485,6 +3546,8 @@ class Team:
                 show_page(tr("使い方"), help_page())
             case "/lang":
                 self.change_language(text)
+            case "/bell":
+                self.change_bell(text)
             case "/keys":
                 show_page(tr("ショートカット"), shortcut_page())
             case "/thoughts":
@@ -4089,7 +4152,7 @@ async def run(args, configuration, workspace, models, opened=None):
             hook_socket = Path(runtime) / "hook.sock"
             history = ChatHistory(notebook.path)
             team = Team(workspace.cwd, notebook, enabled, configuration, hook_socket, workspace, history,
-                        claude_auto=args.claude_auto)
+                        claude_auto=args.claude_auto is not False, keep_modes=args.claude_auto is None)
             server = await asyncio.start_unix_server(team.claude_hook, path=hook_socket, limit=256)
             async with server:
                 if not OUTPUT.interactive:
@@ -4319,8 +4382,8 @@ def main():
     parser.add_argument("--share", action=argparse.BooleanOptionalAction, default=None,
                         help=tr("AI間のメモ共有（既定はON）。OFFで始めるには --no-share"))
     parser.add_argument("--plain", action="store_true", help=tr("画面下部の固定表示を使わず通常の端末出力"))
-    parser.add_argument("--no-bell", action="store_true", help=tr("作業の完了や確認待ちを端末のベルと通知で知らせない"))
-    parser.add_argument("--auto", "--claude-auto", dest="claude_auto", action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument("--no-bell", action="store_true", help=tr("この起動では端末のベルと通知で知らせない。次回も止めるには起動後に /bell off"))
+    parser.add_argument("--auto", "--claude-auto", dest="claude_auto", action=argparse.BooleanOptionalAction, default=None,
                         help=tr("Claude Code と agy を、それぞれの自動承認モードで起動する（既定はON）"))
     agent_args = parser.add_mutually_exclusive_group()
     agent_args.add_argument("--agent", action="append", default=[], metavar="[name=]type",
@@ -4353,7 +4416,7 @@ def main():
     def launch(display):
         global OUTPUT
         OUTPUT = display
-        display.muted = args.no_bell
+        display.muted = args.no_bell or not bell_enabled()
         result = asyncio.run(run(args, configuration, workspace, models))
         while result is not None:
             next_workspace, next_configuration, notebook = result

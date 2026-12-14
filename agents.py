@@ -39,6 +39,7 @@ class Agent:
     provider = ""
     previous_session = None
     requested_model = None
+    requested_effort = None
 
     def __init__(self, command: list[str], cwd: Path, emit: Callable):
         self.command = command
@@ -825,6 +826,8 @@ class Claude(Agent):
             self.command = [*self.command, "--resume", self.previous_session]
         if self.requested_model:
             self.command = [*self.command, f"--model={self.requested_model}"]
+        if self.requested_effort:
+            self.command = [*self.command, f"--effort={self.requested_effort}"]
         await super().open()
 
     async def initialize(self):

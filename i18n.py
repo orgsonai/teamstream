@@ -1,9 +1,7 @@
 """The language of the screen. The Japanese text in the source is the key into the other catalogs."""
 from importlib import import_module
-import json
-import os
-from pathlib import Path
 
+from settings import load_settings, save_setting
 
 LANGUAGES = {"ja": "日本語", "en": "English", "zh": "简体中文"}
 DEFAULT = "ja"
@@ -52,20 +50,10 @@ def variants(text):
     return {text, *(catalog(code).TEXT[text] for code in LANGUAGES if code != DEFAULT)}
 
 
-def settings_path():
-    base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
-    return base / "teamstream" / "settings.json"
-
-
 def saved_language():
-    try:
-        code = json.loads(settings_path().read_text(encoding="utf-8"))["language"]
-        return code if code in LANGUAGES else DEFAULT
-    except (OSError, ValueError, KeyError, TypeError):
-        return DEFAULT
+    code = load_settings().get("language")
+    return code if isinstance(code, str) and code in LANGUAGES else DEFAULT
 
 
 def save_language(code):
-    path = settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path.write_text(json.dumps({"language": code}) + "\n", encoding="utf-8")
+    save_setting("language", code)
