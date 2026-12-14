@@ -179,7 +179,7 @@ Teamstream 运行期间，输入 `/resume` 可以打开同一项目的会话列�
 | --- | --- |
 | `/join claude sonnet` | 让 Claude Code 以 Sonnet 中途参加。省略模型 ID 时，使用保存的指定或 CLI 的默认值。 |
 | `/join reviewer=codex` | 让 Codex 以 `reviewer` 的名称参加。 |
-| `/join-acp extra "opencode acp"` | 让 OpenCode 等支持 ACP 的 AI 参加。要指定模型时，在启动命令后加上模型 ID。 |
+| `/join-acp extra "opencode acp"` | 让 OpenCode 等支持 ACP 的 AI 参加。要指定模型时，在启动命令后加上模型 ID。需要登录时，可在提问栏选择登录方式（CLI 提供登录方式时）。 |
 | `/kick reviewer` | 停止指定 AI 的连接和工作。 |
 
 参加后用 `@reviewer 请调查` 这样的方式提出请求。在共享 ON 时参加的 AI，会在下一个请求时收到本次启动中最近的共享备忘。移除后，已记录的备忘和保存的会话仍会保留。停止后以相同的名称和类型参加，会恢复该会话。

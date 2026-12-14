@@ -1228,6 +1228,41 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         }})
         self.assertIn("ctx 3.7% 7.40k/200k", design.status("|"))
 
+    async def test_acp_asks_how_to_log_in_and_tries_again(self):
+        member = self.team.members["extra"]
+        needed, failed = ProtocolError("Authentication required"), ProtocolError("cancelled")
+        needed.code = failed.code = -32000
+        opened = {"protocolVersion": 1, "authMethods": [{"id": "key", "name": "API key"}, {"id": "web", "name": "Browser"}]}
+        member.agent.request = AsyncMock(side_effect=[opened, needed, failed, {}, {"sessionId": "s"}])
+
+        async def choose(number):
+            while not self.team.questions:
+                await asyncio.sleep(0)
+            self.team.answer_question(next(iter(self.team.questions)), number)
+
+        async with asyncio.timeout(3):
+            opening = asyncio.create_task(member.agent.initialize())
+            await choose("1")
+            await asyncio.sleep(0)
+            await choose("2")
+            await opening
+            self.assertEqual(member.agent.session, "s")
+            self.assertEqual([call.args[1]["methodId"] for call in member.agent.request.await_args_list
+                              if call.args[0] == "authenticate"], ["key", "web"])
+            member.agent.request = AsyncMock(side_effect=[opened, needed])
+            opening = asyncio.create_task(member.agent.initialize())
+            await choose("3")
+            with self.assertRaises(ProtocolError):
+                await opening
+            member.agent.request = AsyncMock(side_effect=[opened, needed])
+            opening = asyncio.create_task(member.agent.initialize())
+            while not self.team.questions:
+                await asyncio.sleep(0)
+            member.agent.connection_lost()
+            with self.assertRaises(ProtocolError):
+                await opening
+        self.assertFalse(member.agent.pending)
+
     async def test_stop_and_compact_target_a_single_member(self):
         editor = self.team.members["editor"]
         design = self.team.members["design"]

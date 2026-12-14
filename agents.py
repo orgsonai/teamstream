@@ -10,7 +10,7 @@ import uuid
 
 from i18n import tr
 from quotas import claude_quota, claude_resets, codex_quota, codex_resets
-from questions import parse_questions
+from questions import Question, parse_questions
 from tool_view import (
     claude_approval, claude_lookup, claude_tool, codex_approval, codex_lookup, codex_tool, failure, result_text,
 )
@@ -19,6 +19,9 @@ from tool_view import (
 PLAN_APPROVAL = "計画の実行"
 MODES = ("default", "acceptEdits", "plan", "auto")
 PLAN_REQUEST = "（計画モードです。ファイルや Git の状態は変更せず、調査して計画を返信してください。）"
+# JSON-RPC code of ACP for a session that needs a login first.
+AUTH_REQUIRED = -32000
+LOGIN_TIMEOUT = 600
 CLIENT = {"name": "teamstream", "title": "Teamstream", "version": "0.3.0"}
 
 
@@ -26,7 +29,7 @@ COMMAND = re.compile(r"/([A-Za-z0-9_:-]+)(?=\s|$)")
 
 
 class ProtocolError(Exception):
-    pass
+    code = None
 
 
 class TurnInterrupted(Exception):
@@ -213,7 +216,9 @@ class RpcAgent(Agent):
         if future is None or future.done():
             return
         if "error" in message:
-            future.set_exception(ProtocolError(message["error"].get("message", tr("要求エラー"))))
+            error = ProtocolError(message["error"].get("message", tr("要求エラー")))
+            error.code = message["error"].get("code")
+            future.set_exception(error)
         else:
             future.set_result(message.get("result") or {})
 
@@ -522,11 +527,56 @@ class Acp(RpcAgent):
             else:
                 raise ProtocolError(tr("この ACP エージェントは会話の再開に対応していません"))
             params["sessionId"] = self.previous_session
-        result = await self.request(method, params, timeout=30)
+        result = await self.open_session(method, params, result.get("authMethods") or [])
         self.session = result.get("sessionId") or self.previous_session
         if not self.session:
             raise ProtocolError(tr("ACP が会話 ID を返しませんでした"))
         await self.begin_session(result)
+
+    async def open_session(self, method, params, logins):
+        while True:
+            try:
+                return await self.request(method, params, timeout=30)
+            except ProtocolError as error:
+                if error.code != AUTH_REQUIRED or not logins:
+                    raise
+                await self.login(logins, str(error))
+
+    async def login(self, logins, reason):
+        """Let the user choose how to log in. The CLI itself does the login, mostly in a browser."""
+        refuse = tr("ログインしない")
+        choices = {item.get("name") or item["id"]: item["id"] for item in logins}
+        options = tuple((item.get("name") or item["id"], item.get("description") or "") for item in logins)
+        while True:
+            answer = asyncio.get_running_loop().create_future()
+            # Kept with the requests, so that it ends when the CLI does.
+            self.pending["login"] = answer
+
+            def respond(answers, answer=answer):
+                if not answer.done():
+                    answer.set_result(answers["login"][0])
+
+            question = Question("login", tr("ログインが必要です。方法を選んでください（{0}）", reason), (*options, (refuse, "")))
+            self.emit("question", ((question,), respond, "login", None))
+            try:
+                chosen = await answer
+            finally:
+                self.pending.pop("login", None)
+            if chosen == refuse:
+                raise ProtocolError(tr("ログインしていません: {0}", reason))
+            if chosen not in choices:
+                reason = tr("表示されている選択肢の番号を入力してください")
+                continue
+            self.emit("diagnostic", tr("ログインを始めました。ブラウザが開いたら、そこで続けてください"))
+            try:
+                await self.request("authenticate", {"methodId": choices[chosen]}, timeout=LOGIN_TIMEOUT)
+            except (ProtocolError, TimeoutError) as error:
+                if self.closed:
+                    raise
+                reason = tr("ログインできませんでした: {0}", error or tr("応答なし"))
+                continue
+            self.emit("diagnostic", tr("ログインしました"))
+            return
 
     async def begin_session(self, result):
         self.options = result.get("configOptions") or []

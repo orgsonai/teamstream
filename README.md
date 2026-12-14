@@ -179,7 +179,7 @@ Teamstream の入力欄で操作します。
 | --- | --- |
 | `/join claude sonnet` | Claude Code を Sonnet で途中参加させます。モデルIDを省略すると、保存済みの指定またはCLIの既定を使います。 |
 | `/join reviewer=codex` | Codex を `reviewer` という名前で参加させます。 |
-| `/join-acp extra "opencode acp"` | OpenCode などの ACP 対応AIを参加させます。モデルを指定する場合は、起動コマンドの後ろにモデルIDを付けます。 |
+| `/join-acp extra "opencode acp"` | OpenCode などの ACP 対応AIを参加させます。モデルを指定する場合は、起動コマンドの後ろにモデルIDを付けます。ログインが必要なら質問欄で方法を選べます（CLI がログイン方法を公開している場合）。 |
 | `/kick reviewer` | 指定したAIの接続・作業を停止します。 |
 
 参加後は `@reviewer 調査してください` のように依頼します。共有ONで参加したAIには、その起動中の直近の共有メモが次の依頼時に届きます。除名しても記録済みのメモと保存済みの会話は残ります。停止後に同じ名前・種類で参加すると、その会話を再開します。

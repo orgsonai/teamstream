@@ -177,7 +177,7 @@ Running requests, waiting requests and the progress of `/long` are saved in a `.
 | --- | --- |
 | `/join claude sonnet` | Claude Code joins with Sonnet. Without a model ID, the saved choice or the default of the CLI is used. |
 | `/join reviewer=codex` | Codex joins under the name `reviewer`. |
-| `/join-acp extra "opencode acp"` | An ACP agent such as OpenCode joins. To choose a model, put its ID after the start command. |
+| `/join-acp extra "opencode acp"` | An ACP agent such as OpenCode joins. To choose a model, put its ID after the start command. If it needs a login, choose how in the question panel (if the CLI offers login methods). |
 | `/kick reviewer` | Stops the connection and the work of the named AI. |
 
 Then ask it with, for example, `@reviewer Look into this`. An AI that joins while sharing is ON receives the recent shared notes of this start with its next request. Removing an AI keeps its notes and its saved conversation. If one of the same name and type joins later, it resumes that conversation.
