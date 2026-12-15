@@ -397,6 +397,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((len(scope.paths), scope.read_only, rest), (paths, read_only, work))
 
     async def test_an_ai_can_still_ask_for_help_after_the_user_answered_its_question(self):
+        self.team.hold_questions = False
         calls, asked = [], asyncio.Event()
         replies = iter(("[[question: 範囲はどこまでですか？]]", "頼みます\n[[memo @editor: 調べる]]", "終わりました\n[[done]]"))
 
@@ -610,6 +611,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.team.teamwork_task)
 
     async def test_teamwork_waits_for_a_text_question_and_continues_with_the_answer(self):
+        self.team.hold_questions = False
         self.team.enabled = False
         self.team.members = {name: self.team.members[name] for name in ("editor", "design")}
         question_shown = asyncio.Event()
@@ -862,6 +864,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         second.assert_called_once_with(False)
 
     async def test_claude_questions_reply_to_the_same_turn_without_approvals(self):
+        self.team.hold_questions = False
         claude = self.team.members["design"]
         claude.agent.write = Mock()
         content = [
@@ -883,6 +886,61 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["request_id"], "tool-1")
         self.assertEqual(response["response"]["updatedInput"]["answers"], {"色は？": "緑", "項目は？": "A, B"})
         self.assertFalse(any(member.prompts for member in self.team.members.values()))
+
+    async def test_a_question_is_put_on_hold_and_the_answer_follows_as_an_instruction(self):
+        claude = self.team.members["design"]
+        claude.ready = True
+        claude.agent.write = Mock()
+        self.ask_claude(claude)
+        response = claude.agent.write.call_args.args[0]["response"]["response"]
+        self.assertIn("保留", response["message"])
+        self.assertTrue(self.team.questions[1].held)
+        self.assertFalse(self.team.waits_for_user(claude))
+        self.assertIn("保留中の質問 #1", self.team.question_banner()[0])
+        self.team.command("@design 別の作業")
+        self.assertIn(1, self.team.questions)
+        claude.prompts.clear()
+        self.team.command("/answer 1 1")
+        self.assertFalse(self.team.questions)
+        self.assertIn("保留していた質問", claude.prompts[0])
+        self.assertIn("回答 全部", claude.prompts[0])
+
+    async def test_a_team_goes_on_past_a_text_question(self):
+        self.team.enabled = False
+        self.team.members = {name: self.team.members[name] for name in ("editor", "design")}
+        calls = []
+
+        async def edit(prompt):
+            calls.append(prompt)
+            text = ["[[question: 旧設定を残しますか？]]", "旧設定を残す計画", "完了しました"][len(calls) - 1]
+            editor.emit("final_text", ("reply", text))
+
+        async def review(prompt):
+            design.emit("final_text", ("reply", "確認しました"))
+
+        editor = self.connect("editor", edit)
+        design = self.connect("design", review)
+        self.team.command("/team 設定の変更をお願いします")
+        await asyncio.wait_for(self.team.teamwork_task, 2)
+        self.assertIn("保留", calls[1])
+        self.assertTrue(self.team.questions[1].held)
+
+    async def test_a_request_to_one_ai_goes_on_past_a_text_question(self):
+        calls, done = [], asyncio.Event()
+
+        async def work(text):
+            calls.append(text)
+            reply = ["[[question: 残しますか？]]", "完了\n[[done]]"][len(calls) - 1]
+            editor.emit("final_text", (f"editor{len(calls)}", reply))
+            if len(calls) == 2:
+                done.set()
+
+        editor = self.connect("editor", work)
+        self.team.command("直して")
+        await asyncio.wait_for(done.wait(), 2)
+        self.assertIn("保留", calls[1])
+        self.assertIn("続きを進めてください", calls[1])
+        self.assertTrue(self.team.questions[1].held)
 
     async def test_question_cancel_does_not_submit_an_answer(self):
         editor = self.team.members["editor"]
@@ -1023,6 +1081,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         }})
 
     async def test_plain_input_overtakes_a_question_and_reaches_the_same_turn(self):
+        self.team.hold_questions = False
         claude = self.team.members["design"]
         claude.ready = claude.active = True
         claude.agent.write = Mock()
@@ -1041,6 +1100,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(claude.prompts)
 
     async def test_question_of_one_ai_does_not_block_work_of_another(self):
+        self.team.hold_questions = False
         asked, answered, other_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def ask(_):

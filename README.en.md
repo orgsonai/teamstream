@@ -315,6 +315,8 @@ This also applies if you named the AI, as in `/long @claude <text>`. Several Cla
 
 ## Answer questions from the AIs
 
+A question does not stop the work. It goes on hold, and the AI is told to go on with what does not depend on it without waiting for the answer. For the parts that do, it makes an assumption or leaves them for later, and says which in its result. "Question on hold" appears above the input. When you answer later, the answer reaches that AI as an additional instruction, and it corrects what differs from its assumption. `/skip` closes the question without an answer. Only questions that cannot be passed, such as logging in or hidden input, still wait for your answer. What follows works for questions on hold and for those that wait.
+
 When a question arrives, its number, the AI and the text appear in the conversation, and "Waiting for answer" above the input. Open the `Answer>` panel with `←` if the input is empty, or with `Ctrl+N` if you are typing. `/questions` opens it too. If it is already open, a new question appears by itself. `Shift+←` also works, though some terminals do not send it. Choose with `↑` and `↓` or by number and confirm with Enter. Where several choices are allowed, Space sets a check and Enter confirms. "Your own answer" lets you write text.
 
 While the answer is empty, `Ctrl+N` goes to the question of another AI; so does `←` while choices are shown. Long questions and choices can be read in full in the conversation. Esc or Ctrl+G returns to the request you were typing.

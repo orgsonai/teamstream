@@ -105,6 +105,8 @@ MAX_INPUT_CHARS = 60_000
 MAX_QUEUED_PROMPTS = 16
 QUIT_WINDOW = 2
 QUESTION_OVERTAKEN = ("利用者は質問に回答せず、新しい指示を送りました。質問への回答を待たずに、続けて届く指示を優先してください。")
+QUESTION_HELD = ("利用者はすぐには回答できないため、この質問を保留にしました。回答を待たずに、質問に関係しない作業を先に進めてください。"
+                 "関係する部分は、妥当な前提を置いて進めるか後回しにし、どちらにしたかを結果に書いてください。回答が届いたら、別の指示として伝えます。")
 QUESTION_SKIPPED = ("利用者は回答を省略しました。妥当な前提を置き、その前提を結果に書いて作業を進めてください。")
 OUTPUT = Display()
 RULES = f"""{PROMPT_PREAMBLE}
@@ -318,7 +320,8 @@ def handover(name, report):
             f"@{name} の最後の報告\n{MARKER.sub('', report or '').strip() or 'なし'}")
 
 
-DONE_RULE = (f"依頼をすべて終えたとき、利用者の判断がないと進めないとき、同じ失敗を繰り返しているときだけ、"
+DONE_RULE = ("利用者に決めてほしいことは質問し、回答を待たずに進められる作業を続けてください。\n"
+             f"依頼をすべて終えたとき、利用者の判断がないと何も進められないとき、同じ失敗を繰り返しているときだけ、"
              f"結果や理由を書いて、返信の最後の行に {DONE} と書いてください。{DONE} がなければ、続きを頼みます。")
 LONG_GUIDE = f"長く続ける依頼です。区切りのよいところまで進めたら返信を終えてください。\n{DONE_RULE}"
 GO_ON = f"続きを進めてください。{DONE_RULE}"
@@ -448,6 +451,8 @@ class QuestionRequest:
     answers: dict[str, list[str]]
     team_turn: TeamTurn | None = None
     dismiss: Callable[[str], None] | None = None
+    # The AI went on without the answer, which reaches it later as an instruction.
+    held: bool = False
 
     def current(self):
         return self.questions[len(self.answers)]
@@ -548,8 +553,9 @@ class Member:
         self.permission_mode = None
         self.posted = False
         self.turn_reply = None
-        # How far the user's latest request goes on by itself.
+        # How far the user's latest request goes on by itself, and what to tell when it goes on.
         self.pace = None
+        self.held_note = ""
         self.digest = ""
         self.digest_key = None
         self.streamed = set()
@@ -802,8 +808,9 @@ class Member:
             self.boundary()
             if self.turn_questions and not self.native_question:
                 self.show_reply(team_turn)
-                self.team.add_text_questions(self, self.turn_questions, team_turn=team_turn, scope=scope)
-                waiting_for_answer = True
+                request = self.team.add_text_questions(self, self.turn_questions, team_turn=team_turn, scope=scope)
+                # A held question of a team step goes on as the next step, which ends that step.
+                waiting_for_answer = not (request and request.held and team_turn is None)
             if not self.posted and self.digest:
                 excerpt = " ".join(MARKER.sub("", self.digest).split()).encode("utf-8")
                 if excerpt and b"[[memo" not in excerpt:
@@ -840,6 +847,7 @@ class Member:
         if self.pace is not pace:
             return
         self.pace = None
+        held, self.held_note = self.held_note, ""
         if not finished or pace.generation != self.team.stop_generation or self.prompts:
             return
         pace.replies += 1
@@ -852,7 +860,7 @@ class Member:
                             pace.replies), "notice")
             return
         try:
-            self.enqueue_prompt(GO_ON)
+            self.enqueue_prompt(f"{held}\n\n{GO_ON}" if held else GO_ON)
         except ValueError:
             return
         self.pace = pace
@@ -1440,6 +1448,8 @@ class Team:
         # A request to the team goes on until the AI reports that it is done, or stops after short_max replies.
         self.short = False
         self.short_max = SHORT_TURNS
+        # Questions are put on hold so that the work goes on without the user.
+        self.hold_questions = True
         self.quota_changed = asyncio.Event()
         self.undo = Undo(cwd)
         self.starting_worktrees = 0
@@ -2345,7 +2355,7 @@ class Team:
     def waits_for_user(self, member):
         """Whether the running turn of this AI cannot continue without the user."""
         return (any(request.member is member for request in self.approvals.values())
-                or any(request.member is member and request.protocol_id is not None
+                or any(request.member is member and request.protocol_id is not None and not request.held
                        for request in self.questions.values()))
 
     def resume_after_wait(self, member):
@@ -2360,7 +2370,7 @@ class Team:
         taken = False
         dismissals = []
         for number, request in list(self.questions.items()):
-            if request.member is not member:
+            if request.member is not member or request.held:
                 continue
             if request.protocol_id is not None:
                 if request.dismiss is None:
@@ -2389,7 +2399,9 @@ class Team:
         request = self.questions.get(number)
         if request is None:
             raise ValueError(tr("指定した質問はありません。/questions で確認してください"))
-        if request.protocol_id is not None:
+        if request.held:
+            pass
+        elif request.protocol_id is not None:
             if request.dismiss is None:
                 raise ValueError(tr("この質問は省略できません。回答するか /stop で中断してください"))
             request.dismiss(QUESTION_SKIPPED)
@@ -2409,7 +2421,7 @@ class Team:
 
     def remove_text_questions(self, member):
         for key, request in list(self.questions.items()):
-            if request.member is member and request.protocol_id is None:
+            if request.member is member and request.protocol_id is None and not request.held:
                 self.discard_question(key)
 
     def add_text_questions(self, member, questions, *, team_turn=None, scope=None):
@@ -2429,9 +2441,11 @@ class Team:
                 f"{i}. {answers[question.key][0]}" for i, question in enumerate(questions, 1)
             ), kind="answer")
 
-        request = self.add_question(member, questions, respond, None, team_turn=team_turn)
+        request = self.add_question(member, questions, respond, None, team_turn=team_turn,
+                                    going_on=scope is None and member.pace is not None)
+        return request
 
-    def add_question(self, member, questions, respond, protocol_id, dismiss=None, *, team_turn=None):
+    def add_question(self, member, questions, respond, protocol_id, dismiss=None, *, team_turn=None, going_on=False):
         if any(request.member is member and request.protocol_id == protocol_id
                for request in self.questions.values()):
             return
@@ -2441,14 +2455,31 @@ class Team:
         self.questions[number] = request
         if protocol_id is not None and member.ticket is not None:
             member.gate.pause(member.ticket)
+        # Without the user at hand, the AI goes on and the answer follows later.
+        holdable = self.hold_questions and not any(question.secret for question in questions) and (
+            dismiss is not None if protocol_id is not None else team_turn is not None or going_on)
+        if holdable:
+            self.hold_question(number)
         if OUTPUT.interactive:
-            OUTPUT.bell(tr("{0} が質問への回答を待っています", member.name))
+            OUTPUT.bell(tr("{0} から質問があります。保留して作業を続けます", member.name) if holdable
+                        else tr("{0} が質問への回答を待っています", member.name))
             for index in range(len(questions)):
                 heading, *body = self.question_lines(number, index)
                 show("\n".join(body), member.name, heading=heading)
         else:
             self.show_plain_question(number)
         return request
+
+    def hold_question(self, number):
+        request = self.questions[number]
+        if request.protocol_id is not None:
+            request.dismiss(QUESTION_HELD)
+        elif request.team_turn is not None:
+            self.continue_team_turn(request, QUESTION_HELD)
+        else:
+            request.member.held_note = QUESTION_HELD
+        request.held, request.team_turn = True, None
+        self.resume_after_wait(request.member)
 
     def question_lines(self, number, index=None):
         request = self.questions[number]
@@ -2471,6 +2502,9 @@ class Team:
             return ()
         number, request = first
         others = tr(" ほか{0}件", len(self.questions) - 1) if len(self.questions) > 1 else ""
+        if request.held:
+            return (tr("保留中の質問 #{0} · {1}{2}", number, request.member.name, others),
+                    " ".join(request.current().text.split()), tr("← か Ctrl+N で回答 · 作業は続いています  /skip で閉じる"))
         if request.member in self.targets() or self.teamwork_task is not None:
             other_way = tr("そのまま入力で返信") if request.protocol_id is None else tr("そのまま入力すると答えずに次の指示")
         else:
@@ -2487,7 +2521,15 @@ class Team:
             raise ValueError(tr("非表示で入力する質問です。端末画面の質問欄で回答してください"))
         answer = current.answer(text)
         answers = {**request.answers, current.key: answer}
-        if len(answers) == len(request.questions):
+        if len(answers) == len(request.questions) and request.held:
+            del self.questions[number]
+            lines = [f"{i}. {question.text}\n回答 {', '.join(answers[question.key])}"
+                     for i, question in enumerate(request.questions, 1)]
+            self.record_instruction([request.member.name], "\n".join(
+                f"{i}. {', '.join(answers[question.key])}" for i, question in enumerate(request.questions, 1)), kind="answer")
+            self.send_individual([request.member], "保留していた質問に、利用者が回答しました。"
+                                 "これまでの前提と違う部分があれば直してください。\n\n" + "\n\n".join(lines), recorded=True)
+        elif len(answers) == len(request.questions):
             request.respond(answers)
             del self.questions[number]
             self.resume_after_wait(request.member)
