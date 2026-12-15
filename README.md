@@ -1,37 +1,37 @@
 # Teamstream
 
-日本語 · [English](README.en.md) · [简体中文](README.zh.md)
+English · [日本語](README.ja.md) · [简体中文](README.zh.md)
 
-Claude Code、Codex、Google Antigravity CLI（agy）を同じ作業ディレクトリにつなぎ、一つの画面から使う端末用のアプリです。入力した依頼は選んだAIがそのまま実行し、必要なときだけ複数のAIで計画・レビュー・実装を引き継げます。AIの公開応答と利用者が入力した追記・判断が、同じ時系列に並びます。OpenCode など、ほかの ACP 対応AIも参加させられます。
+Teamstream is a terminal app that connects Claude Code, Codex and the Google Antigravity CLI (agy) to the same working directory and lets you use them from one screen. The AI you choose carries out your request directly, and several AIs can hand over planning, review and building only when that is needed. The public replies of the AIs and the additions and decisions you type appear in one timeline. Other ACP agents, such as OpenCode, can join too.
 
-AIに頼んで雑に作ったアプリです。粗いところがあります。
+This app was put together roughly with AI. Expect some rough edges.
 
-![同じ質問に Claude Code、Codex、agy が順に答える画面](docs/demo.gif)
+![Claude Code, Codex and agy answering the same question in turn](docs/demo.gif)
 
-## 起動
+## Start
 
-Python 3.10 以降と、利用するAIのログイン済みCLIが必要です。Linux などの端末で使えます。Pythonの追加パッケージは不要です。
+You need Python 3.10 or later and the CLIs of the AIs you use, already logged in. It runs in Linux and other terminals. No extra Python packages are needed.
 
-`-h` または `--help` で、起動例、AIの選び方、起動後のコマンドとキー操作を確認できます。起動後は `/help` で使い方、`F1`、`Ctrl+K`、または `/keys` でショートカット一覧を表示します。
+`-h` or `--help` shows examples, how to choose the AIs, and the commands and keys. After starting, `/help` shows how to use the app, and `F1`, `Ctrl+K` or `/keys` shows the list of shortcuts.
 
-リポジトリ直下から起動します。作業対象とメモの保存先を指定できます。
+Start it from the root of the repository. You can name the project to work on and where to save the notes.
 
 ~~~sh
-python3 teamstream.py --cwd /path/to/project
+python3 teamstream.py --cwd /path/to/project --lang en
 ~~~
 
-端末から新規起動すると、最初に参加AIを選べます。`2` なら Claude Code だけ、`1 3` なら Codex と agy です。選んだAIごとにモデルIDを入力し、CLIの既定モデルを使う場合は Enter を押します。Claude Code には `sonnet` や `opus` の別名も使えます。
+On a new start in a terminal you first choose the AIs. `2` is Claude Code alone, `1 3` is Codex and agy. Then enter a model ID for each AI, or press Enter for the default model of its CLI. Claude Code also accepts aliases such as `sonnet` and `opus`.
 
-選択画面で `a` を入力すると参加者を追加できます。別名で同じ種類のAIを起動するには種類と参加名を指定します。ほかの ACP v1 対応AIを使うには種類 `acp` と参加名を選び、`opencode acp` のような起動コマンドを入力します。追加後は一覧に番号が付きます。番号か名前で選ぶか、Enter で一覧の全員を起動します。同じ作業先で前に使っていれば、Enter で前回と同じ参加者とモデルを起動します（ACP の参加者がいた場合を除く）。
+Type `a` in that list to add a participant. To start the same kind of AI under another name, give the type and a name. For any other ACP v1 agent, choose the type `acp` and a name, and enter a start command such as `opencode acp`. It then appears in the list with a number. Choose by number or name, or press Enter for everyone in the list. If you used the same project before, Enter starts the same participants and models as last time (unless an ACP participant was among them).
 
-コマンドで直接指定する場合は、`--agent` にAIの種類、`--model` に参加名とモデルIDを渡します。`--all` は標準の3種類を起動します。
+To name them on the command line, pass the type of AI to `--agent`, and a participant name with a model ID to `--model`. `--all` starts the three standard AIs.
 
 ~~~sh
 python3 teamstream.py --cwd /path/to/project \
   --agent claude --agent codex --model claude=sonnet --model codex=gpt-6.2-sol
 ~~~
 
-`--agent name=type` を繰り返すと、同じ種類のAIも別名で起動できます。`--model` にはその名前を使います。`--acp name '<command>'` で別の ACP v1 対応AIも参加できます。ACP エージェントのモデルを指定できるのは、接続先がモデル選択を公開している場合です。
+Repeat `--agent name=type` to start the same kind of AI under different names, and use those names in `--model`. `--acp name '<command>'` adds another ACP v1 agent. A model can be set for an ACP agent only if it offers a choice of models.
 
 ~~~sh
 python3 teamstream.py --cwd /path/to/project \
@@ -39,364 +39,362 @@ python3 teamstream.py --cwd /path/to/project \
   --acp extra 'opencode acp' --notebook /path/to/new-team-notes.md
 ~~~
 
-`--notebook` を省くと、`$XDG_STATE_HOME/teamstream/`（未設定なら `~/.local/state/teamstream/`）の作業先ごとのフォルダに Markdown を保存します。ファイルのフルパスは起動時と `/status` で確認できます。保存先を指定する場合は新しいファイル名を使います。
+Without `--notebook`, the notes are saved as Markdown in a folder for each project under `$XDG_STATE_HOME/teamstream/` (`~/.local/state/teamstream/` if unset). The full path is shown at the start and in `/status`. If you name a file, it must be a new one.
 
-Claude Code と agy は、既定でそれぞれの自動承認モードで起動します。通常起動、`--resume`、`/join` に適用されます。安全と判断された操作はそのまま進み、個別確認が必要な操作は入力欄の上に表示されます。agy 側で別のモードを設定している場合は、その設定を使います。Codex は Codex 自身の設定に従います。今の権限モードは下部の各AIの行に出ます。`/mode` や `Shift+Tab` で選んだ権限モードがあれば、次回からはそれを使います。起動時に `--no-auto` を付けると、その回は各CLI側の権限設定を使います。`--auto` を付けると、その回は自動承認モードで始めます。
+Claude Code and agy start in their own automatic approval modes by default. This applies to a normal start, `--resume` and `/join`. Operations judged safe go ahead, and those that need your approval appear above the input. If another mode is set in agy itself, that one is used. Codex follows its own settings. The current permission mode is shown in the line of each AI at the bottom. If you chose a permission mode with `/mode` or `Shift+Tab`, later starts use that one. With `--no-auto`, this start uses the permission settings of each CLI. With `--auto`, this start uses the automatic approval modes.
 
-## 表示言語を切り替える
+## Change the display language
 
-画面・ヘルプ・エラー文は日本語、英語、簡体字中国語で表示できます。既定は日本語です。
+The screen is available in Japanese, English and Simplified Chinese. Until you choose one, it is English.
 
-| 入力 | 動作 |
+| Input | What it does |
 | --- | --- |
-| `/lang` | 言語を一覧から選びます。 |
-| `/lang en`、`/lang zh`、`/lang ja` | すぐに切り替えます。次回の起動でも使います。 |
-| 起動時の選択画面で `l` | 起動前に切り替えます。次回の起動でも使います。 |
-| `--lang en` | その回の起動だけ切り替えます。 |
+| `/lang` | Choose the language from a list. |
+| `/lang en`, `/lang zh`, `/lang ja` | Change it now, and keep it for later starts. |
+| `l` in the list at the start | Change it before starting, and keep it for later starts. |
+| `--lang en` | Change it for this start only. |
 
-切り替えた後の次の依頼から、AIにもその言語で返信するように伝えます。すでに会話に出ている文章は元の言語のままです。共有メモのファイルに書く見出しや区分と、Teamstream がAIに渡す手順の文章は、どの言語でも日本語です。コマンドの名前と書式は全言語で共通です。設定は `$XDG_STATE_HOME/teamstream/settings.json` に保存します。
+From the next request on, the AIs are also told to reply in that language. Text already in the conversation stays as it is. The headings and categories in the file of the shared notes, and the instructions that Teamstream gives to the AIs, are in Japanese in every language. The names and the form of the commands are the same in all languages. The setting is saved in `$XDG_STATE_HOME/teamstream/settings.json`.
 
-## 依頼する
+## Make a request
 
-入力欄の左に出ている名前（`チームで協力>` や `claude>` など）が、そのまま入力したときの相手です。起動時は `チームで協力` です。参加しているAIが1人なら、そのAIになります。
+The name to the left of the input (such as `Team together>` or `claude>`) is who receives what you type. At the start it is `Team together`, or the AI itself when only one takes part.
 
-| 入力 | 動作 |
+| Input | What it does |
 | --- | --- |
-| `テストを直してください` | 相手のAIがその場で作業します。 |
-| `@codex 影響範囲を調べて` | 指定したAIに依頼します。`@claude @codex 指示` のように並べると、それぞれに送ります。 |
-| `Tab` | 依頼先を、チームで協力 → 各AI → 全員が別々に の順に切り替えます。書きかけの文章は残ります。`/` や `@` の候補が出ているときは候補の確定になります。 |
-| `@codex`、`@all`、`/team` | 以後、そのまま入力したときの依頼先を Codex、全員が別々に、チームで協力 に切り替えます。 |
-| `/context`、`@claude /context` | Claude Code などのCLIが持つコマンドやスキルを送ります。Teamstream に同じ名前のコマンドがあればそちらを優先し、`@name` を付けるとCLIに送ります。 |
-| `@src/app.py の例外処理を直して` | ファイルを指します。`@` に続けて入力すると作業先のファイル名が候補に出ます。 |
-| `!npm test` | 作業先でコマンドを直接実行し、出力を今の依頼先への次の依頼に添えます。`Esc` で止められます。 |
+| `Fix the tests` | The AI shown starts working. |
+| `@codex Find out what this affects` | Asks the named AI. `@claude @codex <text>` sends it to each of them. |
+| `Tab` | Changes the target: Team together → each AI → Everyone separately. What you have typed stays. While candidates for `/` or `@` are shown, it completes them instead. |
+| `@codex`, `@all`, `/team` | From now on, plain input goes to Codex, to everyone separately, or to the team. |
+| `/context`, `@claude /context` | Sends a command or skill of a CLI such as Claude Code. If Teamstream has a command of the same name, that one wins; with `@name` it goes to the CLI. |
+| `Fix the error handling in @src/app.py` | Points at a file. Type after `@` to get the file names of the project as candidates. |
+| `!npm test` | Runs a command in the project directly and attaches the output to the next request to the current target. `Esc` stops it. |
 
-複数のAIに頼む方法は二つあります。選んでいる間は、これから起きることを入力欄の上に1行で表示します。
+There are two ways to ask several AIs. While one of them is chosen, a line above the input says what will happen.
 
-| 入力欄の表示 | 起きること | 向いている依頼 | 1回だけ使う入力 |
+| Shown at the input | What happens | Good for | To use it once |
 | --- | --- | --- | --- |
-| `全員が別々に>` | 同じ依頼に全AIが1人ずつ答えます。回答はAIの数だけ出ます。 | 意見や調査の比較 | `@all 指示` |
-| `チームで協力>` | 役割を決めずに1人が始め、必要なときだけほかのAIと協力します。結果は一つです。 | 普段の作業 | — |
+| `Everyone separately>` | Every AI answers the same request on its own. You get one answer per AI. | Comparing views or research | `@all <text>` |
+| `Team together>` | One AI starts, without fixed roles, and works with the others only when needed. There is one result. | Everyday work | — |
 
-この二つを選んでいる間、`/model` や `/clear` などの操作には `@name` が必要です。
+While one of these two is chosen, commands such as `/model` and `/clear` need an `@name`.
 
-## 画面の読み方
+## Read the screen
 
-AIが書いた文章は `▸ claude` で始まり、書けた行から順に会話へ残ります。画面の下で動くのは、書いている途中の段落だけです。説明・計画・レビューなども省略しません。
+What an AI writes starts with `▸ claude` and stays in the conversation line by line as it is written. Only the paragraph being written moves at the bottom. Explanations, plans and reviews are not shortened.
 
-作業が終わると、最後の返信のすぐ下に色付きの太い線 `━━ ↑ claude の回答 ━━` を引きます。読む場所はこの線の上の返信です。チーム作業では `━━ ↑ チームの結果 ━━` が最終結果です。再開時に読み込んだ以前の回答と `/last` では、見出しを文章の上に付けます。
+When the work ends, a thick colored line `━━ ↑ Answer from claude ━━` is drawn right below the last reply. What you want to read is the reply above that line. In team work, `━━ ↑ Team result ━━` marks the final result. For earlier answers loaded on resuming and for `/last`, the heading stands above the text.
 
-`●` は実行した操作です。ファイルの変更は差分の先頭を残し、コマンドと調査は文章と文章の間ごとに1行へまとめます。今動いているコマンドは、下部のそのAIの行に出ます。まとめた操作の全文は `F2` または `/view name` で読めます。AI同士のメモは1行で表示します。
+`●` marks operations. Changes to files keep the beginning of the diff; commands and lookups are gathered into one line between two pieces of text. The command running now is shown in the line of that AI at the bottom. Read gathered operations in full with `F2` or `/view name`. Notes between the AIs take one line.
 
-通常の色で表示するのは、AIの文章、利用者の依頼、質問、承認など、人が読む部分です。操作・変更差分・AI同士のメモ・公開思考・待機中のAIの行は灰色にします。色付きの差分は `/diff` で読めます。
+What is meant for you to read has the normal color: text by the AIs, your requests, questions and approvals. Operations, diffs, notes between the AIs, thoughts and the lines of idle AIs are gray. `/diff` shows diffs in color.
 
-書いている途中に依頼やほかのAIの操作が入ると、その後の文章は `▸ claude の続き` から始まります。複数のAIが同時に書いている場合は1人分ずつ表示し、待っていた文章は前の人の返信が終わってから続けて表示します。
+If a request or an operation of another AI comes in while an AI writes, its text goes on below `▸ claude continued`. When several AIs write at the same time, they are shown one at a time; text that had to wait follows after the reply before it.
 
-`/last` で、各AIの最後の回答をもう一度表示します。
+`/last` shows the last answer of each AI again.
 
-### まとめだけを見る
+### See only the summary
 
-`F5` か `Ctrl+L`、または `/summary` で、依頼ごとに各AIの最後の返答の要点だけを並べた画面を開きます。途中経過・操作・メモは出しません。新しい依頼が一番下で、`↑`・`↓` でさかのぼれます。開いている間も新しい返答が加わります。もう一度同じキーか `Esc` で閉じます。
+`F5`, `Ctrl+L` or `/summary` opens a page with the gist of each AI's last reply, request by request. Steps on the way, operations and notes are left out. The newest request is at the bottom; go back with `↑` and `↓`. New replies are added while the page is open. The same key or `Esc` closes it.
 
-要点は、返答の最初の段落、太字で始まる項目、利用者への質問です。返答の文章から抜き出すので、AIの利用枠は使いません。全文は `/summary N` で、まとめに出ている番号を指定して読めます。再開した会話の分も含め、直近300件のやり取りが対象です。
+The gist is the first paragraph of the reply, items that start in bold, and questions to you. It is taken from the text of the reply, so it uses none of your AI allowance. `/summary N` shows the full text of the request with that number in the summary. The latest 300 messages count, including those of a resumed conversation.
 
-途中の回答も含めて流れを追うときは、まとめの画面で `t` を押すと時系列に切り替わります。全員の回答を時刻つきで古い順に並べ、最初は直近20件です。さかのぼる数は `/summary last=50` のように1〜300で指定します。短い途中経過は灰色の1行で表示し、件数には数えません。選んだ表示と件数は終了するまで残り、次の `Ctrl+L` でも同じ表示で開きます。`t` か `/summary last=off` でまとめに戻ります。
+To follow what happened in between, press `t` on that page to switch to the timeline. It lists the replies of all AIs from old to new, with the time, starting with the latest 20. Choose how far to go back with `/summary last=50`, from 1 to 300. Short steps on the way take one gray line and are not counted. The choice lasts until you quit, also for the next `Ctrl+L`. `t` or `/summary last=off` returns to the summary.
 
-キー一覧、使い方、`/status`、`/diff`、`/last`、`/history`、作業ログ、モデルの選択などは、会話とは別の画面で開きます。`Esc` か `q` で閉じると、元の会話に戻ります。開いた内容は会話に残りません。開いている間もAIの作業は続き、承認や質問が届くと一番下の行に出ます。長い内容は `↑`・`↓`、`PgUp`・`PgDn` で動かせます。
+The list of keys, the help, `/status`, `/diff`, `/last`, `/history`, the work log, the choice of models and the like open on a page of their own. `Esc` or `q` closes it and returns to the conversation, where nothing of it remains. The AIs go on working meanwhile, and approvals and questions appear in the bottom line. Move through long pages with `↑`, `↓`, `PgUp` and `PgDn`.
 
-設定の変更や受け付けの知らせは、入力欄の上に数秒だけ出ます。
+Messages about changed settings and received requests appear above the input for a few seconds.
 
-作業中の Claude Code、Codex、agy に追加で入力すると、終了を待たずに進行中の作業へ伝えます。伝える前に作業が終わった場合は、次の依頼として続けて実行します。ほかの ACP 対応AIでは次の依頼として保留します。
+What you type while Claude Code, Codex or agy works is passed into the running work without waiting for its end. If the work ends before that, it is carried out as the next request. For other ACP agents it waits as the next request.
 
-会話画面には、AIの文章と、ファイルの変更が残ります。コマンドや調査は `●` の1行にまとめます。入力と出力の全文は `F2` で見られます。
+The conversation keeps the text of the AIs and the changes to files. Commands and lookups are gathered into one `●` line. `F2` shows their input and output in full.
 
-複数行の文章はそのまま貼り付けられます。`Ctrl+J`、`Alt+Enter`、行末の `\` に続く Enter で改行します。`Esc` は作業の中断、`Ctrl+C` は入力の消去です。入力が空のときの `Ctrl+C` は作業を中断し、2秒以内にもう一度押すと終了します。
+You can paste text of several lines as it is. `Ctrl+J`, `Alt+Enter`, or `\` at the end of a line followed by Enter starts a new line. `Esc` interrupts the work, `Ctrl+C` clears the input. With an empty input `Ctrl+C` interrupts the work, and pressing it again within 2 seconds quits.
 
-`/` や `@` を入力すると候補が入力欄の上に出ます。`Tab` で確定し、`↑`・`↓` で選んで Enter でも確定できます。`Ctrl+R` は、この作業先で以前に送った入力を検索します。入力は終了後も残ります。
+Typing `/` or `@` shows candidates above the input. `Tab` completes; you can also choose with `↑` and `↓` and press Enter. `Ctrl+R` searches what you sent in this project before. Your input is kept after quitting.
 
-10秒を超える作業が終わったときと、質問や承認待ちが届いたときは、端末のベルと通知で知らせます。通知は端末の通知機能（OSC 777）で送るため、対応する端末でだけ出ます。ssh 越しに見ている場合も届きます。tmux などを挟むと、ベルだけになることがあります。`/bell off` で両方とも止まり、次回の起動でも止めたままにします。`/bell on` で戻します。`--no-bell` はその回の起動だけ止めます。
+The terminal bell and a notification tell you when work of more than 10 seconds ends and when a question or an approval arrives. The notification uses the notification sequence of terminals (OSC 777), so it only appears where that is supported. This also works over ssh. With tmux or the like in between, only the bell may arrive. `/bell off` turns off both and keeps them off for later starts, and `/bell on` brings them back. `--no-bell` turns them off for one start only.
 
-## モデル・思考量・権限・会話を切り替える
+## Change the model, effort, permissions and conversation
 
-`@name` を省くと、今の依頼先に適用します。
+Without `@name`, these apply to the current target.
 
-| 入力 | 動作 |
+| Input | What it does |
 | --- | --- |
-| `/model`、`/model opus`、`/model @codex model` | モデルを切り替えます。値を省くと一覧から選べます。文字を入力すると絞り込みます。 |
-| `/effort`、`/effort high` | 思考量を切り替えます。 |
-| `Shift+Tab`、`/mode plan` | 権限モードを切り替えます。 |
-| `/clear` | 会話の文脈を空にして、新しい会話を始めます。画面と共有メモは残ります。 |
-| `F4`、`/order @codex @claude` | AIの優先順を変えます。表示の順、`Tab` で回る順、チームの担当に使います。 |
+| `/model`, `/model opus`, `/model @codex model` | Changes the model. Without a value, choose from a list; type to narrow it down. |
+| `/effort`, `/effort high` | Changes the effort. |
+| `Shift+Tab`, `/mode plan` | Changes the permission mode. |
+| `/clear` | Empties the context and starts a new conversation. The screen and the shared notes stay. |
+| `F4`, `/order @codex @claude` | Changes the order of the AIs, which is used on screen, by `Tab` and for the roles in a team. |
 
-| 権限モード | 内容 |
+| Permission mode | Meaning |
 | --- | --- |
-| `default` 確認あり | Claude Code と agy は標準の確認方法です。Codex は起動時の設定に戻します。 |
-| `acceptEdits` 編集を自動許可 | 作業先のファイル編集を確認なしで進めます。 |
-| `plan` 計画のみ | 変更せずに調べて計画を返します。Claude Code は計画の承認を求め、`y` で実行、`a` で編集も自動で許可して実行、文章を送ると計画を直します。 |
-| `auto` 自動 | 安全と判断した操作を進め、必要なときだけ確認します。 |
+| `default`, ask first | Claude Code and agy ask in their standard way. Codex returns to the settings it started with. |
+| `acceptEdits`, auto-accept edits | Files in the project are edited without asking. |
+| `plan`, plan only | Looks into it and returns a plan without changing anything. Claude Code asks you to approve the plan: `y` carries it out, `a` carries it out and also accepts edits, and any text asks for changes to the plan. |
+| `auto`, auto | Goes ahead with operations judged safe and asks only when needed. |
 
-Codex の権限モード・モデル・思考量は、次の依頼から変わります。作業中に変えた場合、その後の指示は今の作業に混ぜず、新しい設定で続けて実行します。
+For Codex, the permission mode, model and effort change with the next request. If you change them while it works, later instructions are not mixed into the running work but carried out after it with the new settings.
 
-選んだ権限モードと思考量は会話ごとに保存し、`--resume` と `/resume` で復元します。新しい会話は、同じ作業先の直前の会話から、同じ名前のAIの設定を引き継ぎます。Claude Code の計画を承認して計画モードを抜けたときは、抜けた後のモードを保存します。Codex はモデルを切り替えると、思考量が新しいモデルの既定に戻ります。
+The permission mode and effort you choose are saved with each conversation and restored by `--resume` and `/resume`. A new conversation takes them over from the previous one in the same project, for the AIs with the same name. When you approve a plan of Claude Code and it leaves the plan mode, the mode it changes to is saved. When you change the model of Codex, the effort returns to the default of the new model.
 
-## プロジェクトの共通ルール
+## Shared rules of a project
 
-作業先（`--cwd`）に `TEAMSTREAM.md` を置くと、Claude Code、Codex、agy、追加の ACP 参加者が共通で使う作業ルールになります。Teamstream の入力欄で `/rules init` を実行するとひな形を作れます。目的、担当範囲、完了条件、判断や確認を頼む基準を書いてください。`/rules` でファイルの保存先と状態を確認できます。
+A `TEAMSTREAM.md` in the project (`--cwd`) holds working rules for Claude Code, Codex, agy and any ACP participants. `/rules init` creates a template. Write down the goal, who covers what, when work counts as done, and when to ask for a decision or confirmation. `/rules` shows where the file is and its state.
 
-各AIの初回依頼と、ルールを編集した後の次の依頼で送ります。途中参加・再開にも適用します。共有メモの ON／OFF にかかわらず、作業先の共通ルールとして扱います。トークンを抑えるため UTF-8 で6,000バイトまでです。各CLIの `AGENTS.md` や `CLAUDE.md` も従来どおり利用できます。進捗と会話履歴は既存の共有メモと履歴ファイルに記録されます。
+The rules are sent with the first request to each AI and with the next request after you edit them, also after joining and resuming. They apply whether sharing of notes is ON or OFF. To save tokens they may have up to 6,000 bytes of UTF-8. The `AGENTS.md` and `CLAUDE.md` of each CLI work as before. Progress and the conversation are recorded in the shared notes and the history file.
 
-## 途中から再開する
+## Resume
 
-同じ作業先で前回のメモとAIの会話を開くには `--resume` を付けます。
+`--resume` opens the last notes and AI conversations of the same project.
 
 ~~~sh
 python3 teamstream.py --cwd /path/to/project --resume
 ~~~
 
-特定の回を選ぶ場合は `--resume /path/to/team-notes.md` で開きます。メモの隣にある `.teamstream.json` を使って、作業先・共有設定・各AIの会話を復元します。前回の指示・公開応答と共有メモは画面に読み込まれ、`/history` でも表示できます。`Esc` で会話画面に戻れます。追加の ACP の起動コマンドは端末内の Teamstream 状態ディレクトリに保存され、同じ端末での再開時に使います。旧版のセッションや別の端末から移したセッションで記録がなければ、元の `--acp` 引数を指定してください。
+Open a particular one with `--resume /path/to/team-notes.md`. The `.teamstream.json` next to the notes restores the project, the sharing setting and the conversation of each AI. Earlier instructions, public replies and shared notes are loaded onto the screen and can also be read with `/history`; `Esc` returns to the conversation. The start commands of ACP agents are saved in the Teamstream state directory of this device and used when resuming there. For a session from an old version or another device without that record, pass the original `--acp` argument.
 
-再開時は前回終了時の参加AIとモデル指定を使います。参加AIやモデルを変えて続ける場合は、`--resume` に `--agent` や `--model` を追加します。
+Resuming uses the AIs and models from when you last quit. To go on with others, add `--agent` or `--model` to `--resume`.
 
-会話履歴はメモと同じフォルダの `.chat.jsonl` に保存します。過去の回でこのファイルがない場合は、保存済みの会話IDから、端末に残る Codex と Claude Code の公開メッセージを読み込みます。履歴画面には会話と共有メモをそれぞれ直近300件まで読み込みます。会話IDが保存されていない旧版のメモは、作業先を指定して `--resume` にメモのフルパスを渡せます。
+The conversation is saved in a `.chat.jsonl` in the folder of the notes. If an old session has none, the public messages that Codex and Claude Code still have on this device are loaded by the saved conversation IDs. Up to 300 recent entries each of the conversation and of the shared notes are loaded. For notes of an old version without conversation IDs, name the project and pass the full path of the notes to `--resume`.
 
-Teamstream の起動中は、`/resume` を入力すると同じ作業先の会話一覧を開けます。回答待ちの質問がなければ、空の入力欄で `←` を押しても開けます。`↑`・`↓` で選び、Enter でその会話の参加者、モデル、思考量、権限モードを復元します。Ctrl+G で一覧を閉じます。会話を切り替えると、切り替え元で実行中だった作業は停止します。
+While Teamstream runs, `/resume` opens the list of conversations of the same project. If no question is waiting, `←` in an empty input does the same. Choose with `↑` and `↓`; Enter restores the participants, models, efforts and permission modes of that conversation. Ctrl+G closes the list. Switching stops the work that was running in the conversation you leave.
 
-`/rename 同期バグ修正` のように会話に名前を付けると、ステータスと再開一覧に表示されます。
+Name a conversation with, for example, `/rename Sync bug fix`. The name appears in the status and in the list.
 
-### 止まった依頼を再開する
+### Resume requests that were cut off
 
-作業中の依頼、順番待ちの依頼、`/long` の進み具合は、メモの隣の `.queue.json` に保存します。端末やアプリが急に閉じても残ります。同じ会話を `--resume` か `/resume` で開くと、止まった依頼の件数が下部に出ます。自動では始めません。
+Running requests, waiting requests and the progress of `/long` are saved in a `.queue.json` next to the notes. They survive when the terminal or the app closes suddenly. When you open the same conversation with `--resume` or `/resume`, the number of requests that were cut off appears at the bottom. They do not start by themselves.
 
-| 入力 | 動作 |
+| Input | What it does |
 | --- | --- |
-| `/queue` | 止まった依頼と、作業中・順番待ちの依頼を表示します。 |
-| `/queue run` | 止まった依頼を元の順番で再開します。途中だった依頼には、済んだ作業を確かめて続けるように伝えます。 |
-| `/queue run @codex` | 止まった依頼を、指定したAIがすべて引き継ぎます。前のAIの最後の報告も渡します。 |
-| `/queue clear` | 止まった依頼を取り消します。 |
+| `/queue` | Shows requests that were cut off, running or waiting. |
+| `/queue run` | Resumes them in their original order. An AI that was in the middle of one is told to check what is done and go on. |
+| `/queue run @codex` | The named AI takes over all of them, with the last report of the AI before it. |
+| `/queue clear` | Drops them. |
 
-`/long` は残りの回数から続けます。`/team` は計画からやり直します。`Esc` や1回目の `Ctrl+C` で取り消した依頼は残りません。作業を残して閉じるときは `/quit` を使ってください。
+`/long` goes on with the turns that were left. `/team` starts again from the plan. Requests canceled with `Esc` or the first `Ctrl+C` are not kept. Use `/quit` to close and keep the work.
 
-## 作業中に参加・除名する
+## Let AIs join and leave during work
 
-Teamstream の入力欄で操作します。
-
-| 入力 | 動作 |
+| Input | What it does |
 | --- | --- |
-| `/join claude sonnet` | Claude Code を Sonnet で途中参加させます。モデルIDを省略すると、保存済みの指定またはCLIの既定を使います。 |
-| `/join reviewer=codex` | Codex を `reviewer` という名前で参加させます。 |
-| `/join-acp extra "opencode acp"` | OpenCode などの ACP 対応AIを参加させます。モデルを指定する場合は、起動コマンドの後ろにモデルIDを付けます。ログインが必要なら質問欄で方法を選べます（CLI がログイン方法を公開している場合）。 |
-| `/kick reviewer` | 指定したAIの接続・作業を停止します。 |
+| `/join claude sonnet` | Claude Code joins with Sonnet. Without a model ID, the saved choice or the default of the CLI is used. |
+| `/join reviewer=codex` | Codex joins under the name `reviewer`. |
+| `/join-acp extra "opencode acp"` | An ACP agent such as OpenCode joins. To choose a model, put its ID after the start command. If it needs a login, choose how in the question panel (if the CLI offers login methods). |
+| `/kick reviewer` | Stops the connection and the work of the named AI. |
 
-参加後は `@reviewer 調査してください` のように依頼します。共有ONで参加したAIには、その起動中の直近の共有メモが次の依頼時に届きます。除名しても記録済みのメモと保存済みの会話は残ります。停止後に同じ名前・種類で参加すると、その会話を再開します。
+Then ask it with, for example, `@reviewer Look into this`. An AI that joins while sharing is ON receives the recent shared notes of this start with its next request. Removing an AI keeps its notes and its saved conversation. If one of the same name and type joins later, it resumes that conversation.
 
-## メモを使う
+## Use the notes
 
-| 入力 | 動作 |
+| Input | What it does |
 | --- | --- |
-| `新しい条件で調べてください` を入力して `Ctrl+T` | 宛先の実行中の作業を中断し、保留中の依頼より先に実行します。`/interrupt @agy 新しい条件で調べてください` でも同じです。 |
-| `/parallel @claude --read-only 仕様を調査` | 読み取り専用の調査を依頼します。他の読み取り専用の依頼と並行できます。 |
-| `/parallel @codex src/parser tests/parser -- 読み込みを修正` | 担当パスが重ならない分担を並行実行します。 |
-| `/decide 既存の設定形式を維持します` | 利用者の判断を記録し、共有ONの間は優先配信します。 |
-| `/note 変更対象は設定の読み込み部分です` | 利用者のメモを記録します。 |
-| `/share on`、`/share off` | 共有を切り替えます。既定はONです。OFFで始めるには `--no-share` を付けます。会話の途中で切り替えた設定は、再開時も引き継ぎます。 |
-| `Ctrl+O`、`/share toggle` | 現在の共有状態を切り替えます。 |
-| `F6`、`Ctrl+P`、`/short toggle` | チームの依頼を、終わるまで続けるか、返信の回数で止めるかを切り替えます。回数は `/short max=5` のように決めます。 |
-| `F2`、`/view all` | 全体の作業ログを開きます。 |
-| `F1`、`Ctrl+K`、`/keys` | 作業中にもショートカット一覧を表示します。 |
-| `Ctrl+Y`、`F3`、`/thoughts` | CLI が公開する思考要約と検討中の進捗を切り替えます。 |
-| `/view notes`、`/view claude` | 共有メモ、指定したAIの作業ログを開きます。 |
-| `/history` | 保存された指示・公開応答・共有メモを表示します。 |
-| `/status`、`/quit` | 稼働状況と保留件数を見ます。終了時は起動したCLIも閉じます。 |
+| Type `Look into it with the new conditions` and press `Ctrl+T` | Interrupts the running work of the target and puts this before the waiting requests. `/interrupt @agy <text>` does the same. |
+| `/parallel @claude --read-only Look into the specification` | Asks for a read-only investigation, which can run alongside other read-only ones. |
+| `/parallel @codex src/parser tests/parser -- Fix loading` | Runs parts side by side whose paths do not overlap. |
+| `/decide Keep the existing format of the settings` | Records a decision of yours, which is delivered first while sharing is ON. |
+| `/note The change is about loading the settings` | Records a note of yours. |
+| `/share on`, `/share off` | Turns sharing on or off. The default is ON; start with it OFF with `--no-share`. A change during the conversation is kept when you resume. |
+| `Ctrl+O`, `/share toggle` | Toggles sharing. |
+| `F6`, `Ctrl+P`, `/short toggle` | Lets team requests go on until done, or stop after a number of replies. Set the number as in `/short max=5`. |
+| `F2`, `/view all` | Opens the full work log. |
+| `F1`, `Ctrl+K`, `/keys` | Shows the list of shortcuts, also during work. |
+| `Ctrl+Y`, `F3`, `/thoughts` | Shows or hides the thought summaries and progress that the CLIs publish. |
+| `/view notes`, `/view claude` | Opens the shared notes or the work log of one AI. |
+| `/history` | Shows the saved instructions, public replies and shared notes. |
+| `/status`, `/quit` | Shows what runs and waits; quits, and closes the CLIs that were started. |
 
-依頼と質問への回答の両方で複数行を使えます。端末が `Ctrl+Enter` の入力を送れる場合は、そのキーでも確定できます。
+Both requests and answers may have several lines. If your terminal can send `Ctrl+Enter`, that key also confirms.
 
-普通に送った追加の指示は、進行中の作業に伝わります。作業をやめさせてから別のことを頼むときに割り込みを使います。`@name` を省くと今の依頼先に送ります。中断が完了し、担当範囲が空いた時点で優先依頼を始めます。すでに保留中の依頼は順番待ちを続けます。
+An ordinary additional instruction is passed into the running work. Use an interruption to make an AI stop and do something else. Without `@name` it goes to the current target. The priority request starts when the interruption is complete and the paths are free. Requests that were already waiting keep waiting.
 
-`↑`・`↓` で以前に送信した依頼を呼び出せます。回答欄では以前の回答を呼び出します。非表示入力の回答は履歴に保存しません。複数行を編集中は上下キーで行を移動し、先頭・末尾の行から履歴に移れます。候補が複数ある場合は Tab を押すたびに切り替えます。
+`↑` and `↓` recall requests you sent before, and earlier answers in the answer panel. Answers typed as hidden input are not saved. In input of several lines these keys move by line, and reach the history from the first and last line. With several candidates, each Tab moves to the next.
 
-AIにはメモの書式を開始時に伝えます。`[[memo: 旧設定も読める。config.py:42]]` は全員との情報共有です。独立した行の `[[memo @editor: 旧形式の読み込みを調べてください]]` は、共有 ON のとき指定した担当への作業依頼になります。投稿の閉じ括弧まで出た時点で依頼を受け付け、画面とメモに依頼元・宛先を表示します。宛先が待機中で担当範囲が空いていれば、その場で開始します。作業範囲が競合する場合は順番待ちに入ります。チーム作業の計画・レビュー・実装を担当しているAIの宛先付きメモは情報共有だけになり、作業を増やしません。
+The AIs are told how to write notes at the start. `[[memo: The old settings can be read too. config.py:42]]` shares information with everyone. `[[memo @editor: Please look into loading the old format]]` on a line of its own is a request for work to the named AI while sharing is ON. It is accepted once the closing brackets have arrived, and the screen and the notes show who asked whom. If that AI is idle and the paths are free, it starts right away; if the paths overlap, the request waits. Addressed notes from an AI that plans, reviews or builds in team work only share information and add no work.
 
-AIからの依頼は1回の作業につき4件までです。依頼を受けたAIからの宛先付きメモは結果などの情報共有として届きます。AIがメモを投稿せずに応答を終えた場合は、共有 ON のときに限り、公開応答の先頭から短い抜粋を1件記録します。
+An AI can make up to 4 requests per turn. Addressed notes from an AI that was itself asked arrive as information, such as results. If an AI ends its reply without a note, one short excerpt from the beginning of its public reply is recorded, only while sharing is ON.
 
-## チームで一つの依頼を進める
+## Work on one request as a team
 
-### 役割を決めずに協力する
+### Work together without roles
 
-Tab で「チームで協力」を選ぶか、指示を付けずに `/team` と入力します。計画・レビュー・実装の担当はなく、最後に作業したAIがすぐに始めます。一人で終えられる依頼は、そのまま一人で終えます。
+Choose "Team together" with Tab, or type `/team` without an instruction. Nobody is assigned to plan, review or build; the AI that worked last starts right away. What one AI can finish alone, it finishes alone.
 
-分担や別の視点が役立つときは、始めたAIがほかのAIに作業を頼みます。結果は頼んだAIに戻り、そのAIが仕上げます。頼めるのは一度に4件までです。頼まれたAIがさらに別のAIに頼むことはありません。「codex に調べてもらって」のように、協力の相手や分け方を依頼に書くこともできます。
+When a division of work or another view helps, that AI asks others. The results return to it, and it finishes the work. It can ask for up to 4 things at a time. An AI that was asked does not ask further ones. You can also write in the request whom to involve and how to divide it, as in "have codex look into it".
 
-共有OFFのときは、始めたAIが一人で進めます。
+While sharing is OFF, the AI that starts works alone.
 
-依頼は、AIが返信の最後の行に `[[done]]` と書くまで、自動で続きを頼みます。この行は会話には表示しません。AIには、すべて終えたとき、利用者の判断が必要なとき、同じ失敗を繰り返しているときに `[[done]]` と書くよう毎回伝えます。書かれていなければ続けるので、勝手には止まりません。AIが質問しても、保留にして作業を続けます。回数の上限はありません。これは「チームで協力」でも、1人のAIへの依頼でも同じです。返信の回数で止めたいときは、`F6`（`Ctrl+P`）か `/short on` で「短く」に切り替えます。「短く」では、`[[done]]` の有無に関係なく、返信が決めた回数に達すると止めます。回数の既定は3回で、`/short max=5` のように変えられます。今の続け方は下部の1行目に `続ける ∞` や `続ける 3回まで` と出ます。選んだ続け方は次回の起動でも使います。途中の入力は追加の指示になり、`Esc` や「一旦終了して」でいつでも止められます。
+A request goes on by itself until the AI writes `[[done]]` on the last line of a reply. That line is not shown in the conversation. The AI is told each time to write `[[done]]` when everything is done, when it needs your decision, or when it keeps failing in the same way. Without it the work goes on, so it does not stop by chance. When the AI asks a question, the question is put on hold and the work goes on. There is no limit on turns. This is the same for "Team together" and for a request to one AI. To stop after a number of replies, switch to short with `F6` (`Ctrl+P`) or `/short on`. In short, the work stops when the replies reach the number, with or without `[[done]]`. The number is 3 by default; change it as in `/short max=5`. The first line at the bottom shows `go on ∞` or `go on up to 3`. Your choice is kept for the next start. Input in between becomes an additional instruction, and `Esc` or "stop everything" stops it at any time.
 
-### 指示役を置いて並行で実装する
+### Build in parallel with one AI in charge
 
-「チームで協力」のまま、分け方を依頼に書きます。
+Stay in "Team together" and write the division into the request.
 
 ~~~text
-claude が指示役になって、画面側は codex、保存側は agy に並行で実装してもらって。最後に claude がまとめて
+claude is in charge. Let codex build the screen and agy the storage side by side, and claude puts it together at the end
 ~~~
 
-指示役は、相手ごとに担当パスを決めて作業を頼みます。担当パスが重ならなければ同時に作業し、重なる場合は順番に作業します。全員の結果がそろうと、指示役が確かめて仕上げます。相手が作業している間、指示役は待ちます。担当パスはAIへの指示で、書き込みを技術的に制限するものではありません。指示役を確実に指定するには `/long @claude <text>` を使います。
+The AI in charge gives each one its paths and its part. Parts whose paths do not overlap run at the same time, the others one after another. When all results are in, the AI in charge checks them and finishes. It waits while the others work. The paths are an instruction to the AIs, not a technical limit on writing. To be sure who is in charge, use `/long @claude <text>`.
 
-### 終わるまで続ける
+### Go on until the work is done
 
-`/long <text>` も、AIが `[[done]]` と書くまで自動で次の作業に進みます。ほかのAIに頼む回数の制限もありません。始めるAIは `/long @name <text>` で指定できます。`/long` は、始めるAIや回数をその依頼だけ決めるときに使います。
+`/long <text>` also goes on to the next step by itself until the AI writes `[[done]]`. There is also no limit on how often it asks other AIs. `/long @name <text>` chooses who starts. Use `/long` to choose the AI that starts or the number of turns for one request.
 
-すべて終えたとき、利用者の判断が必要なとき、同じ失敗を繰り返しているときに止まるよう、AIに伝えます。止め忘れを防ぐため、50回続けると一度止まります。今が何回目かは下部に出ます。
+The AI is told to stop when everything is done, when it needs your decision, or when it keeps failing in the same way. As a safeguard it pauses after 50 turns. The number of the current turn is shown at the bottom.
 
-| 入力 | 続ける回数 |
+| Input | Turns |
 | --- | --- |
-| `/long <text>` | 50回まで |
-| `/long max=100 <text>` | 指定した回数まで |
-| `/long unlimited <text>` | 回数では止まりません。 |
+| `/long <text>` | Up to 50 |
+| `/long max=100 <text>` | Up to the number given |
+| `/long unlimited <text>` | No limit on turns |
 
-`/long @claude unlimited <text>` のように、始めるAIと一緒に指定できます。`unlimited` でも、AIが終わりを報告したとき、応答が失敗したとき、利用者が止めたときは終わります。
+Combine it with the AI that starts as in `/long @claude unlimited <text>`. Even with `unlimited` it ends when the AI reports the end, when a reply fails, or when you stop it.
 
-途中の入力は追加の指示になります。`Esc` や「一旦終了して」でいつでも止められ、「引き継ぎして」で締められます。長く動く分、利用枠も多く使います。
+What you type meanwhile becomes an additional instruction. Stop at any time with `Esc` or "stop everything", and wrap up with "hand off". As it runs for long, it also uses much of your allowance.
 
-### 決まった手順で慎重に進める
+### Work carefully in fixed steps
 
-計画とレビューを必ず通したい依頼には `/team <text>` を使います。「チームで協力」を選んでいても、この手順は自動では始まりません。
+Use `/team <text>` for a request that must go through a plan and a review. These steps never start by themselves, not even in "Team together".
 
-担当は `/roles` で決めます。何も決めていなければ、優先順（`F4`、`/order`）の先頭のAIが計画と実装を担当し、残りの全員がレビューします。
+Assign the roles with `/roles`. If nothing is set, the first AI in the order (`F4`, `/order`) plans and builds, and all others review.
 
-| 入力 | 動作 |
+| Input | What it does |
 | --- | --- |
-| `/roles` | 計画・レビュー・実装の担当を一覧から選びます。 |
-| `/roles plan=claude review=agy build=codex` | 計画・レビュー・実装をまとめて指定します。一部だけでも指定できます。 |
-| `/roles review=claude,agy`、`/roles review=none` | レビューするAIを選ぶか、レビューを省きます。 |
-| `/roles reset` | 既定に戻します。 |
-| `/team @claude <text>` | 今回だけ、計画と実装を指定したAIに任せます。 |
+| `/roles` | Choose who plans, reviews and builds from a list. |
+| `/roles plan=claude review=agy build=codex` | Set the roles at once. You can also set only some of them. |
+| `/roles review=claude,agy`, `/roles review=none` | Choose the reviewers, or leave the review out. |
+| `/roles reset` | Restore the default. |
+| `/team @claude <text>` | This time, let the named AI plan and build. |
 
-決めた担当は再開時も引き継ぎます。担当のAIが接続していない間は、既定の担当に戻ります。計画したAIはレビューから外れます。実装だけを担当するAIは、計画のレビューにも参加できます。
+The roles are kept when you resume. While an AI with a role is not connected, the default applies. The AI that planned does not review. An AI that only builds can also review the plan.
 
-1. 計画担当のAIが作業先を調べ、計画を出します。
-2. ほかのAIが同じ計画を読み、抜けや懸念を返します。
-3. 実装担当のAIが計画と指摘を受け取り、判断と実装を引き受けます。すべてのレビューが失敗した場合は実装前に止まります。
+1. The planning AI looks into the project and presents a plan.
+2. The others read the same plan and return gaps and concerns.
+3. The building AI receives the plan and the comments, decides and builds. If every review failed, it stops before building.
 
-依頼が質問への回答、引き継ぎ、コミットや push だけのときは、計画担当が「計画不要」と返し、レビューを省いて実装担当がすぐに行います。
+If the request is only an answer to a question, a handoff, a commit or a push, the planning AI returns "No plan needed", and the building AI does it right away without a review.
 
-進行中の段階と担当は下部と `/status` に出ます。質問に回答すると、同じ段階から続けます。計画とレビューの引き継ぎは共有OFFでも行います。作業中に `/decide` で追加した判断は、その後の段階に渡します。アプリを終了すると進行中の作業は停止します。
+The current step and who does it are shown at the bottom and in `/status`. After you answer a question, the same step goes on. Plans and reviews are handed over even while sharing is OFF. Decisions you add with `/decide` during the work are passed to the later steps. Quitting the app stops the running work.
 
-チーム作業中にそのまま入力すると、今の段階のAIと後の段階に伝えます。作業中のAIには `@name` でも追加できます。`/team` や、作業していないAIへの `@name` の依頼は順番待ちに入り、チーム作業が終わると処理します。チーム作業が質問への回答を待っている間は、ほかのAIへの依頼をすぐに始めます。
+What you type during team work goes to the AI of the current step and to the later steps. You can also add to a working AI with `@name`. `/team` and requests with `@name` to an AI that is not working wait until the team work ends. While the team waits for your answer to a question, requests to other AIs start right away.
 
-### 分担を並行実行する
+### Run parts side by side
 
-書き込み先が別々なら、担当ファイルやディレクトリを `/parallel @name path -- <text>` で指定します。複数パスは空白で区切ります。ファイルとその親ディレクトリのように担当範囲が重なる場合は順番待ちになります。担当パスは AI への作業指示にも入ります。通常の依頼は、作業先を使うほかのターンが終わってから始めます。
+If the parts write to different places, name the files or directories with `/parallel @name path -- <text>`, separated by spaces. Parts that overlap, such as a file and its parent directory, wait for each other. The paths are also part of the instruction to the AI. An ordinary request starts after the other turns that use the project have ended.
 
-読み取り専用の調査同士を並行するには `/parallel @name --read-only <text>` を使います。調査範囲が分かる場合は `/parallel @name --read-only docs -- <text>` のように指定すると、別の範囲を編集する作業と並行できます。
+Use `/parallel @name --read-only <text>` to run investigations side by side. If you know where to look, `/parallel @name --read-only docs -- <text>` can run alongside work that edits other places.
 
-各AIは同じ作業ディレクトリを使います。一つの Teamstream 内では、個別依頼も含めてAIの作業ターンを一つずつ実行します。質問への回答を待っているAIは順番を空けるので、ほかのAIが先に作業できます。承認を待っているAIも同じです。その間に回答すると、二つのAIが同時に動くことがあります。ほかのAIの作業を待たずに始めたい依頼には `/now` を使います。別の端末やアプリから同じファイルを編集するときは、変更のタイミングを調整してください。
+All AIs use the same working directory. Within one Teamstream the turns of the AIs run one at a time, individual requests included. An AI that waits for your answer or approval gives up its place, so another one can work first; if you answer meanwhile, two AIs may run at the same time. Use `/now` to start a request without waiting for another AI. If you edit the same files from another terminal or app, choose the moment with care.
 
-### 同じファイルを並行で変える
+### Change the same files side by side
 
-`/worktree [@name] <text>` は、作業先のコピー（git worktree）を作り、その中で依頼を進めます。元の作業先では、ほかのAIも利用者も作業を続けられます。作業先が Git のリポジトリで、Git 2.40 以降が必要です。
+`/worktree [@name] <text>` makes a copy of the project (a git worktree) and carries out the request there. Meanwhile the other AIs and you can go on in the project itself. The project has to be a Git repository, and Git 2.40 or later is needed.
 
-| 入力 | 動作 |
+| Input | What it does |
 | --- | --- |
-| `/worktree @claude 設定画面を直して` | `claude-w1` という別の Claude Code がコピーの中で作業します。同時に4件までです。 |
-| `@claude-w1 <text>` | 作業中のAIに追加の指示を送ります。 |
-| `/worktree` | 残っているコピーと、その場所を表示します。 |
-| `/worktree merge N` | 残っているコピーの変更を作業先に取り込みます。 |
-| `/worktree drop N` | 残っているコピーを、中の変更ごと捨てます。 |
+| `/worktree @claude Fix the settings screen` | Another Claude Code named `claude-w1` works in the copy. Up to 4 can run at the same time. |
+| `@claude-w1 <text>` | Sends an additional instruction to it while it works. |
+| `/worktree` | Shows the copies that are left and where they are. |
+| `/worktree merge N` | Merges the changes of a copy that is left into the project. |
+| `/worktree drop N` | Discards a copy that is left, together with its changes. |
 
-コピーは、未コミットの変更も含めた今の状態から始めます。作業するのは新しく起動した同じ種類のAIで、モデルと権限モードを引き継ぎます。これまでの会話の文脈は引き継がないので、必要なことは依頼に書いてください。
+The copy starts from the current state, uncommitted changes included. A newly started AI of the same type does the work, with the same model and permission mode. It does not know the conversation so far, so write what it needs into the request.
 
-作業が終わると、ほかのAIの作業の区切りで変更を取り込み、コピーを消します。取り込んだ変更はコミットせず、`/undo run` で取り消せます。作業先でも同じ箇所が変わっていた場合は、コピーの中で本人が両方をまとめ直してから取り込みます。作業先のファイルに競合の印は書き込みません。
+When the work is done, the changes are merged at the next break of the other AIs, and the copy is removed. They are not committed, and `/undo run` takes them back. If the same places changed in the project too, the same AI first brings both sides together in the copy. Marks of a conflict are never written to the files of the project.
 
-- **コピーに無いもの:** 依存パッケージや設定など、Git が無視するファイルはコピーにありません。テストやビルドができないことがあります。
-- **途中で止まったとき:** 変更があればコピーを残します。終了や再起動の後も `/worktree` で確認できます。
-- **リポジトリへの記録:** コピーの管理情報と、比較に使うファイルの内容を `.git` に書き込みます。ブランチは作りません。
+- **What the copy lacks:** files that Git ignores, such as installed packages and settings. Tests and builds may not run there.
+- **When it stops early:** a copy with changes is kept. `/worktree` shows it, also after quitting and restarting.
+- **What is written to the repository:** the data about the copy and the contents of files used for comparing go into `.git`. No branch is created.
 
-### 利用枠が足りなくなったとき
+### When the usage limit runs short
 
-5時間枠を90%、週枠を98%使うと、画面で一度知らせます。
+You are told once when 90% of the 5-hour window or 98% of the weekly window is used.
 
-- **「チームで協力」と `/long`:** 次の区切りで、優先順が上の別のAIに交代します。途中で上限に達したときも交代します。依頼の全文と前のAIの最後の報告を渡し、`/long` の回数も引き継ぎます。
-- **`/team`:** 計画と実装の担当は、枠が足りなければ別のAIに交代します。レビューは、受け取れた分だけで進めます。
-- **1人に頼んだ依頼:** 勝手には交代しません。上限に達した依頼と、そのAIの順番待ちを残すので、`/queue run @name` で別のAIに頼むか、枠が戻ってから `/queue run` で続けます。
+- **"Team together" and `/long`:** at the next break another AI, the first suitable one in the order, takes over. It also does when the limit is reached in the middle. It receives the full request and the last report of the AI before it, and the count of `/long` goes on.
+- **`/team`:** another AI takes over planning or building if the allowance is short. The review goes on with the opinions that arrived.
+- **A request to one AI:** nobody takes over by themselves. The request that hit the limit and those waiting for that AI are kept. Hand them to another AI with `/queue run @name`, or go on with `/queue run` once the limit has reset.
 
-`/long @claude <text>` のようにAIを指定したときも交代します。同じ種類の Claude Code や Codex を別名で並べている場合は、同じ枠を使うものとして扱い、交代先にしません。交代できるAIがいないときは、チームの作業も `/queue` に残ります。利用枠を通知しない ACP のAIは、枠が足りるものとして扱います。
+This also applies if you named the AI, as in `/long @claude <text>`. Several Claude Code or Codex participants under different names count as sharing one allowance and do not take over from each other. If nobody can take over, team work is kept in `/queue` too. ACP agents that do not report their usage count as having enough.
 
-## AIからの質問に答える
+## Answer questions from the AIs
 
-質問が届いても、作業は止めません。質問は「保留」になり、AIには回答を待たずに、質問に関係しない作業を先に進めるよう伝えます。関係する部分は、前提を置いて進めるか後回しにして、どちらにしたかを結果に書きます。入力欄の上には「保留中の質問」が出ます。後から回答すると、そのAIに追加の指示として届き、前提と違う部分を直します。`/skip` で回答せずに閉じられます。ログインや非表示の入力など、答えないと進めない質問だけは、これまでどおり回答を待ちます。以下の操作は、保留中の質問にも、回答を待つ質問にも使えます。
+A question does not stop the work. It goes on hold, and the AI is told to go on with what does not depend on it without waiting for the answer. For the parts that do, it makes an assumption or leaves them for later, and says which in its result. "Question on hold" appears above the input. When you answer later, the answer reaches that AI as an additional instruction, and it corrects what differs from its assumption. `/skip` closes the question without an answer. Only questions that cannot be passed, such as logging in or hidden input, still wait for your answer. What follows works for questions on hold and for those that wait.
 
-質問が届くと、会話に質問番号・質問したAIの名前・質問文が表示され、入力欄の上に「回答待ち」が出ます。入力欄が空なら `←`、書きかけの文章があるときは `Ctrl+N` で `回答>` 欄を開きます。`/questions` でも開けます。先に開いた場合は質問が届くと自動で表示します。`Shift+←` も使えますが、端末によっては届きません。`↑`・`↓` または番号で選び、Enter で確定します。複数選択では Space でチェックを付け、Enter で確定します。「自由入力」を選ぶと文章で返せます。
+When a question arrives, its number, the AI and the text appear in the conversation, and "Waiting for answer" above the input. Open the `Answer>` panel with `←` if the input is empty, or with `Ctrl+N` if you are typing. `/questions` opens it too. If it is already open, a new question appears by itself. `Shift+←` also works, though some terminals do not send it. Choose with `↑` and `↓` or by number and confirm with Enter. Where several choices are allowed, Space sets a check and Enter confirms. "Your own answer" lets you write text.
 
-回答欄が空のときは、`Ctrl+N` で別のAIの質問に切り替えられます。選択肢が出ている間は `←` でも切り替わります。長い質問と選択肢の全文は会話ログで確認できます。Esc または Ctrl+G で書きかけの依頼へ戻ります。
+While the answer is empty, `Ctrl+N` goes to the question of another AI; so does `←` while choices are shown. Long questions and choices can be read in full in the conversation. Esc or Ctrl+G returns to the request you were typing.
 
-質問には答えなくてもかまいません。質問したAIに別の指示を送ると、質問を閉じて新しい指示を優先します。ほかのAIへの依頼は、質問を残したまま始まります。`/skip` または `/skip N` は回答を省略し、AIに前提を置いて進めてもらいます。
+You do not have to answer. If you send another instruction to the AI that asked, the question is closed and the new instruction comes first. Requests to other AIs start with the question left open. `/skip` or `/skip N` leaves the answer out and lets the AI go on with its own assumptions.
 
-CLIの質問機能に加え、AIが公開返信に書いた `[[question: 質問文]]` や「決めてほしいこと」などの見出し付きリストにも回答できます。本文の質問はAIが返信を終えてから表示し、項目が複数なら順に入力します。すべての回答がそろうと、質問したAIだけに次の依頼として送ります。再開時は、保存した会話から直近の未回答の本文質問を復元します。
+Besides the question feature of the CLIs, you can answer `[[question: text]]` and lists under a heading such as "Questions" in a public reply. Those appear after the AI has finished its reply, one after another if there are several. When all answers are in, they are sent as the next request to that AI only. On resuming, the latest unanswered questions of this kind are restored from the saved conversation.
 
-`--plain` では `/questions` で質問を確認し、`/answer N <text>` で返します。AIが非表示入力を求める質問は固定表示の回答欄で入力できます。
+With `--plain`, see questions with `/questions` and answer with `/answer N <text>`. Questions that ask for hidden input can be answered in the panel of the normal screen.
 
-## 作業を中断・圧縮・レビューする
+## Interrupt, compact and review
 
-| 入力 | 動作 |
+| Input | What it does |
 | --- | --- |
-| `/stop`、`/stop @claude` | 指定したAIの実行中の作業を中断します。同じ会話で指示を続けられます。保留中の依頼は順番に処理します。 |
-| `Esc`、`/stop all` | 実行中の全AIとチームの進行を中断し、順番待ちの依頼を取り消します。 |
-| 「一旦終了して」「停止して」 | `Esc` と同じです。その場で止めて、AIには何も頼みません。 |
-| 「引き継ぎして」「引き継ぎしてpushして」、`/finish` | 全AIの作業と順番待ちを止め、作業の状況を知っているAI1人だけに締めを頼みます。計画とレビューは行いません。`/finish コミットしてpushまで` のように内容も指定できます。 |
-| `/compact`、`/compact @claude` | 指定したAIの会話を、そのCLIの圧縮機能で要約します。現在の作業が終わったあと、予約順に実行します。 |
-| `/diff`、`/diff "path with spaces"` | 作業先のGit差分と未追跡ファイルの一覧を表示します。パスは作業先から指定できます。 |
-| `/review @reviewer 互換性を重点的に` | 指定したAIに、作業先の未コミット変更をレビューするよう依頼します。観点は省略できます。 |
+| `/stop`, `/stop @claude` | Interrupts the running work of the AI. You can go on in the same conversation. Waiting requests are carried out in turn. |
+| `Esc`, `/stop all` | Interrupts all AIs and the team, and cancels the waiting requests. |
+| "stop everything", "stop" | Same as `Esc`: stops at once and asks nothing of the AIs. |
+| "hand off", "hand off and push", `/finish` | Stops all work and waiting requests, and asks only the one AI that knows the state of the work to wrap up, without plan or review. You can say what to do, as in `/finish commit and push`. |
+| `/compact`, `/compact @claude` | Summarizes the conversation of the AI with the feature of its CLI, after the current work and in the order requested. |
+| `/diff`, `/diff "path with spaces"` | Shows the Git diff and the untracked files of the project. Paths start at the project. |
+| `/review @reviewer Focus on compatibility` | Asks the AI to review the uncommitted changes of the project. The focus may be left out. |
 
-入力した文章は、停止・引き継ぎ・コミット・push と「お願いします」などの言葉だけでできている場合に、締めの依頼として扱います。「終了処理を実装して」「終了したら教えて」は通常の依頼です。「コミットしてpushして」だけのときは、作業中なら進行中の作業に伝え、作業がなければAI1人に頼みます。
+What you type counts as such a request only if it consists of nothing but words for stopping, handing off, committing and pushing, and words like "please". "Implement the stop button" or "Tell me when it is finished" are ordinary requests. "Commit and push" alone goes into the running work, or to one AI if nothing runs.
 
-中断は Codex、Claude Code、ACP の各接続で利用できます。圧縮は Claude Code、Codex と、`/compact` を公開する ACP エージェントに対応します。圧縮後の次の依頼には `TEAMSTREAM.md` と、その起動で共有した直近の判断・メモの一部を添えます。メモは共有ONのときに添えます。
+Interrupting works for Codex, Claude Code and ACP agents. Compacting works for Claude Code, Codex and ACP agents that offer `/compact`. The next request after that includes `TEAMSTREAM.md` and some of the recent decisions and notes shared since the start. Notes are included while sharing is ON.
 
-## 依頼の変更を取り消す
+## Undo the changes of a request
 
-| 入力 | 動作 |
+| Input | What it does |
 | --- | --- |
-| `/undo` | 直前の依頼で変わったファイルと差分を表示します。まだ何も変えません。 |
-| `/undo run` | その変更を取り消します。続けて使うと、1つずつ前の依頼へさかのぼります。 |
-| `/undo redo` | 取り消しを元に戻します。次にAIがファイルを変えるまで使えます。 |
+| `/undo` | Shows the files and the diff that changed in the last request. Nothing is changed yet. |
+| `/undo run` | Takes those changes back. Repeat it to go back one request at a time. |
+| `/undo redo` | Brings them back again, until an AI changes files the next time. |
 
-AIが作業を始める前と終えた後のファイルの状態を記録し、その差だけを戻します。依頼の前からあった未コミットの変更は残ります。依頼の後に変わったファイルには触らず、名前を表示します。取り消したことは、次の依頼と一緒にAIへ伝えます。
+The state of the files is noted before an AI starts and after it ends, and only the difference is taken back. Uncommitted changes from before the request stay. Files that changed after the request are left alone and named. The AIs are told about it with the next request.
 
-- **1件の範囲:** 複数のAIの作業時間が重なった場合は、まとめて1件になります。チームの作業も全体で1件です。作業中に利用者自身が変えたファイルも、その1件に含まれます。
-- **対象:** 作業先のフォルダにある、Git のリポジトリのファイルです。Git が無視するファイル、20MBを超える未追跡のファイル、入れ子のリポジトリ、作業先の外は対象外です。
-- **Git の履歴:** コミット、ブランチ、ステージは変えません。AIがコミットした依頼を取り消すと、戻した内容が未コミットの変更になります。push などの外部への操作は取り消せません。
-- **記録の期間:** 直近50件を、会話を閉じるまで保持します。記録は一時フォルダに置き、リポジトリには書き込みません。
+- **What counts as one:** AIs whose work overlapped in time count as one. So does the whole work of a team. Files that you change yourself during the work are part of it.
+- **Which files:** files in the project folder that belong to a Git repository. Left out are files that Git ignores, untracked files above 20 MB, nested repositories and everything outside the project.
+- **Git history:** commits, branches and the staging area do not change. If the AI committed, the restored files become uncommitted changes. A push or any other effect outside cannot be undone.
+- **How long:** the latest 50 are kept until you close the conversation. They are in a temporary folder; nothing is written to the repository.
 
-## ステータスバーと作業ログ
+## Status bar and work log
 
-下部に作業先、共有と公開思考それぞれの状態、各AIの稼働状態を1行ずつ表示します。作業中のAIの行には色が付きます。使用量は表示言語に関係なく `ctx 59.3% 593k/1.00M | 5h 13% ↻3h25m | 7d 68% ↻1d23h` の形です。`ctx` は会話で使ったコンテキストの割合とトークン数、`5h` と `7d` は5時間枠と週枠の使用率、`↻` は枠が戻るまでの残り時間です（CLI が通知した場合だけ表示）。使用率は70%未満は緑、70%以上はオレンジ、90%以上は赤で表示します（`/status` も同じ）。枠が戻る時刻を過ぎた古い値には色を付けません。`/status` の `—` は CLI がまだ値を通知していない項目です。Claude Code のコンテキスト上限はモデル応答の完了時に通知されます。画面が狭い場合は F4 で上に表示するAIを切り替え、`/status` で全員を表示できます。
+The bottom shows the project, whether sharing and thoughts are on, and one line for each AI. Lines of working AIs have a color. Usage reads `ctx 59.3% 593k/1.00M | 5h 13% ↻3h25m | 7d 68% ↻1d23h` in every display language: `ctx` is the share of the context the conversation uses, with its tokens; `5h` and `7d` are the used shares of your five-hour and weekly limits; `↻` is the time left until a limit resets, shown only if the CLI reports it. The shares of the limits are green below 70%, orange from 70% and red from 90%, also in `/status`. An old figure from before the window reset has no color. In `/status`, `—` means that the CLI has not reported a value yet. Claude Code reports the size of its context when a reply is complete. On a narrow screen, F4 changes which AI is shown first, and `/status` shows everyone.
 
-依頼を受け付けると、宛先の名前と一緒に会話に表示します。すぐに始められない依頼は「依頼を保留」と理由を表示します。作業中は経過時間も出ます。作業中は下部バーの名前の左にある1文字が回ります。操作の確認が必要になると、承認番号と操作方法を入力欄の上に固定表示します。
+A request appears in the conversation with the name of its target. One that cannot start yet shows "Request queued" and the reason. The elapsed time is shown during work, and the character left of the name turns. When an operation needs your approval, its number and how to answer stay above the input.
 
-利用者が送った依頼と回答は灰色の背景で表示します。回答の `**太字**` を端末の太字で表示し、段落とコードの改行を保ちます。ツールの入力と出力の全文は `F2` または `/view all` で表示できます。`Ctrl+Y`、`F3`、または `/thoughts` で、CLI が公開する思考要約や検討中の進捗を切り替えます。ONにした後の分が会話に出ます。それより前の分は `F2` で読めます。回答の見出しは、Claude は紫、Codex は水色、agy は緑で表示します。共有メモはメモ・判断・公開応答の短い抜粋を記録します。
+Your requests and answers have a gray background. `**Bold**` is shown in bold, and paragraphs and lines of code are kept. `F2` or `/view all` shows the input and output of tools in full. `Ctrl+Y`, `F3` or `/thoughts` shows or hides the thought summaries and progress that the CLIs publish; they appear in the conversation from then on, and earlier ones can be read with `F2`. Headings are purple for Claude, light blue for Codex and green for agy. The shared notes record notes, decisions and short excerpts of public replies.
 
-ログは端末の通常のスクロール履歴に残ります。文字の大きさや画面の向きを変えて桁数が変わると、約2秒後に会話を新しい幅で描き直します（直近4,000行まで）。このとき端末のスクロール履歴を消してから描くので、Teamstream を起動する前の表示も消えます。端末のスクロールバーやマウスホイール、画面のスワイプでさかのぼれます。最下部に戻ると、入力欄とステータスを確認できます。`--plain` は自動処理向けに通常の行出力を使います。
+The log stays in the normal scrollback of the terminal. When the number of columns changes with the font size or the orientation, the conversation is drawn again in the new width after about 2 seconds (up to the latest 4,000 lines). This clears the scrollback first, including what was there before Teamstream started. Go back with the scroll bar or mouse wheel of your terminal, or by swiping. The input and the status are at the very bottom. `--plain` uses ordinary line output for automation.
 
-AI の返信にある Markdown の表は、端末では太字の項目名と字下げした説明の縦並びで表示します。リンクは名前で表示し、対応する端末ではその名前から開けます。作業先のファイルへのリンクは `config.py:42` のようにファイル名と行番号だけを出します。コードは記号を省いて色で示し、見出しや番号付きの項目の前には空行を入れます。元の Markdown は会話履歴に記録します。
+Markdown tables in replies are shown as a list, with the column names in bold and indented text. Links show their name and open from it on terminals that support that. Links to files of the project show only the name and line, as in `config.py:42`. Code is shown in color without its marks, and headings and numbered items get an empty line before them. The original Markdown is kept in the history.
 
-共有をOFFにするとAIからの新規投稿と保留中の配信が止まり、開始前のAI間の依頼を取り消します。記録済みのメモとCLIへ渡った入力は残ります。利用者自身のメモはOFF中もファイルに記録します。共有順序とメモの受信枠は各AIの会話に依存します。
+Turning sharing OFF stops new notes from the AIs and the delivery of waiting ones, and cancels requests between AIs that have not started. Notes already recorded and input already given to a CLI remain. Your own notes are recorded in the file even while it is OFF. The order of sharing and the allowance for notes depend on the conversation of each AI.
 
-## 作業中に届くタイミング
+## When notes arrive during work
 
-| AI | メモの受信 |
+| AI | How it receives notes |
 | --- | --- |
-| Codex | App Server の `turn/steer` で稼働中のターンに渡します。 |
-| agy | ACP の追加 `session/prompt` によるステアリングで稼働中のターンに渡します。処理の切り替わりと重なると次のターンとして扱われる場合があります。 |
-| Claude Code | `PostToolUse` と `PostToolUseFailure` フックで、ツールの実行後にメモを追加します。ツールを呼ばずに応答を終えた場合は、次に人が依頼するときに渡します。 |
-| その他の ACP v1 | 応答の途中から投稿できます。受信したメモは次に人が依頼するときに渡します。 |
+| Codex | Passed into the running turn with `turn/steer` of the App Server. |
+| agy | Passed into the running turn by steering with an additional ACP `session/prompt`. At the moment a turn changes it may count as the next turn. |
+| Claude Code | The hooks `PostToolUse` and `PostToolUseFailure` add notes after a tool ran. If it ends its reply without using a tool, they come with your next request. |
+| Other ACP v1 agents | They can post during a reply. Notes for them come with your next request. |
 
-通常メモは1件600 UTF-8バイト、受け手に一度に2件、1ターンに4件まで渡します。トークン数はモデルによって変わります。同じ投稿者からの最近の重複を省き、待機中のAIには次の依頼と一緒に渡すことで、会話の往復とコンテキストの増加を抑えます。保留はAIごとに12件です。枠を超えた通常メモはキューから外れ、元の投稿はメモファイルに残ります。利用者の判断は通常メモより先に取り出します。
+A normal note has up to 600 bytes of UTF-8; an AI receives up to 2 at once and 4 per turn. The number of tokens depends on the model. Recent duplicates from the same author are left out, and idle AIs receive notes with their next request, which limits extra turns and context. Up to 12 wait for each AI. Beyond that, normal notes leave the queue but stay in the file. Your decisions are delivered before normal notes.
 
-承認待ちの操作は入力欄の上に内容が出ます。`y` と Enter で許可、`n` と Enter で拒否します。`a` が表示されている操作は、その会話の間は許可できます。複数ある場合は表示中の1件に答えます。承認せずに別の指示を送ると、その操作は実行せずに新しい指示を優先します。全文は `/approvals` で確認でき、`/allow N`、`/always N`、`/deny N` でも答えられます。CLIのサンドボックスと権限設定が適用されます。現在の端末で扱えない承認・質問方式は、CLI側へ未対応として返ります。
+An operation waiting for approval is shown above the input. `y` and Enter allows it, `n` and Enter refuses it. Where `a` is shown, you can allow it for the whole conversation. With several, you answer the one shown. If you send another instruction instead, the operation is not carried out and the new instruction comes first. `/approvals` shows the full text, and `/allow N`, `/always N` and `/deny N` answer by number. The sandbox and permission settings of the CLIs apply. Forms of approval and questions that this terminal cannot handle are reported to the CLI as unsupported.
 
-## 連携仕様
+## Interfaces used
 
 - [Codex App Server](https://learn.chatgpt.com/docs/app-server)
-- [Claude Code のストリーミング出力](https://code.claude.com/docs/en/headless#stream-responses) と [フック](https://code.claude.com/docs/en/hooks#posttooluse)
-- [Claude Code の利用枠項目](https://code.claude.com/docs/en/statusline#rate-limit-usage)
-- [Claude Code の権限モード](https://code.claude.com/docs/en/permission-modes) と [ユーザーへの質問](https://code.claude.com/docs/en/agent-sdk/user-input)
-- [Antigravity CLI の ACP 接続](https://antigravity.google/docs/acp/) と [モデルの利用枠](https://antigravity.google/docs/cli/commands/usage/)
-- [ACP のターンとストリーミング](https://agentclientprotocol.com/protocol/v1/prompt-turn)
-- [OpenCode の ACP 接続](https://opencode.ai/docs/cli/acp/)
+- [Claude Code streaming output](https://code.claude.com/docs/en/headless#stream-responses) and [hooks](https://code.claude.com/docs/en/hooks#posttooluse)
+- [Claude Code usage limit fields](https://code.claude.com/docs/en/statusline#rate-limit-usage)
+- [Claude Code permission modes](https://code.claude.com/docs/en/permission-modes) and [questions to the user](https://code.claude.com/docs/en/agent-sdk/user-input)
+- [Antigravity CLI over ACP](https://antigravity.google/docs/acp/) and [model usage](https://antigravity.google/docs/cli/commands/usage/)
+- [ACP turns and streaming](https://agentclientprotocol.com/protocol/v1/prompt-turn)
+- [OpenCode over ACP](https://opencode.ai/docs/cli/acp/)

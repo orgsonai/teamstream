@@ -1,6 +1,6 @@
 # Teamstream
 
-[日本語](README.md) · [English](README.en.md) · 简体中文
+[English](README.md) · [日本語](README.ja.md) · 简体中文
 
 Teamstream 是一个终端应用，把 Claude Code、Codex 和 Google Antigravity CLI（agy）连接到同一个工作目录，在一个画面中使用。您输入的请求由所选的 AI 直接执行，只在需要时才由多个 AI 交接计划、评审和实现。AI 的公开回复与您输入的补充和决定显示在同一条时间线上。OpenCode 等其他支持 ACP 的 AI 也可以加入。
 
@@ -45,7 +45,7 @@ Claude Code 和 agy 默认以各自的自动批准模式启动。这适用于普
 
 ## 切换显示语言
 
-画面支持日语、英语和简体中文，默认为日语。
+画面支持日语、英语和简体中文，选择之前以英语显示。
 
 | 输入 | 作用 |
 | --- | --- |

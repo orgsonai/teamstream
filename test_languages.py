@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from agents import Claude, Codex
 from closing import closing_request
-from i18n import DEFAULT, LANGUAGES, catalog, language, saved_language, set_language, tr
+from i18n import DEFAULT, LANGUAGES, SOURCE, catalog, language, saved_language, set_language, tr
 from questions import text_questions
 import teamstream
 from teamstream import NO_PLAN, Team, command_help, help_page, tool_text, localized, wants_to_continue
@@ -17,7 +17,7 @@ from terminal import Display, VIEW_LABELS
 from workspace import TEMPLATES, init_team_rules
 
 FOLDER = Path(__file__).parent
-TRANSLATED = [code for code in LANGUAGES if code != DEFAULT]
+TRANSLATED = [code for code in LANGUAGES if code != SOURCE]
 JAPANESE = re.compile(r"[ぁ-んァ-ヴ]")
 
 
@@ -37,7 +37,7 @@ def literals():
 
 class Languages(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.addCleanup(set_language, DEFAULT)
+        self.addCleanup(set_language, SOURCE)
         folder = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name)
@@ -75,17 +75,23 @@ class Languages(unittest.IsolatedAsyncioTestCase):
             return ([line.split()[0] for line in lines if line.startswith("#")],
                     sum(line.startswith("|") for line in lines), sum(line.startswith("- ") for line in lines), commands)
 
+        # README.md is the English one, the first that GitHub shows.
         expected = outline("README.md")
-        for code in TRANSLATED:
-            with self.subTest(code=code):
-                self.assertEqual(outline(f"README.{code}.md"), expected)
-                self.assertNotRegex((FOLDER / f"README.{code}.md").read_text(encoding="utf-8").replace("日本語", ""), JAPANESE)
+        for name in ("README.ja.md", "README.zh.md"):
+            with self.subTest(name=name):
+                self.assertEqual(outline(name), expected)
+        for name in ("README.md", "README.zh.md"):
+            with self.subTest(name=name):
+                self.assertNotRegex((FOLDER / name).read_text(encoding="utf-8").replace("日本語", ""), JAPANESE)
 
     def make_team(self):
         team = Team(self.path, Mock(), True, [("claude", Claude, []), ("codex", Codex, [])], self.path / "hook.sock")
         for member in team.members.values():
             member.ready = True
         return team
+
+    def test_english_is_used_until_a_language_is_chosen(self):
+        self.assertEqual((DEFAULT, saved_language()), ("en", "en"))
 
     def test_lang_switches_the_screen_and_is_kept(self):
         team = self.make_team()

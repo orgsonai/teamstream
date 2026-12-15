@@ -4,7 +4,10 @@ from importlib import import_module
 from settings import load_settings, save_setting
 
 LANGUAGES = {"ja": "日本語", "en": "English", "zh": "简体中文"}
-DEFAULT = "ja"
+# The source is written in Japanese, which is the key into the other catalogs.
+SOURCE = "ja"
+# The language for someone who has not chosen one yet.
+DEFAULT = "en"
 # The instructions for the AIs stay as they are, so the language of their replies has to be named.
 REPLY_LANGUAGE = {
     "ja": "",
@@ -13,11 +16,11 @@ REPLY_LANGUAGE = {
     "zh": "\n用户使用简体中文。即使这些说明是日语，回复、进度说明、计划、评审、提问和备忘也请用简体中文书写。"
           "只有当用户使用其他语言时才改用该语言。",
 }
-_language = DEFAULT
+_language = SOURCE
 
 
 def catalog(code):
-    return import_module(f"messages_{code}") if code != DEFAULT else None
+    return import_module(f"messages_{code}") if code != SOURCE else None
 
 
 def language():
@@ -47,7 +50,7 @@ def page(name, default):
 
 def variants(text):
     """The text in every language, to recognize what an AI was told to write before the language changed."""
-    return {text, *(catalog(code).TEXT[text] for code in LANGUAGES if code != DEFAULT)}
+    return {text, *(catalog(code).TEXT[text] for code in LANGUAGES if code != SOURCE)}
 
 
 def saved_language():

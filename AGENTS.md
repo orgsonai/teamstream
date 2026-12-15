@@ -15,4 +15,4 @@
 - 画面に出す文章は `tr("日本語の原文", 値...)` で書く。値は `{0}` のように番号で入れ、f-string を渡さない。
 - 原文を追加・変更したら `messages_en.py` と `messages_zh.py` も同時に直す。抜けと差し込み欄の違いは `test_languages.py` が検出する。
 - 状態名やメモの区分など、比較に使う値は日本語のまま持ち、表示するときに `tr` を通す。
-- `README.md` を直したら `README.en.md` と `README.zh.md` も同時に直す。見出しと表の数、使えるコマンドの違いは `test_languages.py` が検出する。
+- `README.md`（英語）を直したら `README.ja.md` と `README.zh.md` も同時に直す。見出しと表の数、使えるコマンドの違いは `test_languages.py` が検出する。
