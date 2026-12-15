@@ -4,6 +4,8 @@
 
 Teamstream is a terminal app that connects Claude Code, Codex and the Google Antigravity CLI (agy) to the same working directory and lets you use them from one screen. The AI you choose carries out your request directly, and several AIs can hand over planning, review and building only when that is needed. The public replies of the AIs and the additions and decisions you type appear in one timeline.
 
+This app was put together roughly with AI. Expect some rough edges.
+
 ![Claude Code, Codex and agy answering the same question in turn](docs/demo.gif)
 
 ## Start
@@ -223,7 +225,7 @@ When a division of work or another view helps, that AI asks others. The results 
 
 While sharing is OFF, the AI that starts works alone.
 
-A request goes on by itself until the AI writes `[[done]]` on the last line of a reply. That line is not shown in the conversation. The AI is told each time to write `[[done]]` when everything is done, when it needs your decision, or when it keeps failing in the same way. Without it the work goes on, so it does not stop by chance. When the AI asks a question, it waits for your answer. There is no limit on turns. This is the same for "Team together" and for a request to one AI. To stop after a number of replies, switch to short with `F6` (`Ctrl+P`) or `/short on`. In short, the work stops when the replies reach the number, with or without `[[done]]`. The number is 3 by default; change it as in `/short max=5`. The first line at the bottom shows `go on ∞` or `go on up to 3`. Your choice is kept for the next start. Input in between becomes an additional instruction, and `Esc` or "stop everything" stops it at any time.
+A request goes on by itself until the AI writes `[[done]]` on the last line of a reply. That line is not shown in the conversation. The AI is told each time to write `[[done]]` when everything is done, when it needs your decision, or when it keeps failing in the same way. Without it the work goes on, so it does not stop by chance. When the AI asks a question, the question is put on hold and the work goes on. There is no limit on turns. This is the same for "Team together" and for a request to one AI. To stop after a number of replies, switch to short with `F6` (`Ctrl+P`) or `/short on`. In short, the work stops when the replies reach the number, with or without `[[done]]`. The number is 3 by default; change it as in `/short max=5`. The first line at the bottom shows `go on ∞` or `go on up to 3`. Your choice is kept for the next start. Input in between becomes an additional instruction, and `Esc` or "stop everything" stops it at any time.
 
 ### Build in parallel with one AI in charge
 
