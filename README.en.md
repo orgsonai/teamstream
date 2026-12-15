@@ -2,7 +2,7 @@
 
 [日本語](README.md) · English · [简体中文](README.zh.md)
 
-Teamstream is a terminal app that connects Claude Code, Codex and the Google Antigravity CLI (agy) to the same working directory and lets you use them from one screen. The AI you choose carries out your request directly, and several AIs can hand over planning, review and building only when that is needed. The public replies of the AIs and the additions and decisions you type appear in one timeline.
+Teamstream is a terminal app that connects Claude Code, Codex and the Google Antigravity CLI (agy) to the same working directory and lets you use them from one screen. The AI you choose carries out your request directly, and several AIs can hand over planning, review and building only when that is needed. The public replies of the AIs and the additions and decisions you type appear in one timeline. Other ACP agents, such as OpenCode, can join too.
 
 This app was put together roughly with AI. Expect some rough edges.
 
