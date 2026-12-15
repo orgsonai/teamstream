@@ -34,6 +34,10 @@ MEMO_START = r"\[\[memo(?: @(?P<target>[A-Za-z0-9][A-Za-z0-9_-]{0,23}))?:[ \t]*"
 MEMO_BODY = r"(?P<body>(?:(?!\[\[memo|\]\]|(?m:^ {0,3}(?:`{3,}|~{3,}))).)*?)"
 MEMO = re.compile(MEMO_START + MEMO_BODY + r"\]\]", re.DOTALL)
 MEMO_OPENING = "[[memo"
+# What an AI writes on a line of its own when a request that goes on by itself is over. Without it, the work goes on.
+# It is meant for Teamstream, so the conversation leaves the line out.
+DONE = "[[done]]"
+DONE_LINE = re.compile(r"^[ \t]*\[\[done\]\][ \t]*(?:\n|\Z)", re.IGNORECASE | re.MULTILINE)
 MEMO_FENCE = re.compile(r"^ {0,3}(?:`{3,}|~{3,})", re.MULTILINE)
 MAX_REPLY = 200_000
 TABLE_RULE = re.compile(r":?-{3,}:?")
@@ -43,6 +47,15 @@ def visible(text):
     text = TERMINAL_ESCAPES.sub("", text)
     return "".join(char for char in text if char in "\t\n" or
                    (ord(char) >= 32 and not 127 <= ord(char) <= 159))
+
+
+def is_done(text):
+    return text.strip().casefold() == DONE
+
+
+def readable(text):
+    """Text of an AI without what it wrote for Teamstream: the memos and the line that says the work is done."""
+    return DONE_LINE.sub("", MEMO.sub("", text))
 
 
 def split_memos(text):
@@ -385,6 +398,8 @@ class ResponseFormat:
         return (*lines, Line(""))
 
     def feed(self, text):
+        if not self.fence and is_done(text):
+            return
         part = self.part(text)
         gap = self.gap(part)
         self.previous = part
@@ -413,6 +428,8 @@ class ResponseFormat:
             yield row
 
     def preview(self, text):
+        if not self.fence and text.strip() and DONE.startswith(text.strip().casefold()):
+            return (self.candidate[0],) if self.candidate is not None else ()
         if self.header is not None and (cells := table_cells(text)):
             return self.table_row(cells)[:-1]
         held = (self.candidate[0],) if self.candidate is not None else ()
@@ -486,7 +503,7 @@ class Entry:
         return GAP, Line(f"▸ {visible(self.author or '')}", style=f"1;{ANSI_COLORS.get(self.color, 37)}")
 
     def body(self):
-        return MEMO.sub("", self.text).strip("\n")
+        return readable(self.text).strip("\n")
 
     @staticmethod
     def formatted(text):
@@ -569,6 +586,8 @@ class Speech:
         return [*above, *[Line("")] * self.blanks]
 
     def paragraph(self, text):
+        if not self.format.fence and is_done(text):
+            return
         if not text.strip():
             # Kept back, so that a message neither starts nor ends with empty lines. A table row brings its own.
             self.blanks += self.started and self.format.header is None

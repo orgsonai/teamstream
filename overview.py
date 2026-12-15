@@ -5,7 +5,7 @@ import re
 
 from i18n import tr
 from questions import FENCE, QUESTION_MARKER
-from terminal import ANSI_COLORS, GAP, GRAY, LIST_ITEM, MARKDOWN_HEADING, MEMO, Entry, Line, table_cells, visible
+from terminal import ANSI_COLORS, GAP, GRAY, LIST_ITEM, MARKDOWN_HEADING, Entry, Line, readable, table_cells, visible
 
 
 BOLD_POINT = re.compile(r"\*\*(?P<text>(?:(?!\*\*).)+)\*\*")
@@ -33,7 +33,7 @@ def exchanges(messages):
                 found.append(Exchange(message))
             else:
                 found[-1].said.append(message)
-        elif MEMO.sub("", message.text).strip():
+        elif readable(message.text).strip():
             if not found:
                 found.append(Exchange())
             found[-1].replies.pop(message.author, None)
@@ -62,7 +62,7 @@ def gist(text):
     lead, points, questions = [], [], []
     fence = ""
     ended = False
-    for line in visible(MEMO.sub("", text)).split("\n"):
+    for line in visible(readable(text)).split("\n"):
         stripped = line.strip()
         if marker := FENCE.match(line):
             fence = "" if fence and marker[1].startswith(fence) else fence or marker[1]
@@ -153,7 +153,7 @@ def overview(found, members, number=None):
         for message in exchange.replies.values():
             yield name_line(message, members)
             if number is not None:
-                yield from Entry.formatted(MEMO.sub("", message.text).strip("\n"))
+                yield from Entry.formatted(readable(message.text).strip("\n"))
                 yield GAP
                 continue
             if was_step(message, found[index] if index < len(found) else None):

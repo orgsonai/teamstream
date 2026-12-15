@@ -42,7 +42,7 @@ from worktrees import Worktree
 from closing import closing_request
 from overview import TIMELINE_REPLIES, exchanges, overview, timeline
 from settings import SHORT_TURNS, bell_enabled, save_setting, short_setting
-from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, DIFF_STYLES, Display, Entry, Line, split_memos, visible, wrap
+from terminal import DONE, MEMO as MARKER, MEMO_BODY, MEMO_START, DIFF_STYLES, Display, Entry, Line, split_memos, visible, wrap
 from workspace import TEAM_RULES_NAME, Workspace, init_team_rules, read_team_rules
 from work_scopes import WorkGate, WorkScope
 
@@ -76,8 +76,6 @@ NO_PLAN = "計画不要"
 TOGETHER, HELP_STAGE = "作業", "協力"
 HELP_ROUNDS = 2
 HELP_PER_ROUND = 4
-# What an AI writes when a request that goes on by itself is over. Without it, the work goes on.
-DONE = "[[done]]"
 LONG_TURNS = 50
 UNLIMITED = float("inf")
 SHORT_LIMIT = re.compile(r"max=([1-9]\d{0,4})")

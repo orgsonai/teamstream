@@ -22,7 +22,7 @@ from quotas import agy_quota, claude_quota, codex_quota
 from settings import short_setting
 from questions import parse_questions, text_questions
 from tool_view import claude_tool, codex_approval, codex_tool
-from terminal import Display, Line, editor_rows, visible, wrap, wrap_model, wrap_words
+from terminal import Display, Entry, Line, Speech, editor_rows, visible, wrap, wrap_model, wrap_words
 from teamstream import (
     COMPACT, FinishTurn, HELP, NOTES_PER_TURN, sharing_enabled, choose_participants, last_participants, Notebook, Team, claude_flags, model_overrides, participants, requested_scope, screen_console, show,
 )
@@ -2017,6 +2017,19 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
 
 class StatusAndResume(unittest.TestCase):
+    def test_the_line_that_ends_the_work_is_left_out_of_the_conversation(self):
+        entry = Entry("Fixed it.\n\n[[done]]", "codex", "message", 36, None, None)
+        speech = Speech(entry)
+        shown = [*speech.feed("Fixed it.\n\n[[do"), *speech.preview()]
+        shown += speech.feed("ne]]", final=True)
+        self.assertEqual([line.text for line in shown if line.text], ["▸ codex", "Fixed it."])
+        self.assertEqual(entry.body(), "Fixed it.")
+        reply = [line.text for line in entry.reply_lines(36)]
+        self.assertNotIn("[[done]]", reply)
+        self.assertEqual(reply[reply.index("Fixed it.") + 1], "")
+        entry.text = "It goes on until [[done]] is written."
+        self.assertIn("It goes on until [[done]] is written.", [line.text for line in Entry.formatted(entry.body())])
+
     def test_only_reported_quota_windows_are_shown(self):
         self.assertEqual(codex_quota({"rateLimits": {
             "primary": {"windowDurationMins": 300, "usedPercent": 0},
