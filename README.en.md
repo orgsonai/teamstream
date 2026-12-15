@@ -10,7 +10,7 @@ This app was put together roughly with AI. Expect some rough edges.
 
 ## Start
 
-You need Python 3.10 or later and the CLIs of the AIs you use, already logged in. It runs in an ordinary Linux terminal and in z2term on Android. No extra Python packages are needed.
+You need Python 3.10 or later and the CLIs of the AIs you use, already logged in. It runs in Linux and other terminals. No extra Python packages are needed.
 
 `-h` or `--help` shows examples, how to choose the AIs, and the commands and keys. After starting, `/help` shows how to use the app, and `F1`, `Ctrl+K` or `/keys` shows the list of shortcuts.
 
@@ -113,7 +113,7 @@ You can paste text of several lines as it is. `Ctrl+J`, `Alt+Enter`, or `\` at t
 
 Typing `/` or `@` shows candidates above the input. `Tab` completes; you can also choose with `↑` and `↓` and press Enter. `Ctrl+R` searches what you sent in this project before. Your input is kept after quitting.
 
-The terminal bell and a notification tell you when work of more than 10 seconds ends and when a question or an approval arrives. The notification uses the notification sequence of terminals (OSC 777), so it only appears where that is supported. In z2term it becomes a phone notification when you are not looking at the tab, and tapping it opens the tab. This also works when Teamstream runs on a PC and you watch it from z2term over ssh. With tmux or the like in between, only the bell may arrive. `/bell off` turns off both and keeps them off for later starts, and `/bell on` brings them back. `--no-bell` turns them off for one start only.
+The terminal bell and a notification tell you when work of more than 10 seconds ends and when a question or an approval arrives. The notification uses the notification sequence of terminals (OSC 777), so it only appears where that is supported. This also works over ssh. With tmux or the like in between, only the bell may arrive. `/bell off` turns off both and keeps them off for later starts, and `/bell on` brings them back. `--no-bell` turns them off for one start only.
 
 ## Change the model, effort, permissions and conversation
 
@@ -370,7 +370,7 @@ A request appears in the conversation with the name of its target. One that cann
 
 Your requests and answers have a gray background. `**Bold**` is shown in bold, and paragraphs and lines of code are kept. `F2` or `/view all` shows the input and output of tools in full. `Ctrl+Y`, `F3` or `/thoughts` shows or hides the thought summaries and progress that the CLIs publish; they appear in the conversation from then on, and earlier ones can be read with `F2`. Headings are purple for Claude, light blue for Codex and green for agy. The shared notes record notes, decisions and short excerpts of public replies.
 
-The log stays in the normal scrollback of the terminal. When the number of columns changes with the font size or the orientation, the conversation is drawn again in the new width after about 2 seconds (up to the latest 4,000 lines). This clears the scrollback first, including what was there before Teamstream started. Go back by swiping in z2term, or with the scroll bar or mouse wheel of your terminal. The input and the status are at the very bottom. `--plain` uses ordinary line output for automation.
+The log stays in the normal scrollback of the terminal. When the number of columns changes with the font size or the orientation, the conversation is drawn again in the new width after about 2 seconds (up to the latest 4,000 lines). This clears the scrollback first, including what was there before Teamstream started. Go back with the scroll bar or mouse wheel of your terminal, or by swiping. The input and the status are at the very bottom. `--plain` uses ordinary line output for automation.
 
 Markdown tables in replies are shown as a list, with the column names in bold and indented text. Links show their name and open from it on terminals that support that. Links to files of the project show only the name and line, as in `config.py:42`. Code is shown in color without its marks, and headings and numbered items get an empty line before them. The original Markdown is kept in the history.
 
