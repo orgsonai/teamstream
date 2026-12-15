@@ -101,8 +101,8 @@ class Queue(unittest.IsolatedAsyncioTestCase):
         self.assertIn("3", team.status_lines("|")[0][0])
         await asyncio.sleep(0.05)
         self.assertFalse(self.calls)
-        self.connect("claude", "一つ目の結果", team=team)
-        self.connect("codex", "二つ目の結果", team=team)
+        self.connect("claude", "一つ目の結果\n[[done]]", team=team)
+        self.connect("codex", "二つ目の結果\n[[done]]", team=team)
         agy = self.connect("agy", "三つ目の結果", team=team)
         team.command("/queue run")
         self.assertIsInstance(agy.prompts[0], ParallelTurn)
@@ -178,7 +178,7 @@ class Queue(unittest.IsolatedAsyncioTestCase):
 
     async def test_team_work_moves_to_another_ai_at_the_limit(self):
         claude = self.connect("claude", "半分できた\n続けます", ProtocolError(LIMIT))
-        self.connect("codex", "残りも完了")
+        self.connect("codex", "残りも完了\n[[done]]")
         self.team.command("/long @claude 全部直して")
         await asyncio.wait_for(self.team.teamwork_task, 3)
         self.assertEqual(self.names(), ["claude", "claude", "codex"])
@@ -193,7 +193,7 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             return "半分できた\n続けます"
 
         self.connect("claude", nearly_used)
-        self.connect("codex", "残りも完了")
+        self.connect("codex", "残りも完了\n[[done]]")
         self.team.command("/long @claude 全部直して")
         await asyncio.wait_for(self.team.teamwork_task, 3)
         self.assertEqual(self.names(), ["claude", "codex"])

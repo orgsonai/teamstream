@@ -221,7 +221,7 @@ When a division of work or another view helps, that AI asks others. The results 
 
 While sharing is OFF, the AI that starts works alone.
 
-The work goes on by itself as long as the AI reports "Continuing", and stops when it is done. There is no limit on turns. To stop after a number of replies, switch to short with `F6` (`Ctrl+P`) or `/short on`. The number is 3 by default; change it as in `/short max=5`. The first line at the bottom shows `go on ∞` or `go on up to 3`. Your choice is kept for the next start. Input in between becomes an additional instruction, and `Esc` or "stop everything" stops it at any time.
+A request goes on by itself until the AI writes `[[done]]` on the last line of a reply. The AI is told each time to write `[[done]]` when everything is done, when it needs your decision, or when it keeps failing in the same way. Without it the work goes on, so it does not stop by chance. When the AI asks a question, it waits for your answer. There is no limit on turns. This is the same for "Team together" and for a request to one AI. To stop after a number of replies, switch to short with `F6` (`Ctrl+P`) or `/short on`. In short, the work stops when the replies reach the number, with or without `[[done]]`. The number is 3 by default; change it as in `/short max=5`. The first line at the bottom shows `go on ∞` or `go on up to 3`. Your choice is kept for the next start. Input in between becomes an additional instruction, and `Esc` or "stop everything" stops it at any time.
 
 ### Build in parallel with one AI in charge
 
@@ -235,7 +235,7 @@ The AI in charge gives each one its paths and its part. Parts whose paths do not
 
 ### Go on until the work is done
 
-With `/long <text>` the work goes on by itself as long as the AI reports "Continuing". There is also no limit on how often it asks other AIs. `/long @name <text>` chooses who starts. Requests to "Team together" go on in the same way. Use `/long` to choose the AI that starts or the number of turns for one request, or when only one AI takes part.
+`/long <text>` also goes on to the next step by itself until the AI writes `[[done]]`. There is also no limit on how often it asks other AIs. `/long @name <text>` chooses who starts. Use `/long` to choose the AI that starts or the number of turns for one request.
 
 The AI is told to stop when everything is done, when it needs your decision, or when it keeps failing in the same way. As a safeguard it pauses after 50 turns. The number of the current turn is shown at the bottom.
 

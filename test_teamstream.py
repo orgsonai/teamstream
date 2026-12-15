@@ -220,7 +220,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             return self.connect(name, prompt)
 
         ask = "\n[[memo @{}: {}]]"
-        worker("design", "一人で終えました", "始めました" + ask.format("editor", "設定を調べる"),
+        worker("design", "一人で終えました\n[[done]]", "始めました" + ask.format("editor", "設定を調べる"),
                "次です" + ask.format("review", "表示を確認") + ask.format("editor", "二つ目"),
                "仕上げました" + ask.format("editor", "まだ頼む"))
         worker("editor", "設定は正しい" + ask.format("extra", "さらに頼む"), "二つ目の結果")
@@ -275,7 +275,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_long_request_goes_on_until_the_ai_reports_the_end(self):
         calls = []
-        replies = iter(("一つ目\n続けます", "二つ目\n\n**続けます。**", "ここで続けます、とは言わず完了"))
+        replies = iter(("一つ目\n続けます", "二つ目\n\n**続けます。**", "完了\n[[done]]"))
 
         async def lead(text):
             calls.append(text)
@@ -296,7 +296,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         async def lead(_):
             calls.append(1)
-            design.emit("final_text", (f"design{len(calls)}", "続けます" if len(calls) < 60 else "完了"))
+            design.emit("final_text", (f"design{len(calls)}", "残りがあります" if len(calls) < 60 else "完了\n[[done]]"))
 
         design = self.connect("design", lead)
         self.connect("editor", AsyncMock())
@@ -323,6 +323,33 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             self.team.command("/short max=0")
             self.assertEqual(self.team.short_max, 4)
 
+    async def test_a_request_to_one_ai_goes_on_in_the_same_way(self):
+        calls, done = [], asyncio.Event()
+
+        async def work(text):
+            calls.append(text)
+            last = "完了\n[[done]]" if len(calls) == 3 else "途中です"
+            editor.emit("final_text", (f"editor{len(calls)}", last))
+            if last.endswith("[[done]]") or len(calls) == 2 and self.team.short:
+                done.set()
+
+        editor = self.connect("editor", work)
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder, patch.dict(os.environ, {"XDG_STATE_HOME": folder}):
+            self.team.command("直して")
+            await asyncio.wait_for(done.wait(), 3)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(calls), 3)
+            self.assertIn("[[done]]", calls[0])
+            self.assertIn("続きを進めてください", calls[1])
+            calls.clear()
+            done.clear()
+            self.team.command("/short max=2")
+            self.team.command("直して")
+            await asyncio.wait_for(done.wait(), 3)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(calls), 2)
+            self.assertIsNone(editor.pace)
+
     async def test_f6_switches_how_long_the_team_goes_on(self):
         terminal = Mock()
         terminal.size.return_value = (24, 70)
@@ -338,7 +365,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
         async def lead(_):
             calls.append(1)
-            design.emit("final_text", (f"design{len(calls)}", "続けます" if len(calls) < 60 else "完了"))
+            design.emit("final_text", (f"design{len(calls)}", "残りがあります" if len(calls) < 60 else "完了\n[[done]]"))
 
         design = self.connect("design", lead)
         for command, expected in (("/long @design 直して", 50), ("/long max=3 @design 直して", 3),
@@ -371,7 +398,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_ai_can_still_ask_for_help_after_the_user_answered_its_question(self):
         calls, asked = [], asyncio.Event()
-        replies = iter(("[[question: 範囲はどこまでですか？]]", "頼みます\n[[memo @editor: 調べる]]", "終わりました"))
+        replies = iter(("[[question: 範囲はどこまでですか？]]", "頼みます\n[[memo @editor: 調べる]]", "終わりました\n[[done]]"))
 
         async def lead(_):
             calls.append("design")

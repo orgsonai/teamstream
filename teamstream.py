@@ -76,7 +76,8 @@ NO_PLAN = "計画不要"
 TOGETHER, HELP_STAGE = "作業", "協力"
 HELP_ROUNDS = 2
 HELP_PER_ROUND = 4
-CONTINUE = "続けます"
+# What an AI writes when a request that goes on by itself is over. Without it, the work goes on.
+DONE = "[[done]]"
 LONG_TURNS = 50
 UNLIMITED = float("inf")
 SHORT_LIMIT = re.compile(r"max=([1-9]\d{0,4})")
@@ -121,7 +122,7 @@ SHORTCUT_HELP = """ショートカット一覧
   F5 / Ctrl+L    まとめを開く。依頼ごとに各AIの最後の返答の要点だけを並べる（/summary）
                  開いた画面で t を押すと、途中の回答も含む時系列と切り替わる
   Ctrl+O         共有メモをオン／オフにする
-  F6 / Ctrl+P    チームの依頼を、終わるまで続けるか、返信の回数で止めるかを切り替える（/short toggle）
+  F6 / Ctrl+P    依頼を、終わるまで続けるか、返信の回数で止めるかを切り替える（/short toggle）
   Ctrl+Y / F3    公開思考・進捗の表示を切り替える（/thoughts）
   Shift+Tab      相手のAIの権限モードを切り替える（/mode）
   Ctrl+R         以前の入力を検索する
@@ -162,7 +163,7 @@ COMMAND_HELP = """Teamstream 共有メモ
   @all <text>                      全員に同じ依頼をして、別々の回答をもらう（意見の比較向け）
   /roles                           /team の計画・レビュー・実装の担当を一覧から選ぶ
   /roles plan=name review=name,name build=name  担当をまとめて指定する。/roles reset で既定に戻す
-  /short on | off | toggle         チームの依頼を返信の回数で止める（on）か、終わるまで続ける（off、既定）。次回の起動でも使う
+  /short on | off | toggle         依頼を返信の回数で止める（on）か、終わるまで続ける（off、既定）。次回の起動でも使う
   /short max=N                     止めるまでの返信の回数を N にして、回数で止める
   /team [@name] <text>             決まった手順で慎重に進める（担当が計画 → ほかのAIがレビュー → 担当が実装）
   @name | @all | /team             指示を付けなければ、そのまま入力したときの依頼先を切り替える
@@ -317,10 +318,15 @@ def handover(name, report):
             f"@{name} の最後の報告\n{MARKER.sub('', report or '').strip() or 'なし'}")
 
 
+DONE_RULE = (f"依頼をすべて終えたとき、利用者の判断がないと進めないとき、同じ失敗を繰り返しているときだけ、"
+             f"結果や理由を書いて、返信の最後の行に {DONE} と書いてください。{DONE} がなければ、続きを頼みます。")
+LONG_GUIDE = f"長く続ける依頼です。区切りのよいところまで進めたら返信を終えてください。\n{DONE_RULE}"
+GO_ON = f"続きを進めてください。{DONE_RULE}"
+
+
 def wants_to_continue(reply):
-    """Whether an AI ended its report by saying that work is left."""
-    return MARKER.sub("", reply).strip().rpartition("\n")[2].strip(" 。.*「」“”\"").casefold() in {
-        text.casefold() for text in variants(CONTINUE)}
+    """Whether work is left: an AI says so by not writing that it is done."""
+    return DONE not in reply.casefold()
 
 
 def requested_scope(cwd, task):
@@ -364,6 +370,15 @@ class TeamTurn:
     def finish(self, successful):
         if not self.result.done():
             self.result.set_result(self.reply.decode("utf-8", errors="ignore").strip() if successful else "")
+
+
+@dataclass
+class Pace:
+    """How far a request to one AI goes on by itself, as long as it reports that work is left."""
+    limit: float
+    short: bool
+    generation: int
+    replies: int = 0
 
 
 @dataclass(frozen=True)
@@ -533,6 +548,8 @@ class Member:
         self.permission_mode = None
         self.posted = False
         self.turn_reply = None
+        # How far the user's latest request goes on by itself.
+        self.pace = None
         self.digest = ""
         self.digest_key = None
         self.streamed = set()
@@ -646,9 +663,9 @@ class Member:
                     await self.work(f"{FINISH_GUIDE}\n\n利用者の依頼\n{prompt.instruction}", delegated=True)
                 elif isinstance(prompt, PriorityTurn):
                     self.say(tr("利用者の割り込み依頼を開始"), "notice")
-                    await self.work(prompt.instruction)
+                    await self.work(prompt.instruction, going_on=True)
                 else:
-                    await self.work(prompt)
+                    await self.work(prompt, going_on=True)
                 self.current = None
                 self.release()
         except (OSError, TimeoutError, ProtocolError, KeyError, TypeError, ValueError) as error:
@@ -717,7 +734,7 @@ class Member:
         elif self.agent.provider == "claude" and value in [level for level, _ in await self.agent.efforts()]:
             self.prefer("effort", value)
 
-    async def work(self, prompt, *, team_turn=None, scope=None, delegated=False):
+    async def work(self, prompt, *, team_turn=None, scope=None, delegated=False, going_on=False):
         if self.agent.closed:
             if team_turn:
                 team_turn.finish(False)
@@ -746,10 +763,13 @@ class Member:
         ending = tr("途中まで")
         # A slash command only reaches the CLI as one when it is sent without our own context.
         native_command = team_turn is None and self.agent.is_command(prompt)
+        pace = self.pace if going_on and not native_command else None
         notes = [] if native_command else self.take()
         if self.reapply_context and self.team.enabled and not native_command:
             notes = list(dict.fromkeys([*self.team.compaction_notes(self.name), *notes]))
         parts = [prompt, "" if native_command else self.take_shell_results(), context(notes)]
+        if pace is not None and not pace.replies:
+            parts.insert(0, LONG_GUIDE)
         rules = None if native_command else self.team.project_rules()
         if rules is not None and (rules != self.sent_rules or self.reapply_context and rules):
             update = rules or "共通ルールファイルは空、または削除されました。従来の共通ルールの適用を終了します。"
@@ -812,6 +832,31 @@ class Member:
             self.team_turn = None
             if team_turn and not waiting_for_answer:
                 team_turn.finish(success)
+            if pace is not None:
+                self.go_on(pace, success and not waiting_for_answer)
+
+    def go_on(self, pace, finished):
+        """Ask for the rest of the user's request when the AI reported that work is left."""
+        if self.pace is not pace:
+            return
+        self.pace = None
+        if not finished or pace.generation != self.team.stop_generation or self.prompts:
+            return
+        pace.replies += 1
+        # Without any reply there is nothing to go on from.
+        if not self.turn_reply or not wants_to_continue(self.turn_reply):
+            return
+        if pace.replies >= pace.limit:
+            if pace.short:
+                self.say(tr("返信{0}回で止めました。続けるには「続けて」と送ります。F6 で終わるまで続けるように切り替えられます",
+                            pace.replies), "notice")
+            return
+        try:
+            self.enqueue_prompt(GO_ON)
+        except ValueError:
+            return
+        self.pace = pace
+        self.say(tr("続きを進めます · {0}回目", pace.replies + 1), "notice")
 
     def update_quota(self, values):
         now = time.time()
@@ -1608,11 +1653,14 @@ class Team:
                 save_setting("short", self.short)
                 save_setting("short_max", self.short_max)
             except OSError as error:
-                show(tr("チームの続け方を保存できません: {0}", error))
+                show(tr("依頼の続け方を保存できません: {0}", error))
         show(self.pace_label())
 
+    def pace(self):
+        return Pace(self.short_max if self.short else UNLIMITED, self.short, self.stop_generation)
+
     def pace_label(self):
-        return tr("チームの依頼は返信{0}回で止めます", self.short_max) if self.short else tr("チームの依頼は終わるまで続けます")
+        return tr("依頼は返信{0}回で止めます", self.short_max) if self.short else tr("依頼は終わるまで続けます")
 
     def cycle_mode(self):
         try:
@@ -2601,6 +2649,7 @@ class Team:
         except ValueError as error:
             member.say(str(error), "system")
             return False
+        member.pace = self.pace()
         self.record_instruction([member.name], instruction, kind="priority", raw_input=raw_input)
         self.remove_text_questions(member)
         if member.active and not member.interrupt_requested:
@@ -2629,6 +2678,8 @@ class Team:
                 for dismiss in dismissals:
                     dismiss(QUESTION_OVERTAKEN)
                 member.enqueue_prompt(instruction)
+                if not separate and isinstance(instruction, str) and not member.agent.is_command(instruction):
+                    member.pace = self.pace()
             except (OSError, ProtocolError, ValueError) as error:
                 member.say(str(error), "system")
                 continue
@@ -3014,10 +3065,7 @@ class Team:
                 "調査だけなら [[memo @name: --read-only 頼む作業]] です。パスが重なる依頼とパスのない依頼は、順番に実行します。\n"
                 "あなたがこの返信を終えると相手が作業を始め、全員の結果がそろってからあなたに渡します。")
         if long:
-            parts.append(
-                "長く続ける依頼です。区切りのよいところまで進めて返信を終え、まだ残りがあれば、"
-                f"返信の最後の行に「{tr(CONTINUE)}」とだけ書いてください。すぐに次の番を渡します。\n"
-                "すべて終えたとき、利用者の判断がないと進めないとき、同じ失敗を繰り返しているときは、それを書かずに結果や理由を返してください。")
+            parts.append(LONG_GUIDE)
         return parts
 
     def helpers(self, member):
@@ -3075,7 +3123,7 @@ class Team:
                     parts = ["頼んだ協力の結果が届きました。", *await self.help_out(member, request, outcome, requests),
                              "結果を確かめて取り込み、残りの作業を進めてください。"]
                 else:
-                    parts = ["続きを進めてください。"]
+                    parts = []
                 relief = self.relief(member) if self.out_of_quota(member) else None
                 if relief is not None:
                     self.hand_over(member, relief)
@@ -3084,7 +3132,7 @@ class Team:
                 elif long:
                     parts.insert(0, request)
                 if long:
-                    parts.append(f"まだ残りがあれば、今回も最後の行に「{tr(CONTINUE)}」とだけ書いてください。終わったら書かずに結果を返してください。")
+                    parts.append(GO_ON)
                 elif helpers and rounds < HELP_ROUNDS:
                     parts.append("さらに必要な場合だけ、同じ書き方でもう一度頼めます。そうでなければ、作業を終えて利用者に結果を返してください。")
                 else:

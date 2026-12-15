@@ -402,9 +402,10 @@ TEXT = {
     "起動するAI（例 1 3、{0}、qで終了）> ": "AIs to start (e.g. 1 3, {0}, q to quit)> ",
     "/bell on、または /bell off": "/bell on or /bell off",
     "/short on、/short off、/short toggle、または /short max=N": "/short on, /short off, /short toggle or /short max=N",
-    "チームの続け方を保存できません: {0}": "Could not save how long the team goes on: {0}",
-    "チームの依頼は返信{0}回で止めます": "Team requests stop after {0} replies",
-    "チームの依頼は終わるまで続けます": "Team requests go on until the work is done",
+    "依頼の続け方を保存できません: {0}": "Could not save how long requests go on: {0}",
+    "依頼は返信{0}回で止めます": "Requests stop after {0} replies",
+    "続きを進めます · {0}回目": "Going on · turn {0}",
+    "依頼は終わるまで続けます": "Requests go on until the work is done",
     " · 続ける {0}回まで": " · go on up to {0}",
     " · 続ける ∞": " · go on ∞",
     "返信{0}回で止めました。続けるには「続けて」と送ります。F6 で終わるまで続けるように切り替えられます":
@@ -539,7 +540,6 @@ TEXT = {
     "AIメモ": "AI note",
     "応答抜粋": "excerpt",
     "参加者更新": "participants",
-    "続けます": "Continuing",
     "計画不要": "No plan needed",
     "確認あり": "ask first",
     "編集を自動許可": "auto-accept edits",
@@ -624,7 +624,7 @@ After starting, /help shows the following.
   @all <text>                      send the same request to everyone and get separate answers (for comparing views)
   /roles                           choose who plans, reviews and builds in /team
   /roles plan=name review=name,name build=name  set the roles at once. /roles reset restores the default
-  /short on | off | toggle         stop team requests after a number of replies (on), or go on until done (off, default). Kept for the next start
+  /short on | off | toggle         stop requests after a number of replies (on), or go on until done (off, default). Kept for the next start
   /short max=N                     stop after N replies, and turn the limit on
   /team [@name] <text>             work carefully in fixed steps (plan → review by the others → build)
   @name | @all | /team             without an instruction: change the target of plain input
@@ -686,7 +686,7 @@ After starting, /help shows the following.
   F5 / Ctrl+L    open the summary: the gist of each AI's last reply, request by request (/summary)
                  press t there to switch to the timeline, which includes the replies in between
   Ctrl+O         turn the shared notes on or off
-  F6 / Ctrl+P    let team requests go on until done, or stop after a number of replies (/short toggle)
+  F6 / Ctrl+P    let requests go on until done, or stop after a number of replies (/short toggle)
   Ctrl+Y / F3    show or hide thoughts and progress (/thoughts)
   Shift+Tab      change the permission mode of the target AI (/mode)
   Ctrl+R         search earlier input

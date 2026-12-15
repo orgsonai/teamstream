@@ -12,7 +12,7 @@ from closing import closing_request
 from i18n import DEFAULT, LANGUAGES, catalog, language, saved_language, set_language, tr
 from questions import text_questions
 import teamstream
-from teamstream import CONTINUE, NO_PLAN, Team, command_help, help_page, tool_text, localized, wants_to_continue
+from teamstream import NO_PLAN, Team, command_help, help_page, tool_text, localized, wants_to_continue
 from terminal import Display, VIEW_LABELS
 from workspace import TEMPLATES, init_team_rules
 
@@ -48,7 +48,7 @@ class Languages(unittest.IsolatedAsyncioTestCase):
     def test_every_text_has_a_translation_with_the_same_fields(self):
         words = [*teamstream.MODE_LABELS.values(), *teamstream.SETTINGS.values(), *teamstream.ROLE_LABELS.values(),
                  *teamstream.TOOL_WORDS, *teamstream.NOTE_WORDS.pattern.split("|"), *VIEW_LABELS.values(),
-                 CONTINUE, NO_PLAN, teamstream.TEAM_FINAL, teamstream.TOGETHER, teamstream.HELP_STAGE]
+                 NO_PLAN, teamstream.TEAM_FINAL, teamstream.TOGETHER, teamstream.HELP_STAGE]
         for code in TRANSLATED:
             for text, count in [*literals(), *((word, 0) for word in words)]:
                 with self.subTest(code=code, text=text):
@@ -125,9 +125,10 @@ class Languages(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(prompt.startswith("work"))
 
     def test_markers_of_an_ai_are_recognized_in_every_language(self):
-        for reply in ("残りあり\n続けます", "More to do.\nContinuing.", "还有剩余工作\n继续进行。"):
+        for reply in ("残りあり\n続けます", "More to do.", "还有剩余工作"):
             self.assertTrue(wants_to_continue(reply), reply)
-        self.assertFalse(wants_to_continue("Done.\nThe server is continuing"))
+        for reply in ("終わりました\n[[done]]", "Done.\n[[DONE]]", "完成了\n[[done]]"):
+            self.assertFalse(wants_to_continue(reply), reply)
 
     def test_words_of_the_app_are_translated_but_not_the_content(self):
         set_language("en")
