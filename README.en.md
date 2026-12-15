@@ -4,6 +4,8 @@
 
 Teamstream is a terminal app that connects Claude Code, Codex and the Google Antigravity CLI (agy) to the same working directory and lets you use them from one screen. The AI you choose carries out your request directly, and several AIs can hand over planning, review and building only when that is needed. The public replies of the AIs and the additions and decisions you type appear in one timeline.
 
+![Claude Code, Codex and agy answering the same question in turn](docs/demo.gif)
+
 ## Start
 
 You need Python 3.10 or later and the CLIs of the AIs you use, already logged in. It runs in an ordinary Linux terminal and in z2term on Android. No extra Python packages are needed.

@@ -4,6 +4,8 @@
 
 Claude Code、Codex、Google Antigravity CLI（agy）を同じ作業ディレクトリにつなぎ、一つの画面から使う端末用のアプリです。入力した依頼は選んだAIがそのまま実行し、必要なときだけ複数のAIで計画・レビュー・実装を引き継げます。AIの公開応答と利用者が入力した追記・判断が、同じ時系列に並びます。
 
+![同じ質問に Claude Code、Codex、agy が順に答える画面](docs/demo.gif)
+
 ## 起動
 
 Python 3.10 以降と、利用するAIのログイン済みCLIが必要です。通常の Linux 端末と Android の z2term で使えます。Pythonの追加パッケージは不要です。

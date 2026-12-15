@@ -4,6 +4,8 @@
 
 Teamstream 是一个终端应用，把 Claude Code、Codex 和 Google Antigravity CLI（agy）连接到同一个工作目录，在一个画面中使用。您输入的请求由所选的 AI 直接执行，只在需要时才由多个 AI 交接计划、评审和实现。AI 的公开回复与您输入的补充和决定显示在同一条时间线上。
 
+![Claude Code、Codex 和 agy 依次回答同一个问题的画面](docs/demo.gif)
+
 ## 启动
 
 需要 Python 3.10 或更高版本，以及所用 AI 的已登录 CLI。可在普通 Linux 终端和 Android 的 z2term 中使用。不需要额外的 Python 包。
