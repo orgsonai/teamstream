@@ -193,6 +193,7 @@ Then ask it with, for example, `@reviewer Look into this`. An AI that joins whil
 | `/note The change is about loading the settings` | Records a note of yours. |
 | `/share on`, `/share off` | Turns sharing on or off. The default is ON; start with it OFF with `--no-share`. A change during the conversation is kept when you resume. |
 | `Ctrl+O`, `/share toggle` | Toggles sharing. |
+| `F6`, `Ctrl+P`, `/short toggle` | Lets team requests go on until done, or stop after a number of replies. Set the number as in `/short max=5`. |
 | `F2`, `/view all` | Opens the full work log. |
 | `F1`, `Ctrl+K`, `/keys` | Shows the list of shortcuts, also during work. |
 | `Ctrl+Y`, `F3`, `/thoughts` | Shows or hides the thought summaries and progress that the CLIs publish. |
@@ -216,9 +217,11 @@ An AI can make up to 4 requests per turn. Addressed notes from an AI that was it
 
 Choose "Team together" with Tab, or type `/team` without an instruction. Nobody is assigned to plan, review or build; the AI that worked last starts right away. What one AI can finish alone, it finishes alone.
 
-When a division of work or another view helps, that AI asks others. The results return to it, and it finishes the work. It can ask for up to 4 things at a time, twice. An AI that was asked does not ask further ones. You can also write in the request whom to involve and how to divide it, as in "have codex look into it".
+When a division of work or another view helps, that AI asks others. The results return to it, and it finishes the work. It can ask for up to 4 things at a time. An AI that was asked does not ask further ones. You can also write in the request whom to involve and how to divide it, as in "have codex look into it".
 
 While sharing is OFF, the AI that starts works alone.
+
+The work goes on by itself as long as the AI reports "Continuing", and stops when it is done. There is no limit on turns. To stop after a number of replies, switch to short with `F6` (`Ctrl+P`) or `/short on`. The number is 3 by default; change it as in `/short max=5`. The first line at the bottom shows `go on ∞` or `go on up to 3`. Your choice is kept for the next start. Input in between becomes an additional instruction, and `Esc` or "stop everything" stops it at any time.
 
 ### Build in parallel with one AI in charge
 
@@ -232,7 +235,7 @@ The AI in charge gives each one its paths and its part. Parts whose paths do not
 
 ### Go on until the work is done
 
-With `/long <text>` the work goes on by itself as long as the AI reports "Continuing". There is also no limit on how often it asks other AIs. `/long @name <text>` chooses who starts.
+With `/long <text>` the work goes on by itself as long as the AI reports "Continuing". There is also no limit on how often it asks other AIs. `/long @name <text>` chooses who starts. Requests to "Team together" go on in the same way. Use `/long` to choose the AI that starts or the number of turns for one request, or when only one AI takes part.
 
 The AI is told to stop when everything is done, when it needs your decision, or when it keeps failing in the same way. As a safeguard it pauses after 50 turns. The number of the current turn is shown at the bottom.
 

@@ -41,7 +41,7 @@ from undo import Undo
 from worktrees import Worktree
 from closing import closing_request
 from overview import TIMELINE_REPLIES, exchanges, overview, timeline
-from settings import bell_enabled, save_setting
+from settings import SHORT_TURNS, bell_enabled, save_setting, short_setting
 from terminal import MEMO as MARKER, MEMO_BODY, MEMO_START, DIFF_STYLES, Display, Entry, Line, split_memos, visible, wrap
 from workspace import TEAM_RULES_NAME, Workspace, init_team_rules, read_team_rules
 from work_scopes import WorkGate, WorkScope
@@ -79,6 +79,7 @@ HELP_PER_ROUND = 4
 CONTINUE = "続けます"
 LONG_TURNS = 50
 UNLIMITED = float("inf")
+SHORT_LIMIT = re.compile(r"max=([1-9]\d{0,4})")
 LONG_LIMIT = re.compile(r"(?:(?P<unlimited>unlimited)|max=(?P<turns>[1-9]\d{0,4}))(?:\s+|$)")
 FINISH_GUIDE = ("利用者は作業をここで締めます。頼まれた締めの作業だけを、あなた一人ですぐに終えてください。\n"
                 "新しい実装・調査・レビューを始めず、他の担当に作業を依頼しないでください。途中の作業は仕上げずに、未完了として書いてください。\n"
@@ -120,6 +121,7 @@ SHORTCUT_HELP = """ショートカット一覧
   F5 / Ctrl+L    まとめを開く。依頼ごとに各AIの最後の返答の要点だけを並べる（/summary）
                  開いた画面で t を押すと、途中の回答も含む時系列と切り替わる
   Ctrl+O         共有メモをオン／オフにする
+  F6 / Ctrl+P    チームの依頼を、終わるまで続けるか、返信の回数で止めるかを切り替える（/short toggle）
   Ctrl+Y / F3    公開思考・進捗の表示を切り替える（/thoughts）
   Shift+Tab      相手のAIの権限モードを切り替える（/mode）
   Ctrl+R         以前の入力を検索する
@@ -151,6 +153,7 @@ DISPLAY_SHORTCUTS = {
     Key.F3: "/thoughts", "\x19": "/thoughts",
     Key.F4: "/order next",
     Key.F5: "/summary", "\x0c": "/summary",
+    Key.F6: "/short toggle", "\x10": "/short toggle",
 }
 
 COMMAND_HELP = """Teamstream 共有メモ
@@ -159,6 +162,8 @@ COMMAND_HELP = """Teamstream 共有メモ
   @all <text>                      全員に同じ依頼をして、別々の回答をもらう（意見の比較向け）
   /roles                           /team の計画・レビュー・実装の担当を一覧から選ぶ
   /roles plan=name review=name,name build=name  担当をまとめて指定する。/roles reset で既定に戻す
+  /short on | off | toggle         チームの依頼を返信の回数で止める（on）か、終わるまで続ける（off、既定）。次回の起動でも使う
+  /short max=N                     止めるまでの返信の回数を N にして、回数で止める
   /team [@name] <text>             決まった手順で慎重に進める（担当が計画 → ほかのAIがレビュー → 担当が実装）
   @name | @all | /team             指示を付けなければ、そのまま入力したときの依頼先を切り替える
   /summary                         依頼ごとに、各AIの最後の返答の要点だけを並べて表示する
@@ -397,6 +402,8 @@ class QueuedRequest:
     roles: "TeamRoles | None" = None
     # After how many turns a long request stops. 0 for an ordinary request.
     long: float = 0
+    # Whether the limit is the one the user set with /short.
+    short: bool = False
     # What the AI has to know when the work was already under way.
     note: str = ""
 
@@ -1385,6 +1392,9 @@ class Team:
         # How many replies the summary goes back in the order of time, or 0 for the last ones by request.
         self.timeline = 0
         self.timeline_replies = TIMELINE_REPLIES
+        # A request to the team goes on until the AI reports that it is done, or stops after short_max replies.
+        self.short = False
+        self.short_max = SHORT_TURNS
         self.quota_changed = asyncio.Event()
         self.undo = Undo(cwd)
         self.starting_worktrees = 0
@@ -1584,6 +1594,25 @@ class Team:
             except OSError as error:
                 show(tr("ベルと通知の設定を保存できません: {0}", error))
         show(tr("ベルと通知 {0}", "OFF" if OUTPUT.muted else "ON"))
+
+    def change_short(self, value):
+        if limit := SHORT_LIMIT.fullmatch(value):
+            self.short, self.short_max = True, int(limit[1])
+        elif value in {"on", "off", "toggle"}:
+            self.short = not self.short if value == "toggle" else value == "on"
+        elif value:
+            show(tr("/short on、/short off、/short toggle、または /short max=N"))
+            return
+        if value:
+            try:
+                save_setting("short", self.short)
+                save_setting("short_max", self.short_max)
+            except OSError as error:
+                show(tr("チームの続け方を保存できません: {0}", error))
+        show(self.pace_label())
+
+    def pace_label(self):
+        return tr("チームの依頼は返信{0}回で止めます", self.short_max) if self.short else tr("チームの依頼は終わるまで続けます")
 
     def cycle_mode(self):
         try:
@@ -2021,6 +2050,7 @@ class Team:
         label = f" · {title}" if isinstance(title, str) and title.isprintable() else ""
         teamwork = f" · {self.teamwork_status}" if self.teamwork_status else ""
         thoughts = "ON" if OUTPUT.thoughts else "OFF"
+        teamwork = (tr(" · 続ける {0}回まで", self.short_max) if self.short else tr(" · 続ける ∞")) + teamwork
         if self.paused:
             teamwork += tr(" · 止まった依頼 {0}件 /queue", len(self.paused))
         header = tr("{0}{1} · 共有 {2} · 思考 {3}{4}  {5}", self.cwd.name or '/', label, share, thoughts, teamwork, self.cwd)
@@ -2479,7 +2509,8 @@ class Team:
                     self.submit([member], line, raw_input=line)
                     return
         if self.teamwork_task is None and self.audience == "team" and len(self.targets()) > 1:
-            self.start_teamwork(line, raw_input=line, together=True)
+            self.start_teamwork(line, raw_input=line, together=True,
+                                long=self.short_max if self.short else UNLIMITED, short=self.short)
             return
         if self.teamwork_task is None:
             self.submit(self.targets(), line, raw_input=line)
@@ -2617,7 +2648,7 @@ class Team:
         if delayed:
             show(tr("依頼を保留 {0}", tr("、").join(delayed)))
 
-    def start_teamwork(self, instruction, *, raw_input, owner=None, together=False, long=0):
+    def start_teamwork(self, instruction, *, raw_input, owner=None, together=False, long=0, short=False):
         """Let the team work on one request: freely together, or in the fixed steps of /team."""
         if not self.valid_instruction(instruction):
             return
@@ -2633,7 +2664,7 @@ class Team:
         else:
             roles = self.team_roles(owner)
             members = roles.members()
-        job = QueuedRequest(members, instruction, teamwork=True, roles=roles, long=long)
+        job = QueuedRequest(members, instruction, teamwork=True, roles=roles, long=long, short=short)
         if self.teamwork_task is not None or self.deferred:
             self.defer_request(job, raw_input)
             return
@@ -2684,7 +2715,7 @@ class Team:
         self.teamwork_status = tr("チーム作業 順番待ち @{0}", first.name)
         show(self.teamwork_status)
         task = asyncio.create_task(self.coordinate(job.roles, job.instruction, note=job.note) if job.roles
-                                   else self.cooperate(first, job.instruction, long=job.long, note=job.note))
+                                   else self.cooperate(first, job.instruction, long=job.long, short=job.short, note=job.note))
         self.teamwork_task = task
         self.teamwork_job = job
         self.teamwork_turns = 0
@@ -2993,7 +3024,7 @@ class Team:
         return [other for other in self.connected()
                 if other is not member and not self.out_of_quota(other)] if self.enabled else []
 
-    async def cooperate(self, member, instruction, *, long=0, note=""):
+    async def cooperate(self, member, instruction, *, long=0, short=False, note=""):
         """One AI starts without any fixed roles. It decides whether others help, and finishes with their results.
 
         A long request goes on, for up to that many turns, as long as the AI reports that work is left.
@@ -3032,6 +3063,9 @@ class Team:
                 self.teamwork_turns, self.teamwork_report = turns, outcome
                 if not requests and not (long and wants_to_continue(outcome)):
                     show(tr("チーム作業を完了しました"))
+                    return
+                if long and turns >= long and short:
+                    show(tr("返信{0}回で止めました。続けるには「続けて」と送ります。F6 で終わるまで続けるように切り替えられます", turns), kind="alert")
                     return
                 if long and turns >= long:
                     show(tr("{0}回続けたので、ここで一度止めました。続けるには /long 続きをお願いします", turns), kind="alert")
@@ -3566,6 +3600,8 @@ class Team:
                 self.change_language(text)
             case "/bell":
                 self.change_bell(text)
+            case "/short":
+                self.change_short(text)
             case "/keys":
                 show_page(tr("ショートカット"), shortcut_page())
             case "/thoughts":
@@ -4171,6 +4207,7 @@ async def run(args, configuration, workspace, models, opened=None):
             history = ChatHistory(notebook.path)
             team = Team(workspace.cwd, notebook, enabled, configuration, hook_socket, workspace, history,
                         claude_auto=args.claude_auto is not False, keep_modes=args.claude_auto is None)
+            team.short, team.short_max = short_setting()
             server = await asyncio.start_unix_server(team.claude_hook, path=hook_socket, limit=256)
             async with server:
                 if not OUTPUT.interactive:

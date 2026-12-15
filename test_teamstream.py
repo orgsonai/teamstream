@@ -19,6 +19,7 @@ from native_terminal import Key, NativeTerminal, Paste
 from project_tools import project_files, run_shell
 from i18n import set_language
 from quotas import agy_quota, claude_quota, codex_quota
+from settings import short_setting
 from questions import parse_questions, text_questions
 from tool_view import claude_tool, codex_approval, codex_tool
 from terminal import Display, Line, editor_rows, visible, wrap, wrap_model, wrap_words
@@ -232,7 +233,8 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.team.teamwork_task, 3)
         self.assertEqual([name for name, _ in calls], ["design"])
         calls.clear()
-        self.team.command("大きな修正")
+        # A request without any number of turns may ask for help only twice.
+        self.team.start_teamwork("大きな修正", raw_input="大きな修正", together=True)
         await asyncio.wait_for(self.team.teamwork_task, 5)
         await asyncio.sleep(0.1)
         self.assertEqual([name for name, _ in calls], ["design", "editor", "design", "review", "editor", "design"])
@@ -288,6 +290,48 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all("全部直して" in text for text in calls))
         rows = [visible(row) for row in display.drain(60)]
         self.assertEqual(sum("チームの結果" in row for row in rows), 1)
+
+    async def test_a_team_request_goes_on_until_done_or_stops_after_the_short_limit(self):
+        calls = []
+
+        async def lead(_):
+            calls.append(1)
+            design.emit("final_text", (f"design{len(calls)}", "続けます" if len(calls) < 60 else "完了"))
+
+        design = self.connect("design", lead)
+        self.connect("editor", AsyncMock())
+        self.team.audience, self.team.last_worker = "team", "design"
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder, patch.dict(os.environ, {"XDG_STATE_HOME": folder}), \
+                patch("teamstream.show") as shown:
+            self.team.command("直して")
+            await asyncio.wait_for(self.team.teamwork_task, 10)
+            self.assertEqual(len(calls), 60)
+            self.assertIn("続ける ∞", self.team.status_lines()[0][0])
+            self.team.command("/short max=4")
+            calls.clear()
+            self.team.command("直して")
+            await asyncio.wait_for(self.team.teamwork_task, 10)
+            self.assertEqual(len(calls), 4)
+            self.assertIn("続ける 4回まで", self.team.status_lines()[0][0])
+            self.assertTrue(any("返信4回で止めました" in str(call.args[0]) for call in shown.call_args_list))
+            self.assertEqual(short_setting(), (True, 4))
+            self.team.command("/short toggle")
+            self.assertFalse(self.team.short)
+            self.assertEqual(short_setting(), (False, 4))
+            self.team.command("/short on")
+            self.assertEqual((self.team.short, self.team.short_max), (True, 4))
+            self.team.command("/short max=0")
+            self.assertEqual(self.team.short_max, 4)
+
+    async def test_f6_switches_how_long_the_team_goes_on(self):
+        terminal = Mock()
+        terminal.size.return_value = (24, 70)
+        terminal.read_key.side_effect = [Key.F6, None, "\x10", None, Key.F6, None, Key.EOF]
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder, patch.dict(os.environ, {"XDG_STATE_HOME": folder}), \
+                patch("teamstream.OUTPUT", Display(terminal)):
+            await screen_console(self.team, SimpleNamespace())
+            self.assertTrue(self.team.short)
+            self.assertEqual(short_setting(), (True, 3))
 
     async def test_the_length_of_a_long_request_can_be_chosen(self):
         calls = []
@@ -1848,7 +1892,8 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertIn("役割は決めずに extra から", self.team.target_hint())
         with patch.object(self.team, "start_teamwork") as start:
             self.team.command("直してください")
-        start.assert_called_once_with("直してください", raw_input="直してください", together=True)
+        start.assert_called_once_with("直してください", raw_input="直してください", together=True,
+                                      long=float("inf"), short=False)
         self.team.cycle_target()
         self.assertEqual(self.team.input_target(), "extra")
         self.assertEqual(self.team.target_hint(), "")

@@ -30,6 +30,7 @@ class Key(Enum):
     F3 = auto()
     F4 = auto()
     F5 = auto()
+    F6 = auto()
     EOF = auto()
 
 
@@ -60,6 +61,7 @@ KEYS = {
     "\x1bOR": Key.F3, "\x1b[13~": Key.F3, "\x1b[[C": Key.F3,
     "\x1bOS": Key.F4, "\x1b[14~": Key.F4, "\x1b[[D": Key.F4,
     "\x1b[15~": Key.F5, "\x1b[[E": Key.F5,
+    "\x1b[17~": Key.F6,
 }
 MODIFIED_KEY = re.compile(r"\x1b\[1;(\d+)(?::\d+)?([A-DFH])")
 LOCK_KEYS = 64 | 128
