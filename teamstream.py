@@ -2444,9 +2444,14 @@ class Team:
         return request
 
     def add_question(self, member, questions, respond, protocol_id, dismiss=None, *, team_turn=None, going_on=False):
-        if any(request.member is member and request.protocol_id == protocol_id
-               for request in self.questions.values()):
+        same = [request for request in self.questions.values()
+                if request.member is member and request.protocol_id == protocol_id]
+        if protocol_id is not None and same:
             return
+        # A held text question stays until it is answered, so a new one from the same AI comes beside it.
+        texts = [question.text for question in questions]
+        if repeated := next((request for request in same if [question.text for question in request.questions] == texts), None):
+            return repeated
         self.question_number += 1
         number = self.question_number
         request = QuestionRequest(member, questions, respond, protocol_id, {}, team_turn, dismiss)

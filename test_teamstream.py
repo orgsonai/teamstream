@@ -942,6 +942,37 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.assertIn("続きを進めてください", calls[1])
         self.assertTrue(self.team.questions[1].held)
 
+    async def test_a_second_text_question_is_kept_while_the_first_is_on_hold(self):
+        calls, done = [], asyncio.Event()
+
+        async def work(text):
+            calls.append(text)
+            reply = ["[[question: 残しますか？]]", "[[question: 名前は？]]", "完了\n[[done]]"][len(calls) - 1]
+            editor.emit("final_text", (f"editor{len(calls)}", reply))
+            if len(calls) == 3:
+                done.set()
+
+        editor = self.connect("editor", work)
+        self.team.command("直して")
+        await asyncio.wait_for(done.wait(), 2)
+        held = {number: request.questions[0].text for number, request in self.team.questions.items()}
+        self.assertEqual(held, {1: "残しますか？", 2: "名前は？"})
+        self.assertTrue(all(request.held for request in self.team.questions.values()))
+        self.assertIn("保留", calls[2])
+        editor.prompts.clear()
+        self.team.command("/answer 2 太郎")
+        self.assertEqual(list(self.team.questions), [1])
+        self.assertIn("回答 太郎", editor.prompts[0])
+
+    async def test_the_same_held_question_asked_again_is_not_listed_twice(self):
+        editor = self.team.members["editor"]
+        editor.pace = Mock()
+        first = self.team.add_text_questions(editor, text_questions("[[question: 残しますか？]]"))
+        again = self.team.add_text_questions(editor, text_questions("[[question: 残しますか？]]"))
+        self.assertIs(again, first)
+        self.assertTrue(again.held)
+        self.assertEqual(len(self.team.questions), 1)
+
     async def test_question_cancel_does_not_submit_an_answer(self):
         editor = self.team.members["editor"]
         respond = Mock()
