@@ -85,7 +85,7 @@ What an AI writes starts with `▸ claude` and stays in the conversation line by
 
 When the work ends, a thick colored line `━━ ↑ Answer from claude ━━` is drawn right below the last reply. What you want to read is the reply above that line. In team work, `━━ ↑ Team result ━━` marks the final result. For earlier answers loaded on resuming and for `/last`, the heading stands above the text.
 
-`●` marks operations. Changes to files keep the beginning of the diff; commands and lookups are gathered into one line between two pieces of text. The command running now is shown in the line of that AI at the bottom. Read gathered operations in full with `F2` or `/view name`. Notes between the AIs take one line.
+`●` marks operations. Changes to files keep the beginning of the diff; commands and lookups are gathered into one line between two pieces of text. Read gathered operations in full with `F2` or `/view name`. Notes between the AIs take one line.
 
 What is meant for you to read has the normal color: text by the AIs, your requests, questions and approvals. Operations, diffs, notes between the AIs, thoughts and the lines of idle AIs are gray. `/diff` shows diffs in color.
 
@@ -197,7 +197,7 @@ Then ask it with, for example, `@reviewer Look into this`. An AI that joins whil
 | `/note The change is about loading the settings` | Records a note of yours. |
 | `/share on`, `/share off` | Turns sharing on or off. The default is ON; start with it OFF with `--no-share`. A change during the conversation is kept when you resume. |
 | `Ctrl+O`, `/share toggle` | Toggles sharing. |
-| `F6`, `Ctrl+P`, `/short toggle` | Lets team requests go on until done, or stop after a number of replies. Set the number as in `/short max=5`. |
+| `F6`, `Ctrl+P`, `/short toggle` | Lets requests go on until done, or stop after a number of replies. Set the number as in `/short max=5`. |
 | `F2`, `/view all` | Opens the full work log. |
 | `F1`, `Ctrl+K`, `/keys` | Shows the list of shortcuts, also during work. |
 | `Ctrl+Y`, `F3`, `/thoughts` | Shows or hides the thought summaries and progress that the CLIs publish. |
@@ -239,17 +239,15 @@ The AI in charge gives each one its paths and its part. Parts whose paths do not
 
 ### Go on until the work is done
 
-`/long <text>` also goes on to the next step by itself until the AI writes `[[done]]`. There is also no limit on how often it asks other AIs. `/long @name <text>` chooses who starts. Use `/long` to choose the AI that starts or the number of turns for one request.
-
-The AI is told to stop when everything is done, when it needs your decision, or when it keeps failing in the same way. As a safeguard it pauses after 50 turns. The number of the current turn is shown at the bottom.
+Any request already goes on until it is done, so use `/long` to choose the AI that starts or the number of turns for one request. It runs as "Team together", with no limit on how often it asks other AIs. The number of the current turn is shown at the bottom.
 
 | Input | Turns |
 | --- | --- |
-| `/long <text>` | Up to 50 |
+| `/long <text>` | Until the AI writes `[[done]]`. No limit on turns, whatever `/short` is set to. |
+| `/long @claude <text>` | claude starts, and it goes on until `[[done]]`. |
 | `/long max=100 <text>` | Up to the number given |
-| `/long unlimited <text>` | No limit on turns |
 
-Combine it with the AI that starts as in `/long @claude unlimited <text>`. Even with `unlimited` it ends when the AI reports the end, when a reply fails, or when you stop it.
+Give the AI that starts and the number together, as in `/long @claude max=20 <text>`. Even before the number is reached, it ends when the AI reports the end, when a reply fails, or when you stop it.
 
 What you type meanwhile becomes an additional instruction. Stop at any time with `Esc` or "stop everything", and wrap up with "hand off". As it runs for long, it also uses much of your allowance.
 
@@ -321,11 +319,11 @@ This also applies if you named the AI, as in `/long @claude <text>`. Several Cla
 
 A question does not stop the work. It goes on hold, and the AI is told to go on with what does not depend on it without waiting for the answer. For the parts that do, it makes an assumption or leaves them for later, and says which in its result. "Question on hold" appears above the input. When you answer later, the answer reaches that AI as an additional instruction, and it corrects what differs from its assumption. `/skip` closes the question without an answer. Only questions that cannot be passed, such as logging in or hidden input, still wait for your answer. What follows works for questions on hold and for those that wait.
 
-When a question arrives, its number, the AI and the text appear in the conversation, and "Waiting for answer" above the input. Open the `Answer>` panel with `←` if the input is empty, or with `Ctrl+N` if you are typing. `/questions` opens it too. If it is already open, a new question appears by itself. `Shift+←` also works, though some terminals do not send it. Choose with `↑` and `↓` or by number and confirm with Enter. Where several choices are allowed, Space sets a check and Enter confirms. "Your own answer" lets you write text.
+When a question arrives, its number, the AI and the text appear in the conversation, and "Question on hold" or "Waiting for answer" above the input. Open the `Answer>` panel with `←` if the input is empty, or with `Ctrl+N` if you are typing. `/questions` opens it too. If it is already open, a new question appears by itself. `Shift+←` also works, though some terminals do not send it. Choose with `↑` and `↓` or by number and confirm with Enter. Where several choices are allowed, Space sets a check and Enter confirms. "Your own answer" lets you write text.
 
 While the answer is empty, `Ctrl+N` goes to the question of another AI; so does `←` while choices are shown. Long questions and choices can be read in full in the conversation. Esc or Ctrl+G returns to the request you were typing.
 
-You do not have to answer. If you send another instruction to the AI that asked, the question is closed and the new instruction comes first. Requests to other AIs start with the question left open. `/skip` or `/skip N` leaves the answer out and lets the AI go on with its own assumptions.
+You do not have to answer. A question that waits for an answer is closed when you send another instruction to the AI that asked, and the new instruction comes first. A question on hold stays. Requests to other AIs start with the question left open. `/skip` or `/skip N` leaves the answer out and lets the AI go on with its own assumptions.
 
 Besides the question feature of the CLIs, you can answer `[[question: text]]` and lists under a heading such as "Questions" in a public reply. Those appear after the AI has finished its reply, one after another if there are several. When all answers are in, they are sent as the next request to that AI only. On resuming, the latest unanswered questions of this kind are restored from the saved conversation.
 
