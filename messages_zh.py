@@ -616,7 +616,7 @@ PAGES = {
   /clear [@name]                   清空上下文并开始新会话
   /order [@name ...]               更改 AI 的优先顺序。未用 /roles 指定的分工由第一个 AI 负责。省略则显示当前顺序
   /long [@name] [unlimited | max=N] <text>  持续工作直到完成。每个阶段后自动继续，必要时与其他 AI 并行（Esc 中断）
-                                   省略时进行 50 轮后暂停一次。例 /long unlimited <text>、/long max=100 <text>
+                                   省略次数时，与普通请求一样持续到完成。例 /long @claude <text>、/long max=100 <text>
   /parallel @name --read-only <text>  并行请求只读调查
   /parallel @name path -- <text>   指定负责路径，并行执行互不重叠的分工
   /worktree [@name] <text>         在项目的副本中并行工作，结束后把更改合并到项目。可以同时更改相同的文件

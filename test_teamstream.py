@@ -368,7 +368,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
             design.emit("final_text", (f"design{len(calls)}", "残りがあります" if len(calls) < 60 else "完了\n[[done]]"))
 
         design = self.connect("design", lead)
-        for command, expected in (("/long @design 直して", 50), ("/long max=3 @design 直して", 3),
+        for command, expected in (("/long @design 直して", 60), ("/long max=3 @design 直して", 3),
                                   ("/long @design unlimited 直して", 60)):
             calls.clear()
             self.team.command(command)
@@ -377,7 +377,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
 
     def test_only_a_separate_word_sets_the_length(self):
         with patch.object(self.team, "start_teamwork") as start:
-            for text, limit, instruction in (("無制限 直して", 50, "無制限 直して"), ("3 つ直して", 50, "3 つ直して"),
+            for text, limit, instruction in (("無制限 直して", float("inf"), "無制限 直して"), ("3 つ直して", float("inf"), "3 つ直して"),
                                              ("unlimited 直して", float("inf"), "直して")):
                 self.team.command("/long " + text)
                 self.assertEqual((start.call_args.args[0], start.call_args.kwargs["long"]), (instruction, limit))

@@ -646,7 +646,7 @@ After starting, /help shows the following.
   /clear [@name]                   empty the context and start a new conversation
   /order [@name ...]               change the order of the AIs. Roles not set with /roles go to the first one. Without names, show the order
   /long [@name] [unlimited | max=N] <text>  go on until the work is done. Continues by itself after each stage, side by side with other AIs if useful (Esc interrupts)
-                                   pauses after 50 turns by default. E.g. /long unlimited <text>, /long max=100 <text>
+                                   without a number it goes on until done, like any request. E.g. /long @claude <text>, /long max=100 <text>
   /parallel @name --read-only <text>  ask for a read-only investigation alongside other work
   /parallel @name path -- <text>   give an AI its own paths, so that separate parts run side by side
   /worktree [@name] <text>         work side by side in a copy of the project and merge the changes at the end, even in the same files

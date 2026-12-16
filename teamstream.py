@@ -76,7 +76,6 @@ NO_PLAN = "計画不要"
 TOGETHER, HELP_STAGE = "作業", "協力"
 HELP_ROUNDS = 2
 HELP_PER_ROUND = 4
-LONG_TURNS = 50
 UNLIMITED = float("inf")
 SHORT_LIMIT = re.compile(r"max=([1-9]\d{0,4})")
 LONG_LIMIT = re.compile(r"(?:(?P<unlimited>unlimited)|max=(?P<turns>[1-9]\d{0,4}))(?:\s+|$)")
@@ -182,7 +181,7 @@ COMMAND_HELP = """Teamstream 共有メモ
   /clear [@name]                   会話の文脈を空にして、新しい会話を始める
   /order [@name ...]               AIの優先順を変える。/roles で決めていない担当は先頭のAIになる。省略すると今の順を表示する
   /long [@name] [unlimited | max=N] <text>  終わるまで続ける。区切りごとに自動で次に進み、必要ならほかのAIと並行して作業する（Esc で中断）
-                                   省略すると50回で一度止まる。例 /long unlimited <text>、/long max=100 <text>
+                                   回数を省くと、ふつうの依頼と同じく終わるまで続ける。例 /long @claude <text>、/long max=100 <text>
   /parallel @name --read-only <text>  並行で読み取り専用の調査を依頼する
   /parallel @name path -- <text>   担当パスを指定し、重ならない分担を並行実行する
   /worktree [@name] <text>         作業先のコピーで並行して進め、終わったら変更を作業先に取り込む。同じファイルも同時に変えられる
@@ -3654,7 +3653,7 @@ class Team:
         if not text or owner is None and re.match(r"@" + NAME + r"(?:\s|$)", text) and not (self.cwd / text.split()[0][1:]).exists():
             show(tr("/long <text>、/long @name <text>、/long unlimited <text>、/long max=100 <text> の形で指定してください"))
             return
-        self.start_teamwork(text, raw_input=raw_input, owner=owner, together=True, long=limit or LONG_TURNS)
+        self.start_teamwork(text, raw_input=raw_input, owner=owner, together=True, long=limit or UNLIMITED)
 
     def submit_parallel(self, text, raw_input):
         name, remainder = (text.split(maxsplit=1) + ["", ""])[:2]
