@@ -43,6 +43,16 @@ python3 teamstream.py --cwd /path/to/project \
 
 Claude Code 和 agy 默认以各自的自动批准模式启动。这适用于普通启动、`--resume` 和 `/join`。判断为安全的操作直接进行，需要单独确认的操作显示在输入栏上方。如果在 agy 中设置了其他模式，则使用该设置。Codex 遵循自己的设置。当前的权限模式显示在下方各 AI 的行中。如果用 `/mode` 或 `Shift+Tab` 选择过权限模式，下次起使用该模式。启动时加上 `--auto`，本次以自动批准模式开始。启动时加上 `--no-auto`，本次使用各 CLI 的权限设置。
 
+## 更新
+
+用 `python3 teamstream.py --version` 查看当前版本，启动时的第一行和 `/status` 中也会显示。最新版本和变更内容见 [Releases](https://github.com/orgsonai/teamstream/releases)。
+
+更新时，在仓库根目录执行：
+
+~~~sh
+git pull
+~~~
+
 ## 切换显示语言
 
 画面支持日语、英语和简体中文，选择之前以英语显示。

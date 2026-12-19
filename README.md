@@ -43,6 +43,16 @@ Without `--notebook`, the notes are saved as Markdown in a folder for each proje
 
 Claude Code and agy start in their own automatic approval modes by default. This applies to a normal start, `--resume` and `/join`. Operations judged safe go ahead, and those that need your approval appear above the input. If another mode is set in agy itself, that one is used. Codex follows its own settings. The current permission mode is shown in the line of each AI at the bottom. If you chose a permission mode with `/mode` or `Shift+Tab`, later starts use that one. With `--no-auto`, this start uses the permission settings of each CLI. With `--auto`, this start uses the automatic approval modes.
 
+## Update
+
+Check your version with `python3 teamstream.py --version`. It also appears on the first line at startup and in `/status`. The latest version and its changes are on [Releases](https://github.com/orgsonai/teamstream/releases).
+
+To update, run this at the top of the repository:
+
+~~~sh
+git pull
+~~~
+
 ## Change the display language
 
 The screen is available in Japanese, English and Simplified Chinese. Until you choose one, it is English.

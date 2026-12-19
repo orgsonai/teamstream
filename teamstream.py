@@ -47,6 +47,8 @@ from workspace import TEAM_RULES_NAME, Workspace, init_team_rules, read_team_rul
 from work_scopes import WorkGate, WorkScope
 
 
+# Raise it with each release and tag the commit vX.Y.Z: fixes 1.0.1, new features 1.1.0.
+VERSION = "1.0.0"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,23}"
 MEMO_STREAM = re.compile(r"(?m:^ {0,3}(?P<fence>`{3,}|~{3,}|'{3,})(?P<info>[^\n]*)\n)|"
                          + MEMO_START + MEMO_BODY + r"(?P<end>\]\]|\Z)", re.DOTALL)
@@ -3715,7 +3717,7 @@ class Team:
             case "/rules":
                 self.project_rules(announce=True)
             case "/status":
-                lines = [self.status_lines()[0][0], tr("共有メモ {0}", self.notebook.path)]
+                lines = [f"Teamstream {VERSION}", self.status_lines()[0][0], tr("共有メモ {0}", self.notebook.path)]
                 if self.history is not None:
                     lines.append(tr("会話履歴 {0}", self.history.path))
                 if self.deferred:
@@ -4308,6 +4310,7 @@ async def run(args, configuration, workspace, models, opened=None):
                 if not OUTPUT.interactive:
                     show(tr("共有メモ {0}", notebook.path))
                 team.toggle(enabled)
+                show(f"Teamstream {VERSION}", kind="welcome")
                 team.load_input_history(workspace.directory / "input-history.jsonl")
                 if workspace.resume:
                     team.restore_history()
@@ -4523,6 +4526,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=tr("複数のAIと作業中に使う共有メモ"),
                                      epilog=page("startup", STARTUP_HELP) + help_page(), formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=f"Teamstream {VERSION}", help=tr("版数を表示して終了"))
     parser.add_argument("--cwd", type=Path, help=tr("AIが作業するディレクトリ"))
     parser.add_argument("--lang", choices=list(LANGUAGES), help=tr("この起動で使う表示言語。次回も使うには起動後に /lang"))
     notebook_args = parser.add_mutually_exclusive_group()

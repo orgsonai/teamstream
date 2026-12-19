@@ -188,6 +188,7 @@ TEXT = {
     "{0} が一人で始めます · ほかのAIにも頼むなら、誰が何をするかを書きます":
         "{0} starts alone · to bring in the others, say who does what",
     "依頼": "Request",
+    "版数を表示して終了": "Show the version and exit",
     "途中参加の接続を開始しました": "Connecting to join the team",
     "チームから除名しました": "Removed from the team",
     "共有 {0}": "Sharing {0}",
