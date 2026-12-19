@@ -38,6 +38,7 @@ from quotas import HANDOVER_AT, USAGE_STYLES, WINDOW_SECONDS, agy_groups, agy_qu
 from questions import Question, QuestionPicker, text_questions
 import saved_queue
 from undo import Undo
+from updates import is_newer, latest_release, update_to
 from worktrees import Worktree
 from closing import closing_request
 from overview import TIMELINE_REPLIES, exchanges, overview, timeline
@@ -213,6 +214,7 @@ COMMAND_HELP = """Teamstream 共有メモ
   /undo run | /undo redo           その変更を取り消す、または取り消しを元に戻す。後から変わったファイルには触らない
   /review [@name] [text]           変更のレビューを依頼する
   /status                          作業中のAIと保留を表示する
+  /update                          最新版があれば、この Teamstream を更新する
   /approvals                       承認待ちの操作内容を表示する
   /questions                       質問の回答欄を開く
   /answer N <text>                 質問に直接回答する
@@ -1433,6 +1435,7 @@ class Team:
         self.teamwork_status = ""
         self.teamwork_decisions = deque(maxlen=MAX_INBOX)
         self.last_worker = None
+        self.latest_version = None
         self.teamwork_lead = None
         self.teamwork_stage = None
         self.lead_name = None
@@ -3426,6 +3429,38 @@ class Team:
         except ValueError as error:
             member.say(str(error), "system")
 
+    def check_updates(self):
+        task = asyncio.create_task(self.find_update())
+        self.command_tasks.add(task)
+        task.add_done_callback(self.command_tasks.discard)
+
+    async def find_update(self):
+        """Mention a newer release once at startup. Without a connection, say nothing."""
+        try:
+            self.latest_version = await latest_release()
+        except (OSError, ValueError):
+            return
+        if is_newer(self.latest_version, VERSION):
+            show(tr("新しい版 {0} があります（今は {1}）。/update で更新できます", self.latest_version, VERSION), kind="alert")
+
+    async def update_app(self):
+        try:
+            tag = await latest_release()
+        except (OSError, ValueError) as error:
+            show(tr("最新版を確認できませんでした: {0}", error))
+            return
+        self.latest_version = tag
+        if not is_newer(tag, VERSION):
+            show(tr("最新版 {0} を使っています", VERSION))
+            return
+        show(tr("{0} に更新しています", tag))
+        try:
+            await update_to(tag)
+        except (OSError, TimeoutError, ValueError) as error:
+            show(tr("更新できませんでした: {0}", error), kind="alert")
+            return
+        show(tr("{0} に更新しました。/quit で閉じて起動し直すと新しい版になります", tag), kind="alert")
+
     async def show_diff(self, path):
         try:
             show_page(tr("変更"), await working_diff(self.cwd, path))
@@ -3717,7 +3752,8 @@ class Team:
             case "/rules":
                 self.project_rules(announce=True)
             case "/status":
-                lines = [f"Teamstream {VERSION}", self.status_lines()[0][0], tr("共有メモ {0}", self.notebook.path)]
+                newer = tr("（最新 {0}。/update で更新）", self.latest_version) if self.latest_version and is_newer(self.latest_version, VERSION) else ""
+                lines = [f"Teamstream {VERSION}{newer}", self.status_lines()[0][0], tr("共有メモ {0}", self.notebook.path)]
                 if self.history is not None:
                     lines.append(tr("会話履歴 {0}", self.history.path))
                 if self.deferred:
@@ -3804,6 +3840,13 @@ class Team:
                     task.add_done_callback(self.command_tasks.discard)
             case "/worktree":
                 self.manage_worktrees(text, line)
+            case "/update":
+                if text:
+                    show(tr("/update は引数なしで使います"))
+                else:
+                    task = asyncio.create_task(self.update_app())
+                    self.command_tasks.add(task)
+                    task.add_done_callback(self.command_tasks.discard)
             case "/undo":
                 self.run_task(self.manage_undo(text))
             case "/resume":
@@ -4311,6 +4354,7 @@ async def run(args, configuration, workspace, models, opened=None):
                     show(tr("共有メモ {0}", notebook.path))
                 team.toggle(enabled)
                 show(f"Teamstream {VERSION}", kind="welcome")
+                team.check_updates()
                 team.load_input_history(workspace.directory / "input-history.jsonl")
                 if workspace.resume:
                     team.restore_history()

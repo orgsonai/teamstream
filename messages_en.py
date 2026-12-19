@@ -189,6 +189,16 @@ TEXT = {
         "{0} starts alone · to bring in the others, say who does what",
     "依頼": "Request",
     "版数を表示して終了": "Show the version and exit",
+    "最新版の版数を読めません: {0}": "Cannot read the latest version: {0}",
+    "git clone した Teamstream ではないため、自動では更新できません。{0} から取得してください": "This Teamstream is not a git clone, so it cannot update itself. Get it from {0}",
+    "（最新 {0}。/update で更新）": " (latest {0}; /update to update)",
+    "/update は引数なしで使います": "Use /update without arguments",
+    "新しい版 {0} があります（今は {1}）。/update で更新できます": "Version {0} is out (you have {1}). /update to update",
+    "最新版を確認できませんでした: {0}": "Could not check the latest version: {0}",
+    "最新版 {0} を使っています": "You have the latest version, {0}",
+    "{0} に更新しています": "Updating to {0}",
+    "更新できませんでした: {0}": "Could not update: {0}",
+    "{0} に更新しました。/quit で閉じて起動し直すと新しい版になります": "Updated to {0}. /quit and start again to use it",
     "途中参加の接続を開始しました": "Connecting to join the team",
     "チームから除名しました": "Removed from the team",
     "共有 {0}": "Sharing {0}",
@@ -677,6 +687,7 @@ After starting, /help shows the following.
   /undo run | /undo redo           take those changes back, or bring them back again. Files changed later are left alone
   /review [@name] [text]           ask for a review of the changes
   /status                          show running and waiting work
+  /update                          update this Teamstream when a newer version is out
   /approvals                       show the operations waiting for approval
   /questions                       open the panel for answering questions
   /answer N <text>                 answer a question directly

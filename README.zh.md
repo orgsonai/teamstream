@@ -47,11 +47,11 @@ Claude Code 和 agy 默认以各自的自动批准模式启动。这适用于普
 
 用 `python3 teamstream.py --version` 查看当前版本，启动时的第一行和 `/status` 中也会显示。最新版本和变更内容见 [Releases](https://github.com/orgsonai/teamstream/releases)。
 
-更新时，在仓库根目录执行：
+启动时会在 GitHub 上确认一次最新版本。有新版本时会显示 `有新版本 1.0.1（当前 1.0.0）。可用 /update 更新`，`/status` 中也会显示。无法连接时不显示任何内容。
 
-~~~sh
-git pull
-~~~
+输入 `/update` 即更新到最新版本，完成后用 `/quit` 关闭并重新启动。您自己修改的文件会保留；如与更新冲突，会停止并说明原因。
+
+如果不是通过 `git clone` 获取的，请从 Releases 重新下载。
 
 ## 切换显示语言
 

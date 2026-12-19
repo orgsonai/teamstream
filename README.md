@@ -47,11 +47,11 @@ Claude Code and agy start in their own automatic approval modes by default. This
 
 Check your version with `python3 teamstream.py --version`. It also appears on the first line at startup and in `/status`. The latest version and its changes are on [Releases](https://github.com/orgsonai/teamstream/releases).
 
-To update, run this at the top of the repository:
+At startup, Teamstream checks GitHub once for the latest version. If there is a newer one, it says `Version 1.0.1 is out (you have 1.0.0). /update to update`. `/status` shows it too. Without a connection, it says nothing.
 
-~~~sh
-git pull
-~~~
+Type `/update` to update to the latest version, then `/quit` and start again. Files you changed are kept; if they get in the way, the update stops and says why.
+
+If you did not `git clone` Teamstream, download it again from Releases.
 
 ## Change the display language
 
