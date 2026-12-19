@@ -1914,7 +1914,7 @@ class Team:
             return ""
         if self.audience == "team":
             member = self.finisher()
-            return tr("役割は決めずに {0} から始め、必要なときだけほかのAIと協力します", member.name if member else 'AI')
+            return tr("{0} が一人で始めます · ほかのAIにも頼むなら、誰が何をするかを書きます", member.name if member else 'AI')
         return tr("同じ依頼に {0} が1人ずつ回答 · 比較向け。変更の依頼はチームか1人へ", tr("・").join(names))
 
     def target_label(self):

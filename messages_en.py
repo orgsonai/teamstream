@@ -185,8 +185,8 @@ TEXT = {
     "チームに追加": "Add to team",
     "入力はチーム作業への追加の指示になります · 締めるには「引き継ぎして」か /finish · Esc で中断":
         "Your input is added to the team work · /finish to wrap up · Esc to interrupt",
-    "役割は決めずに {0} から始め、必要なときだけほかのAIと協力します":
-        "No fixed roles: {0} starts and works with the others only when needed",
+    "{0} が一人で始めます · ほかのAIにも頼むなら、誰が何をするかを書きます":
+        "{0} starts alone · to bring in the others, say who does what",
     "依頼": "Request",
     "途中参加の接続を開始しました": "Connecting to join the team",
     "チームから除名しました": "Removed from the team",

@@ -657,7 +657,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.command("/roles plan=design review=@review build=editor")
         self.team.audience = "team"
         self.assertIn("design が計画 → review がレビュー → editor が実装", self.team.team_roles().describe())
-        self.assertIn("役割は決めずに editor から", self.team.target_hint())
+        self.assertIn("editor が一人で始めます", self.team.target_hint())
         self.team.command("/team 直してください")
         await asyncio.wait_for(self.team.teamwork_task, 1)
         self.assertEqual([name for name, _ in calls], ["design", "review", "editor"])
@@ -2007,7 +2007,7 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         self.team.cycle_target()
         self.assertEqual(self.team.input_target(), "チームで協力")
         self.assertIn("extra が計画 → editor・review・design がレビュー", self.team.team_roles().describe())
-        self.assertIn("役割は決めずに extra から", self.team.target_hint())
+        self.assertIn("extra が一人で始めます", self.team.target_hint())
         with patch.object(self.team, "start_teamwork") as start:
             self.team.command("直してください")
         start.assert_called_once_with("直してください", raw_input="直してください", together=True,

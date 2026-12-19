@@ -75,7 +75,7 @@ There are two ways to ask several AIs. While one of them is chosen, a line above
 | Shown at the input | What happens | Good for | To use it once |
 | --- | --- | --- | --- |
 | `Everyone separately>` | Every AI answers the same request on its own. You get one answer per AI. | Comparing views or research | `@all <text>` |
-| `Team together>` | One AI starts, without fixed roles, and works with the others only when needed. There is one result. | Everyday work | — |
+| `Team together>` | One AI starts. To bring in the others, write in the request who does what. There is one result. | Everyday work | — |
 
 While one of these two is chosen, commands such as `/model` and `/clear` need an `@name`.
 
@@ -222,6 +222,10 @@ An AI can make up to 4 requests per turn. Addressed notes from an AI that was it
 Choose "Team together" with Tab, or type `/team` without an instruction. Nobody is assigned to plan, review or build; the AI that worked last starts right away. What one AI can finish alone, it finishes alone.
 
 When a division of work or another view helps, that AI asks others. The results return to it, and it finishes the work. It can ask for up to 4 things at a time. An AI that was asked does not ask further ones. You can also write in the request whom to involve and how to divide it, as in "have codex look into it".
+
+If you do not say how to divide it, the AI that starts works alone, to save usage. To have several AIs work on it, write **who does what**, as in "claude designs, codex builds" or "after codex builds it, have claude check it". Writing only "the two of you" does not decide a division.
+
+Before work that changed files is committed, pushed or installed, another AI looks over the changes once.
 
 While sharing is OFF, the AI that starts works alone.
 
