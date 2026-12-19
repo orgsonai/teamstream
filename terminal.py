@@ -31,14 +31,14 @@ NO_LINE_START = frozenset("、。，．,.・:;：；!?！？)]}）］｝」』�
 NO_LINE_END = frozenset("([{（［｛「『【〈《〔")
 TABLE_TOKEN = re.compile(INLINE_CODE + r"|\\\||(?P<pipe>\|)")
 MEMO_START = r"\[\[memo(?: @(?P<target>[A-Za-z0-9][A-Za-z0-9_-]{0,23}))?:[ \t]*"
-MEMO_BODY = r"(?P<body>(?:(?!\[\[memo|\]\]|(?m:^ {0,3}(?:`{3,}|~{3,}))).)*?)"
+MEMO_BODY = r"(?P<body>(?:(?!\[\[memo|\]\]|(?m:^ {0,3}(?:`{3,}|~{3,}|'{3,}))).)*?)"
 MEMO = re.compile(MEMO_START + MEMO_BODY + r"\]\]", re.DOTALL)
 MEMO_OPENING = "[[memo"
 # What an AI writes on a line of its own when a request that goes on by itself is over. Without it, the work goes on.
 # It is meant for Teamstream, so the conversation leaves the line out.
 DONE = "[[done]]"
 DONE_LINE = re.compile(r"^[ \t]*\[\[done\]\][ \t]*(?:\n|\Z)", re.IGNORECASE | re.MULTILINE)
-MEMO_FENCE = re.compile(r"^ {0,3}(?:`{3,}|~{3,})", re.MULTILINE)
+MEMO_FENCE = re.compile(r"^ {0,3}(?:`{3,}|~{3,}|'{3,})", re.MULTILINE)
 MAX_REPLY = 200_000
 TABLE_RULE = re.compile(r":?-{3,}:?")
 
@@ -247,10 +247,10 @@ def response_line(text, fence):
     if marker:
         delimiter, suffix = marker.groups()
         if not fence:
-            fence = delimiter
-        elif delimiter.startswith(fence) and not suffix.strip():
-            fence = ""
-        return Line(text, style=GRAY), fence
+            return Line(suffix.strip(), rule="─", style=GRAY), delimiter
+        if delimiter.startswith(fence) and not suffix.strip():
+            return Line("", rule="─", style=GRAY), ""
+        return Line(text), fence
     if not fence and DIVIDER.fullmatch(text):
         return Line("", rule="─", style=GRAY), fence
     title = MARKDOWN_HEADING.match(text) if not fence else None
@@ -304,6 +304,9 @@ class Line:
                 yield f"\x1b[{self.style}m{' ' * self.indent}{row}\x1b[0m"
             return
         if self.rule:
+            if columns < 5:
+                yield self.rule * columns
+                return
             title = next(wrap(visible(self.text), max(1, columns - 4))) if self.text else ""
             line = f"{self.rule * 2} {title} " if title else ""
             line += self.rule * max(0, columns - text_width(line))

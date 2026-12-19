@@ -12,7 +12,7 @@ QUESTION_SECTION = re.compile(
     r"(?=$|[ \t:：()（）*])", re.IGNORECASE,
 )
 QUESTION_ITEM = re.compile(r"^ {0,3}(?:[0-9]{1,2}[.)]|[-+*])[ \t]+(\S.*)")
-FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,}|'{3,})(.*)$")
 DIRECT_QUESTION = re.compile(r"(?:どちら|どれ|いずれ|ご希望|よいですか|いいですか|よろしいですか|しますか|でしょうか|"
                              r"\b(?:which|should I|shall I|would you|do you want|may I|can I)\b|"
                              r"哪[个种一些]|是否|要不要|需不需要|可以吗|好吗|您希望|你希望)", re.IGNORECASE)

@@ -48,7 +48,7 @@ from work_scopes import WorkGate, WorkScope
 
 
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,23}"
-MEMO_STREAM = re.compile(r"(?m:^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>[^\n]*)\n)|"
+MEMO_STREAM = re.compile(r"(?m:^ {0,3}(?P<fence>`{3,}|~{3,}|'{3,})(?P<info>[^\n]*)\n)|"
                          + MEMO_START + MEMO_BODY + r"(?P<end>\]\]|\Z)", re.DOTALL)
 MAX_NOTE_BYTES = 600
 MAX_INBOX = 12

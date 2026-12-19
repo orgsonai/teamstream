@@ -2207,10 +2207,20 @@ class StatusAndResume(unittest.TestCase):
         ])
         self.assertTrue(rows[0].startswith("\x1b[1m"))
 
+    def test_diagram_keeps_spacing_and_literal_markup(self):
+        for marker in ("```", "'''"):
+            with self.subTest(marker=marker):
+                display = Display(Mock())
+                diagram = ["  初回", "    │", "", "  └─ **ARM64**", "~~~"]
+                display.write("\n".join([marker + "text", *diagram, marker, "**本文**"]), kind="message")
+                self.assertEqual([visible(row) for row in display.drain(24)], [
+                    "── text " + "─" * 16, *diagram, "─" * 24, "", "本文",
+                ])
+
     def test_table_like_text_inside_code_is_literal(self):
         display = Display(Mock())
         display.write("~~~\n| a | b |\n| --- | --- |\n| x | y |\n~~~", kind="message")
-        self.assertEqual([visible(row) for row in display.drain(50)], ["~~~", "| a | b |", "| --- | --- |", "| x | y |", "~~~"])
+        self.assertEqual([visible(row) for row in display.drain(50)], ["─" * 50, "| a | b |", "| --- | --- |", "| x | y |", "─" * 50])
 
     def test_editor_wraps_and_positions_the_cursor_in_a_multiline_draft(self):
         rows, row, col = editor_rows("最初\n次の行", 4, 12, "> ", 3)
@@ -2268,7 +2278,7 @@ class StatusAndResume(unittest.TestCase):
         self.assertEqual(note_rows, ["[利用者 / 判断]", "既存の形式を維持", ""])
         self.assertEqual([visible(line) for line in rows], [
             "[editor · sonnet] 返信", "結果", "本文", "",
-            "~~~python", "# コメント", "~~~", "",
+            "── python " + "─" * 40, "# コメント", "─" * 50, "",
         ])
         self.assertTrue(all(rows[i].startswith("\x1b[1m") for i in (0, 1)))
         self.assertEqual(rows[5], "# コメント")
