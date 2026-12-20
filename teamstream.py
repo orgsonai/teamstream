@@ -49,7 +49,7 @@ from work_scopes import WorkGate, WorkScope
 
 
 # Raise it with each release and tag the commit vX.Y.Z: fixes 1.0.1, new features 1.1.0.
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,23}"
 MEMO_STREAM = re.compile(r"(?m:^ {0,3}(?P<fence>`{3,}|~{3,}|'{3,})(?P<info>[^\n]*)\n)|"
                          + MEMO_START + MEMO_BODY + r"(?P<end>\]\]|\Z)", re.DOTALL)
