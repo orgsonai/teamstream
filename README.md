@@ -350,12 +350,15 @@ With `--plain`, see questions with `/questions` and answer with `/answer N <text
 | `/stop`, `/stop @claude` | Interrupts the running work of the AI. You can go on in the same conversation. Waiting requests are carried out in turn. |
 | `Esc`, `/stop all` | Interrupts all AIs and the team, and cancels the waiting requests. |
 | "stop everything", "stop" | Same as `Esc`: stops at once and asks nothing of the AIs. |
-| "hand off", "hand off and push", `/finish` | Stops all work and waiting requests, and asks only the one AI that knows the state of the work to wrap up, without plan or review. You can say what to do, as in `/finish commit and push`. |
+| "hand off", "hand off and push", `/finish` | Stops all work and waiting requests, and asks only the one AI that knows the state of the work to wrap up, without plan or review. You can say what to do, as in `/finish commit and push`. Asked as "hand off when the current work is done", it does not interrupt and wraps up after the current turn. |
+| "resume", "continue" | After a wrap-up, goes on with the requests that the wrap-up stopped, where they left off. The same as `/queue run`. |
 | `/compact`, `/compact @claude` | Summarizes the conversation of the AI with the feature of its CLI, after the current work and in the order requested. |
 | `/diff`, `/diff "path with spaces"` | Shows the Git diff and the untracked files of the project. Paths start at the project. |
 | `/review @reviewer Focus on compatibility` | Asks the AI to review the uncommitted changes of the project. The focus may be left out. |
 
 What you type counts as such a request only if it consists of nothing but words for stopping, handing off, committing and pushing, and words like "please". "Implement the stop button" or "Tell me when it is finished" are ordinary requests. "Commit and push" alone goes into the running work, or to one AI if nothing runs.
+
+The team request in progress and the waiting requests at a wrap-up stay in `/queue`. After a wrap-up, teamstream does not send "go on" by itself. Answers to questions and plain input get one reply from the AI that knows the state of the work, and no new team work starts. The bottom line shows that the work is wrapped up. Send "resume" or `/queue run` to go on. A new request with `/team` or `/long` also ends the wrap-up.
 
 Interrupting works for Codex, Claude Code and ACP agents. Compacting works for Claude Code, Codex and ACP agents that offer `/compact`. The next request after that includes `TEAMSTREAM.md` and some of the recent decisions and notes shared since the start. Notes are included while sharing is ON.
 

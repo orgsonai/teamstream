@@ -160,6 +160,55 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
         for other in others:
             other.agent.prompt.assert_not_awaited()
 
+    async def test_wrapping_up_after_the_current_work_waits_for_the_user_to_resume(self):
+        release = asyncio.Event()
+        steps = {name: asyncio.Event() for name in ("started", "finished", "answered", "replied", "resumed")}
+        calls = []
+        replies = iter((("started", "実装中です"), ("finished", "引き継ぎました\n[[question: 例外として認めますか？]]\n[[done]]"),
+                        ("answered", "記録しました"), ("replied", "締めの作業だけをしました"), ("resumed", "完了\n[[done]]")))
+
+        async def work(text):
+            calls.append(text)
+            step, reply = next(replies)
+            if step == "started":
+                steps[step].set()
+                await release.wait()
+            editor.emit("final_text", (step, reply))
+            steps[step].set()
+
+        editor = self.connect("editor", work)
+        editor.agent.interrupt = AsyncMock(return_value=True)
+        self.connect("design", None)
+        self.team.audience = "team"
+        self.team.last_worker = "editor"
+        self.team.command("機能を追加してください")
+        await asyncio.wait_for(steps["started"].wait(), 1)
+        self.team.command("この作業が済んだら引き継ぎをしてpushして")
+        editor.agent.interrupt.assert_not_awaited()
+        self.assertTrue(self.team.closed_out)
+        self.assertEqual([item["text"] for item in self.team.paused], ["機能を追加してください"])
+        release.set()
+        await asyncio.wait_for(steps["finished"].wait(), 1)
+        self.assertTrue(calls[1].endswith("利用者の依頼\nこの作業が済んだら引き継ぎをしてpushして"))
+
+        # Neither the answer nor what the user says next starts the work again.
+        self.team.command("/answer 1 はい")
+        await asyncio.wait_for(steps["answered"].wait(), 1)
+        self.assertIn("回答に沿った実装や次の作業は、利用者が再開を指示してから", calls[2])
+        self.team.command("状況を教えて")
+        await asyncio.wait_for(steps["replied"].wait(), 1)
+        self.assertTrue(calls[3].startswith("利用者は作業を締めた後です"))
+        await asyncio.sleep(0.2)
+        self.assertEqual(len(calls), 4)
+        self.assertIsNone(self.team.teamwork_task)
+
+        self.team.command("再開して")
+        await asyncio.wait_for(steps["resumed"].wait(), 1)
+        self.assertIn("機能を追加してください", calls[4])
+        self.assertIn("前回はこの依頼の途中で止まりました", calls[4])
+        self.assertFalse(self.team.closed_out)
+        self.assertEqual(self.team.paused, [])
+
     async def test_wrapping_up_never_starts_teamwork_when_idle(self):
         self.team.audience = "team"
         self.team.last_worker = "design"
@@ -519,10 +568,13 @@ class SharedNotes(unittest.IsolatedAsyncioTestCase):
     def test_only_plain_requests_to_stop_or_wrap_up_are_recognized(self):
         for kind, texts in {
             "stop": ("一旦終了して", "だから一旦終了してって", "停止", "止めて。"),
-            "handoff": ("引き継ぎお願いします", "引継ぎをしてpushして", "一旦停止して引き継ぎをお願いします", "終了してコミットして"),
+            "handoff": ("引き継ぎお願いします", "引継ぎをしてpushして", "一旦停止して引き継ぎをお願いします", "終了してコミットして",
+                        "作業が済んだら引き継ぎをお願いします", "区切りで引き継ぎして"),
+            "resume": ("再開して", "続きをお願いします", "作業を再開してください", "続けて"),
             "ship": ("コミットしてpushして", "プッシュお願いします"),
             None: ("終了処理を実装して", "終了したら教えて", "終了しないで", "終了までお願いします", "最後までやって",
-                   "引き継いで", "停止ボタンを追加して", "もう終わり？", "pushできた？", "お願いします", ""),
+                   "引き継いで", "停止ボタンを追加して", "もう終わり？", "pushできた？", "お願いします", "",
+                   "作業終了の状況はどう？", "もう済んでいるよ", "終わったら教えて", "再開処理を実装して"),
         }.items():
             for text in texts:
                 with self.subTest(text=text):

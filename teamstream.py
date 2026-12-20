@@ -40,7 +40,7 @@ import saved_queue
 from undo import Undo
 from updates import is_newer, latest_release, update_to
 from worktrees import Worktree
-from closing import closing_request
+from closing import after_current, closing_request
 from overview import TIMELINE_REPLIES, exchanges, overview, timeline
 from settings import SHORT_TURNS, bell_enabled, save_setting, short_setting
 from terminal import DONE, MEMO as MARKER, MEMO_BODY, MEMO_START, DIFF_STYLES, Display, Entry, Line, split_memos, visible, wrap
@@ -86,6 +86,11 @@ FINISH_GUIDE = ("利用者は作業をここで締めます。頼まれた締め
                 "新しい実装・調査・レビューを始めず、他の担当に作業を依頼しないでください。途中の作業は仕上げずに、未完了として書いてください。\n"
                 "引き継ぎを頼まれた場合は、作業先の規約に決まりがあればその形で、なければ返信に、済んだこと・残り・次の一手を短く残してください。\n"
                 "コミットと push は、頼まれた場合だけ行ってください。結果は数行で返してください。")
+# After the user wrapped up, nothing goes on by itself until the user resumes.
+CLOSED_NOTE = ("利用者は作業を締めた後です。この発言に答えるか、ここで頼まれたことだけを行ってください。"
+               "引き継ぎ書の次の作業や、止めた依頼の続きは始めないでください。続きは、利用者が再開を指示してから行います。")
+CLOSED_ANSWER = ("利用者は作業を締めた後です。回答は判断として受け取り、引き継ぎ書などの記録に残す必要があれば残してください。"
+                 "回答に沿った実装や次の作業は、利用者が再開を指示してから行います。")
 HANDOFF_BYTES = 8_000
 QUOTA_LABELS = {"5h": "5h枠", "週": "週枠"}
 # The figures of a status line read the same in every language.
@@ -1425,6 +1430,8 @@ class Team:
         self.deferred = deque()
         # Requests that wait for the user's word: they were cut off by a restart or by a used up allowance.
         self.paused = []
+        # The user wrapped up: no request goes on by itself, and plain input gets one reply, until the user resumes.
+        self.closed_out = False
         self.stored_queue = None
         self.queue_closed = False
         self.warned_quotas = set()
@@ -2113,6 +2120,8 @@ class Team:
         teamwork = (tr(" · 続ける {0}回まで", self.short_max) if self.short else tr(" · 続ける ∞")) + teamwork
         if self.paused:
             teamwork += tr(" · 止まった依頼 {0}件 /queue", len(self.paused))
+        if self.closed_out:
+            teamwork += tr(" · 締め済み 「再開して」で再開")
         header = tr("{0}{1} · 共有 {2} · 思考 {3}{4}  {5}", self.cwd.name or '/', label, share, thoughts, teamwork, self.cwd)
         if frame is not None:
             width = max(map(len, self.members), default=0)
@@ -2415,6 +2424,12 @@ class Team:
 
     def continue_team_turn(self, request, prompt):
         turn = request.team_turn
+        if self.closed_out:
+            # The team was stopped by a wrap-up. The answer reaches the AI once, and the team does not go on.
+            turn.finish(False)
+            request.member.pace = None
+            request.member.enqueue_prompt(f"{CLOSED_ANSWER}\n\n{prompt}")
+            return
         prompt += "\n\nこれを踏まえてチーム作業の現在の段階を続け、引き継ぎに必要な結果を返信にまとめてください。"
         request.member.enqueue_prompt(TeamTurn(
             self.with_teamwork_decisions(prompt), turn.result, scope=turn.scope, phase=turn.phase,
@@ -2433,6 +2448,8 @@ class Team:
             lines = [f"{i}. {question.text}\n回答 {answers[question.key][0]}"
                      for i, question in enumerate(questions, 1)]
             prompt = "利用者があなたの質問に回答しました。\n\n" + "\n\n".join(lines)
+            if self.closed_out and team_turn is None:
+                prompt = f"{CLOSED_ANSWER}\n\n{prompt}"
             if team_turn is not None:
                 self.continue_team_turn(request, prompt)
             elif scope is not None:
@@ -2481,6 +2498,8 @@ class Team:
         request = self.questions[number]
         if request.protocol_id is not None:
             request.dismiss(QUESTION_HELD)
+        elif request.team_turn is not None and self.closed_out:
+            request.team_turn.finish(False)
         elif request.team_turn is not None:
             self.continue_team_turn(request, QUESTION_HELD)
         else:
@@ -2534,8 +2553,10 @@ class Team:
                      for i, question in enumerate(request.questions, 1)]
             self.record_instruction([request.member.name], "\n".join(
                 f"{i}. {', '.join(answers[question.key])}" for i, question in enumerate(request.questions, 1)), kind="answer")
-            self.send_individual([request.member], "保留していた質問に、利用者が回答しました。"
-                                 "これまでの前提と違う部分があれば直してください。\n\n" + "\n\n".join(lines), recorded=True)
+            text = "保留していた質問に、利用者が回答しました。" + (
+                "" if self.closed_out else "これまでの前提と違う部分があれば直してください。") + "\n\n" + "\n\n".join(lines)
+            self.send_individual([request.member], f"{CLOSED_ANSWER}\n\n{text}" if self.closed_out else text,
+                                 recorded=True, closed_note=False)
         elif len(answers) == len(request.questions):
             request.respond(answers)
             del self.questions[number]
@@ -2598,13 +2619,21 @@ class Team:
                     show(tr("実行中の作業はありません。アプリを閉じるには /quit"))
                 return
             case "handoff":
-                self.finish(line, raw_input=line)
+                self.finish(line, raw_input=line, later=after_current(line))
+                return
+            case "resume" if self.closed_out:
+                self.resume(line)
                 return
             case "ship" if self.teamwork_task is None and self.audience != "one":
                 # Nothing to plan or compare, and several AIs must not commit the same files.
                 if (member := self.finisher()) is not None:
                     self.submit([member], line, raw_input=line)
                     return
+        if self.closed_out and self.teamwork_task is None:
+            # One reply from the AI that knows where the work stands. No team starts on its own.
+            targets = [member] if self.audience == "team" and (member := self.finisher()) is not None else self.targets()
+            self.submit(targets, line, raw_input=line)
+            return
         if self.teamwork_task is None and self.audience == "team" and len(self.targets()) > 1:
             self.start_teamwork(line, raw_input=line, together=True,
                                 long=self.short_max if self.short else UNLIMITED, short=self.short)
@@ -2644,8 +2673,11 @@ class Team:
         available = {member.name: member for member in self.connected()}
         return available.get(self.last_worker) or self.lead
 
-    def finish(self, instruction, member=None, *, raw_input):
-        """Stop everything, then let one AI wrap up."""
+    def finish(self, instruction, member=None, *, raw_input, later=False):
+        """Stop everything, then let one AI wrap up.
+
+        Later, the work in progress ends first. What was still to do waits in /queue until the user resumes.
+        """
         if not self.valid_instruction(instruction):
             return
         member = member or self.finisher()
@@ -2653,10 +2685,57 @@ class Team:
             self.stop_all()
             show(tr("依頼先の AI に接続していません。/join で参加できます"))
             return
-        self.stop_all()
+        kept = self.close_out(later)
         member.enqueue_prompt(FinishTurn(instruction))
         self.record_instruction([member.name], instruction, kind="priority", raw_input=raw_input)
-        show(tr("ほかの作業を止めて、{0} だけで締めます", member.name))
+        if later and member.active:
+            show(tr("今の作業の区切りで、{0} だけで締めます", member.name))
+        else:
+            show(tr("ほかの作業を止めて、{0} だけで締めます", member.name))
+        if kept:
+            show(tr("止めた依頼{0}件は、「再開して」か /queue run で続きから再開できます", kept))
+        else:
+            show(tr("締めた後は、再開を指示するまで自動では作業を続けません"))
+
+    def close_out(self, later):
+        """Keep what was still to do in /queue, and stop. Later, the turns in progress end by themselves.
+
+        Returns how many requests were kept.
+        """
+        kept = []
+        if self.teamwork_task is not None and self.teamwork_job is not None:
+            kept.append(self.running_teamwork())
+        members = self.regulars()
+        if not later:
+            # A team turn is part of the team's request, kept above. A wrap-up is not done again on resuming.
+            kept += [self.saved_prompt(member, member.current, started=True) for member in members
+                     if member.current is not None and not member.interrupt_requested
+                     and not isinstance(member.current, FinishTurn)]
+        kept += [self.saved_prompt(member, prompt) for member in members for prompt in member.prompts
+                 if not isinstance(prompt, FinishTurn)]
+        for job in self.deferred:
+            if job.teamwork:
+                kept.append(self.saved_teamwork(job))
+            else:
+                kept += [self.saved_prompt(member, job.instruction) for member in job.members]
+        kept = [item for item in kept if item is not None]
+        self.paused += kept
+        self.closed_out = True
+        self.stop_all(interrupt=not later, quiet=True)
+        return len(kept)
+
+    def resume(self, line, relief=None):
+        """Go on after a wrap-up: the requests kept in /queue first, otherwise the line as an ordinary request."""
+        self.closed_out = False
+        if self.paused:
+            self.keep_input(line)
+            self.run_queue(relief)
+            return
+        show(tr("締めた状態を解除しました"))
+        if relief is not None:
+            self.submit([relief], line, raw_input=line)
+        else:
+            self.converse(line)
 
     @staticmethod
     def valid_instruction(instruction):
@@ -2708,7 +2787,7 @@ class Team:
             member.say(tr("割り込み依頼を受け付けました"), "notice")
         return True
 
-    def send_individual(self, targets, instruction, *, raw_input=None, recorded=False, separate=False):
+    def send_individual(self, targets, instruction, *, raw_input=None, recorded=False, separate=False, closed_note=True):
         accepted, added, delayed = [], [], []
         # Work handed over by another AI is its own turn and never overrules the user's open questions.
         separate = separate or isinstance(instruction, (DelegatedTurn, ParallelTurn))
@@ -2718,17 +2797,20 @@ class Team:
                 if taken:
                     accepted.append(member.name)
                     continue
+                plain = not separate and isinstance(instruction, str) and not member.agent.is_command(instruction)
+                text = f"{CLOSED_NOTE}\n\n{instruction}" if plain and closed_note and self.closed_out else instruction
                 # A CLI command such as /compact has to start a turn of its own.
                 if not separate and member.can_interject() and not member.agent.is_command(instruction):
-                    member.interject(instruction, dismissals=dismissals)
+                    member.interject(text, dismissals=dismissals)
                     accepted.append(member.name)
                     added.append(member.name)
                     continue
                 for dismiss in dismissals:
                     dismiss(QUESTION_OVERTAKEN)
-                member.enqueue_prompt(instruction)
-                if not separate and isinstance(instruction, str) and not member.agent.is_command(instruction):
-                    member.pace = self.pace()
+                member.enqueue_prompt(text)
+                if plain:
+                    # After a wrap-up, one reply and no more.
+                    member.pace = None if self.closed_out else self.pace()
             except (OSError, ProtocolError, ValueError) as error:
                 member.say(str(error), "system")
                 continue
@@ -2752,6 +2834,7 @@ class Team:
         """Let the team work on one request: freely together, or in the fixed steps of /team."""
         if not self.valid_instruction(instruction):
             return
+        self.closed_out = False
         available = self.connected()
         if owner is not None and owner not in available:
             show(tr("担当 @{0} の接続は終了しました", owner.name))
@@ -3019,6 +3102,7 @@ class Team:
         elif action and not self.paused:
             show(tr("止まった依頼はありません"))
         elif action == "run":
+            self.closed_out = False
             self.run_queue(relief)
         elif action == "clear":
             show(tr("止まった依頼を{0}件取り消しました", len(self.paused)))
@@ -3034,7 +3118,8 @@ class Team:
             else:
                 show(tr("順番待ちの依頼はありません"))
 
-    def stop_all(self):
+    def stop_all(self, *, interrupt=True, quiet=False):
+        """Stop the team and drop what waits. Without interrupt, the turns in progress end by themselves."""
         self.stop_generation += 1
         self.turn_lock.notify()
         for task in self.shell_tasks:
@@ -3054,9 +3139,11 @@ class Team:
                 else:
                     queued += 1
             self.remove_text_questions(member)
-            if member.active and not member.interrupt_requested:
+            if interrupt and member.active and not member.interrupt_requested:
                 member.request_stop()
                 stopped.append(member.name)
+        if quiet:
+            return bool(stopped or queued or teamwork is not None)
         if stopped or queued or teamwork is not None:
             names = f" · {tr('、').join(stopped)}" if stopped else ""
             show(tr("全体の中断を依頼しました{0} · 保留の取り消し {1}件", names, queued))
@@ -3376,7 +3463,9 @@ class Team:
                 for member in targets:
                     self.member_command("/stop", f"@{member.name}")
             elif closing == "handoff" and len(targets) == 1 and self.teamwork_task is not None:
-                self.finish(rest, targets[0], raw_input=line)
+                self.finish(rest, targets[0], raw_input=line, later=after_current(rest))
+            elif closing == "resume" and self.closed_out:
+                self.resume(line, targets[0] if len(targets) == 1 else None)
             else:
                 self.submit(targets, rest, raw_input=line)
         elif targets == self.regulars() and len(targets) > 1:
